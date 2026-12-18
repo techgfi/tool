@@ -45,8 +45,8 @@ def save_scrapes_and_jobs(supabase, scrapes: list[dict], jobs: list[dict]) -> in
         return 0
     existing = set()
     urls = [j["job_url"] for j in deduped]
-    for i in range(0, len(urls), 100):
-        batch = urls[i : i + 100]
+    for i in range(0, len(urls), 40):
+        batch = urls[i : i + 40]
         res = retry_call(lambda b=batch: supabase.table(JOBS_TABLE).select("job_url").in_("job_url", b).execute())
         existing.update(r["job_url"] for r in res.data if r.get("job_url"))
 
@@ -276,7 +276,7 @@ async def extract_details_async(page) -> dict:
             return
         if "location" in label and not data["location"]:
             data["location"] = val
-        elif ("employee type" in label or "job type" in label or label == "type") and not data["job_type"]:
+        elif ("employee type" in label or "employment type" in label or "job type" in label or label == "type") and not data["job_type"]:
             data["job_type"] = val
         elif ("department" in label or "function" in label) and not data["department"]:
             data["department"] = val

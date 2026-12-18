@@ -18,7 +18,7 @@ INVALID_HREFS = {"", "na", "n/a", "none", "null", "#"}
 BLOCKED_RESOURCE_TYPES = {"image", "media", "font"}
 
 _RELATIVE_DATE_RE = re.compile(
-    r"\b(?:(\d+|an?|one)(\+)?\s*(min(?:ute)?s?|hours?|hrs?|days?|weeks?|wks?|months?|mos?|years?|yrs?)\s+ago)\b",
+    r"\b(?:(\d+|an?|one)\s*(\+)?\s*(min(?:ute)?s?|hours?|hrs?|days?|weeks?|wks?|months?|mos?|years?|yrs?)\s*(\+)?\s+ago)\b",
     re.IGNORECASE,
 )
 _UNIT_DAYS = {
@@ -34,7 +34,7 @@ _UNIT_DAYS = {
     "yr": 365,
     "year": 365,
 }
-_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?:[T\s]|$)")
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?![\d-])")
 
 _DMY_FORMATS = (
     "%d/%m/%Y",
@@ -53,6 +53,8 @@ _DMY_FORMATS = (
     "%d-%b-%Y",
     "%d-%B-%Y",
     "%d-%b-%y",
+    "%d-%m-%y",
+    "%m-%d-%y",
     "%d/%m/%y",
     "%m/%d/%y",
 )
@@ -72,18 +74,39 @@ _MDY_FORMATS = (
     "%Y.%m.%d",
     "%d-%b-%Y",
     "%d-%B-%Y",
+    "%m-%d-%y",
+    "%d-%m-%y",
     "%m/%d/%y",
     "%d/%m/%y",
 )
 
 _NUM = r"(\d+(?:\.\d+)?)"
-_EXP_RANGE_RE = re.compile(rf"{_NUM}\s*(?:[-–—]|\bto\b)\s*{_NUM}\s*(?:years?|yrs?)", re.IGNORECASE)
-_EXP_RANGE_CONTEXT_RE = re.compile(rf"(?:min(?:imum)?\s*)?{_NUM}\s*(?:[-–—]|\bto\b)\s*(?:max(?:imum)?\s*)?{_NUM}\s*(?:years?|yrs?|\+)?", re.IGNORECASE)
-_EXP_UPTO_RE = re.compile(r"(?:up\s*to|less\s*than|under|max(?:imum)?)\s*" + _NUM + r"\s*(?:years?|yrs?)?", re.IGNORECASE)
+_RANGE_SEP = r"(?:\s*[-–—]\s*|\s+to\s+|(?<=\d)to(?=\d))"
+_EXP_RANGE_RE = re.compile(
+    rf"(?:min(?:imum)?\s*)?{_NUM}\s*(?:years?|yrs?)?{_RANGE_SEP}(?:max(?:imum)?\s*)?{_NUM}\s*(?:years?|yrs?)",
+    re.IGNORECASE,
+)
+_EXP_BARE_RANGE_RE = re.compile(
+    rf"(?:min(?:imum)?\s*)?{_NUM}\s*(?:[-–—]|\bto\b)\s*(?:max(?:imum)?\s*)?{_NUM}",
+    re.IGNORECASE,
+)
+_EXP_UPTO_RE = re.compile(
+    rf"(?:(?:up\s*to|less\s*than|under|max(?:imum)?|no\s+more\s+than)\s*{_NUM}\s*(?:years?|yrs?)|{_NUM}\s*(?:years?|yrs?)\s+or\s+less)",
+    re.IGNORECASE,
+)
 _EXP_MIN_RE = re.compile(r"(?:min(?:imum)?|at\s*least|over|more\s*than)?\s*" + _NUM + r"\s*\+?\s*(?:years?|yrs?)", re.IGNORECASE)
 _EXP_PLUS_RE = re.compile(r"\b" + _NUM + r"\s*\+", re.IGNORECASE)
-_MONTHS_TO_YEARS_RE = re.compile(r"(\d+)\s*months?\s*(?:[-–—]|\bto\b)\s*" + _NUM + r"\s*(?:years?|yrs?)", re.IGNORECASE)
-_MONTHS_ONLY_RE = re.compile(r"^\s*\d+(?:\s*[-–—to]+\s*\d+)?\s*months?\s*$", re.IGNORECASE)
+_MONTHS_TO_YEARS_RE = re.compile(rf"(\d+)\s*months?{_RANGE_SEP}{_NUM}\s*(?:years?|yrs?)", re.IGNORECASE)
+_MONTHS_RANGE_RE = re.compile(rf"{_NUM}\s*(?:months?|mos?)?{_RANGE_SEP}{_NUM}\s*(?:months?|mos?)", re.IGNORECASE)
+_MONTHS_UPTO_RE = re.compile(
+    rf"(?:(?:up\s*to|less\s*than|under|max(?:imum)?|no\s+more\s+than)\s*{_NUM}\s*(?:months?|mos?)|{_NUM}\s*(?:months?|mos?)\s+or\s+less)",
+    re.IGNORECASE,
+)
+_MONTHS_MIN_RE = re.compile(
+    rf"(min(?:imum)?|at\s*least|over|more\s*than)?\s*{_NUM}\s*(\+)?\s*(?:months?|mos?)",
+    re.IGNORECASE,
+)
+_ISO_DATE_STRIP_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _FOUR_DIGIT_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 
 _SUSTAINABILITY_TERMS = (
@@ -121,7 +144,7 @@ _SUSTAINABILITY_TERMS = (
     r"renewable\w*",
     r"clean[\s-]?tech",
     r"clean[\s-]?energy",
-    r"green\s+(?:energy|hydrogen|building|finance|bond|tech|supply|manufacturing|mobility)",
+    r"green\s+(?:energy|hydrogen|buildings?|finance|bonds?|tech|supply|manufacturing|mobility)",
     r"hydrogen",
     r"hydropower",
     r"geothermal",
@@ -130,7 +153,7 @@ _SUSTAINABILITY_TERMS = (
     r"biofuel\w*",
     r"bess",
     r"energy\s+storage",
-    r"battery\s+(?:storage|pack|cell|management|recycling|engineer\w*)",
+    r"battery\s+(?:storage|pack|cells?|management|recycling|engineer\w*)",
     r"electric\s+vehicle\w*",
     r"\bev\b",
     r"charging\s+infrastructure",
@@ -245,26 +268,36 @@ def upsert_jobs_batched(supabase, table, jobs, batch_size=50, on_conflict="job_u
     for i in range(0, len(deduped), batch_size):
         batch = deduped[i : i + batch_size]
         try:
-            retry_call(
+            res = retry_call(
                 lambda b=batch: supabase.table(table)
                 .upsert(b, on_conflict=on_conflict, ignore_duplicates=ignore_duplicates)
                 .execute()
             )
-            saved += len(batch)
+            if ignore_duplicates and res is not None and isinstance(getattr(res, "data", None), list):
+                saved += len(res.data)
+            else:
+                saved += len(batch)
         except Exception as exc:
+            if not str(getattr(exc, "code", "")).startswith(("22", "23")):
+                raise
             if len(batch) == 1:
                 print(f"::error::Upsert failed for {batch[0].get('job_url')}: {exc}")
                 failed += 1
                 continue
             for row in batch:
                 try:
-                    retry_call(
+                    res = retry_call(
                         lambda r=row: supabase.table(table)
                         .upsert([r], on_conflict=on_conflict, ignore_duplicates=ignore_duplicates)
                         .execute()
                     )
-                    saved += 1
+                    if ignore_duplicates and res is not None and isinstance(getattr(res, "data", None), list):
+                        saved += len(res.data)
+                    else:
+                        saved += 1
                 except Exception as row_exc:
+                    if not str(getattr(row_exc, "code", "")).startswith(("22", "23")):
+                        raise
                     print(f"::error::Upsert failed for {row.get('job_url')}: {row_exc}")
                     failed += 1
     return saved, failed
@@ -291,10 +324,10 @@ def html_to_text(html) -> str:
     soup = BeautifulSoup(str(html), "html.parser")
     for tag in soup(["script", "style", "noscript", "template"]):
         tag.decompose()
-    for tag in soup.find_all(["p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"]):
+    for tag in soup.find_all(["p", "div", "br", "li", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"]):
         tag.insert_before("\n")
         tag.insert_after("\n")
-    return clean_text(soup.get_text())
+    return clean_text(soup.get_text(" "))
 
 
 def safe_url(base: str, href) -> str | None:
@@ -345,14 +378,18 @@ def parse_posted_date(value, prefer_day_first=True, now=None) -> str | None:
 
     rel = _RELATIVE_DATE_RE.search(low)
     if rel:
-        raw_num, plus, raw_unit = rel.group(1), rel.group(2), rel.group(3).lower()
+        raw_num, plus_left, raw_unit, plus_right = rel.group(1), rel.group(2), rel.group(3).lower(), rel.group(4)
+        plus = plus_left or plus_right
         # "30+ days ago" hides the true age; anchoring to today-30 lets it expire naturally on first insert.
         amount = 1 if raw_num in ("a", "an", "one") else int(raw_num)
         unit_key = raw_unit.rstrip("s")
         days = amount * _UNIT_DAYS.get(unit_key, _UNIT_DAYS.get(raw_unit, 1))
         if plus and unit_key == "day" and amount >= 30:
             days = amount
-        return (ref - timedelta(days=days)).isoformat()
+        try:
+            return (ref - timedelta(days=days)).isoformat()
+        except OverflowError:
+            return None
 
     if any(tok in low for tok in ("just now", "moments ago", "less than an hour")) or re.search(r"\btoday\b", low):
         return ref.isoformat()
@@ -378,12 +415,10 @@ def parse_experience_range(text) -> tuple[int | None, int | None]:
     s = str(text).strip()
     if not s or s.lower() in INVALID_HREFS:
         return None, None
-    if _MONTHS_ONLY_RE.match(s):
-        return 0, 0
 
-    s_clean = _FOUR_DIGIT_YEAR_RE.sub("", s)
-    if re.search(r"\bmonths?\b", s_clean, re.IGNORECASE) and not re.search(r"\b(?:years?|yrs?)\b", s_clean, re.IGNORECASE):
-        return 0, 0
+    s_clean = _FOUR_DIGIT_YEAR_RE.sub("", _ISO_DATE_STRIP_RE.sub("", s)).strip()
+    if not s_clean:
+        return None, None
 
     m = _MONTHS_TO_YEARS_RE.search(s_clean)
     if m:
@@ -391,15 +426,41 @@ def parse_experience_range(text) -> tuple[int | None, int | None]:
         if hi <= 40:
             return 0, hi
 
-    m = _EXP_RANGE_RE.search(s_clean) or _EXP_RANGE_CONTEXT_RE.search(s_clean)
+    if re.search(r"\b(?:months?|mos?)\b", s_clean, re.IGNORECASE) and not re.search(r"\b(?:years?|yrs?)\b", s_clean, re.IGNORECASE):
+        m = _MONTHS_RANGE_RE.search(s_clean)
+        if m:
+            lo_m, hi_m = int(float(m.group(1))), int(float(m.group(2)))
+            if hi_m < lo_m:
+                return None, None
+            return lo_m // 12, hi_m // 12
+        m = _MONTHS_UPTO_RE.search(s_clean)
+        if m:
+            val_m = int(float(m.group(1) or m.group(2)))
+            return 0, val_m // 12
+        m = _MONTHS_MIN_RE.search(s_clean)
+        if m:
+            qualifier, raw_val, plus = m.group(1), m.group(2), m.group(3)
+            yrs = int(float(raw_val)) // 12
+            if yrs > 0 and (qualifier or plus):
+                return yrs, None
+            return yrs, yrs
+        return 0, 0
+
+    m = _EXP_RANGE_RE.search(s_clean)
     if m:
         lo, hi = int(float(m.group(1))), int(float(m.group(2)))
-        if lo <= 40 and hi <= 40 and hi >= lo:
-            return lo, hi
+        if lo <= 40 and hi <= 40:
+            return (lo, hi) if hi >= lo else (None, None)
+
+    m = _EXP_BARE_RANGE_RE.fullmatch(s_clean)
+    if m:
+        lo, hi = int(float(m.group(1))), int(float(m.group(2)))
+        if lo <= 40 and hi <= 40:
+            return (lo, hi) if hi >= lo else (None, None)
 
     m = _EXP_UPTO_RE.search(s_clean)
     if m:
-        hi = int(float(m.group(1)))
+        hi = int(float(m.group(1) or m.group(2)))
         if hi <= 40:
             return 0, hi
 
@@ -419,7 +480,7 @@ def parse_experience_range(text) -> tuple[int | None, int | None]:
 def normalize_job_type(job_type, default=None):
     if not job_type or not isinstance(job_type, str):
         return default
-    jt = job_type.strip().lower()
+    jt = job_type.strip().lower().replace("_", " ")
     if not jt or jt in INVALID_HREFS:
         return default
     if re.search(r"\b(?:intern(?:ship)?|trainee|apprentice)\b", jt):

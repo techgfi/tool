@@ -133,8 +133,8 @@ ATS_CONFIG: Dict[str, Dict[str, object]] = {
         "domains": ("myworkdayjobs.com", "myworkdaysite.com"),
         "regex": (
             r"https?://("
-            r"[^./?#]+\.(?:wd\d+\.)?myworkdayjobs\.com(?:/(?:[a-z]{2}(?:-[A-Z]{2})?/)?(?!job\b)[^/?#]+)?"
-            r"|wd\d+\.myworkdaysite\.com/(?:[a-z]{2}(?:-[A-Z]{2})?/)?recruiting/([^/?#]+)(?:/(?!job\b)[^/?#]+)?"
+            r"[^./?#]+\.(?:wd\d+\.)?myworkdayjobs\.com(?:/(?:[a-z]{2}(?:-[A-Z]{2})?/)?(?!job\b|wday\b|assets\b|static\b)[^/?#]+)?"
+            r"|wd\d+\.myworkdaysite\.com/(?:[a-z]{2}(?:-[A-Z]{2})?/)?recruiting/([^/?#]+)(?:/(?!job\b|wday\b|assets\b|static\b)[^/?#]+)?"
             r")"
         ),
     },
@@ -192,7 +192,8 @@ def extract_urls_from_html(html: str) -> list[str]:
     text = unescape(html)
     urls = []
     for raw in re.findall(r'(?:https?:)?//[^\s"\'<>]+', text):
-        urls.append(f"https:{raw}" if raw.startswith("//") else raw)
+        cleaned = raw.rstrip("\\),;")
+        urls.append(f"https:{cleaned}" if cleaned.startswith("//") else cleaned)
     return urls
 
 
@@ -211,12 +212,27 @@ def reconstruct_url(text: str, ats: str) -> Optional[str]:
 
     if ats == "Workday":
         full_path = match.group(1).rstrip("/")
-        host = full_path.split("/", 1)[0].lower()
+        after = text[match.end() :]
+        parts = full_path.split("/")
+        host = parts[0].lower()
         sub = host.split(".", 1)[0]
         if sub in RESERVED_SLUGS and "myworkdaysite.com" not in host:
             return None
         if match.group(2) and match.group(2).lower() in RESERVED_SLUGS:
             return None
+        missing_site_slug = len(parts) == 1 or (
+            bool(match.group(2))
+            and (
+                (len(parts) == 3 and parts[1].lower() == "recruiting")
+                or (len(parts) == 4 and parts[2].lower() == "recruiting")
+            )
+        )
+        if missing_site_slug and re.match(r"^/(?:[a-z]{2}(?:-[a-z]{2})?/)?(?:wday|assets|static|job)(?:/|$)", after, re.IGNORECASE):
+            return None
+        if len(parts) > 1:
+            last_seg = parts[-1].lower()
+            if last_seg in {"wday", "assets", "static", "cdn", "job"} or re.fullmatch(r"[a-z]{2}(?:-[a-z]{2})?", last_seg):
+                return None
         return f"https://{full_path}"
 
     if ats == "Lever":

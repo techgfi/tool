@@ -281,3 +281,90 @@ test("the cron keys in the code match the ones in wrangler.toml", async () => {
   // Rebuild the two batch keys the same way a trigger would arrive.
   assert.deepEqual(configured.sort(), [MAIN_CRON, LEVEL5_CRON].sort());
 });
+
+test("status endpoint returns 405 for non-GET requests", async () => {
+  const response = await worker.fetch(
+    new Request("https://example.com/", { method: "POST" }),
+    ENV,
+  );
+  assert.equal(response.status, 405);
+  assert.equal(response.headers.get("Allow"), "GET");
+});
+
+test("missing GITHUB_OWNER, GITHUB_REPO, or GITHUB_REF throws before dispatching", async () => {
+  for (const key of ["GITHUB_OWNER", "GITHUB_REPO", "GITHUB_REF"]) {
+    const { calls, thrown } = await runScheduled({
+      cron: LEVEL5_CRON,
+      env: { ...ENV, [key]: "" },
+    });
+    assert.equal(calls.length, 0);
+    assert.match(thrown.message, new RegExp(`${key} is not set`));
+  }
+});
+
+test("owner and repo are percent-encoded in the dispatch URL", async () => {
+  const { calls } = await runScheduled({
+    cron: LEVEL5_CRON,
+    env: { ...ENV, GITHUB_OWNER: "my org", GITHUB_REPO: "tool/fork" },
+  });
+  assert.ok(
+    calls[0].url.startsWith(
+      "https://api.github.com/repos/my%20org/tool%2Ffork/actions/workflows/",
+    ),
+    calls[0].url,
+  );
+});
+
+test("HTTP-date Retry-After and x-ratelimit-reset trigger retry", async () => {
+  const realSetTimeout = globalThis.setTimeout;
+  const delays = [];
+  globalThis.setTimeout = (fn, ms) => {
+    delays.push(ms);
+    return realSetTimeout(fn, 0);
+  };
+  try {
+    const retryDate = new Date(Date.now() + 2000).toUTCString();
+    const { calls, thrown } = await runScheduled({
+      cron: LEVEL5_CRON,
+      respond: (n) => {
+        if (n === 1) {
+          return new Response("slow", {
+            status: 429,
+            headers: { "retry-after": retryDate },
+          });
+        }
+        if (n === 2) {
+          return new Response("limit", {
+            status: 403,
+            headers: {
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 3),
+            },
+          });
+        }
+        return new Response(null, { status: 204 });
+      },
+    });
+    assert.equal(thrown, null);
+    assert.equal(calls.length, 4);
+    assert.ok(delays.length === 2 && delays.every((d) => d > 0 && d <= 30_000));
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+});
+
+test("worst-case main batch stays within Cloudflare Free 50-subrequest limit", async () => {
+  const realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn) => realSetTimeout(fn, 0);
+  try {
+    const { calls, thrown } = await runScheduled({
+      cron: MAIN_CRON,
+      respond: () => new Response("boom", { status: 500 }),
+    });
+    assert.ok(thrown);
+    assert.equal(calls.length, 36);
+    assert.ok(calls.length < 50);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+});

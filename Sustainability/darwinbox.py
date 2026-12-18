@@ -106,7 +106,7 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
                             return
                         if "location" in label and not location:
                             location = val
-                        elif ("employee type" in label or "job type" in label or label == "type") and not job_type:
+                        elif ("employee type" in label or "employment type" in label or "job type" in label or label == "type") and not job_type:
                             job_type = val
                         elif ("department" in label or "function" in label) and not department:
                             department = val

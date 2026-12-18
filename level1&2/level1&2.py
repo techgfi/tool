@@ -194,8 +194,6 @@ async def crawl_with_depth(base: str, max_depth: int = 2, max_pages: int = MAX_C
             for u, t in extract_candidate_links(page, final_url):
                 if not looks_like_job_url(u, t):
                     continue
-                if contains_ats(u):
-                    return {"job_url": u, "confidence": 0.95, "method": "discovered-ats-link"}
                 if normalize_host(u) != base_host:
                     continue
                 if u not in visited and u not in queued:
@@ -277,21 +275,34 @@ async def process_supabase_companies(concurrency: int = 20):
             host_key = normalize_host(verified_origin)
             name_key = company_name.lower()
             already_exists = False
+            added_host = False
+            added_name = False
             async with state_lock:
                 if (host_key and host_key in existing_hosts) or name_key in existing_names:
                     already_exists = True
                 else:
-                    existing_hosts.add(host_key)
+                    if host_key:
+                        existing_hosts.add(host_key)
+                        added_host = True
                     existing_names.add(name_key)
+                    added_name = True
             if already_exists:
                 await asyncio.to_thread(update_status, list_id, "Already Exist")
                 stats["already_exist"] += 1
                 return
 
+            async def release_reservation():
+                async with state_lock:
+                    if added_host:
+                        existing_hosts.discard(host_key)
+                    if added_name:
+                        existing_names.discard(name_key)
+
             try:
                 res = await find_job_page_for_domain(verified_origin)
             except Exception as exc:
                 logger.warning("Discovery failed for %s (%s): %s", company_name, verified_origin, exc)
+                await release_reservation()
                 res = {"job_url": ""}
 
             if not res.get("job_url"):
@@ -313,12 +324,18 @@ async def process_supabase_companies(concurrency: int = 20):
             }
             try:
                 await asyncio.to_thread(insert_company, db_row)
-                await asyncio.to_thread(update_status, list_id, "Scanned")
-                stats["inserted"] += 1
             except Exception as exc:
                 logger.error("Insert failed for %s: %s", company_name, exc)
+                await release_reservation()
                 await asyncio.to_thread(update_status, list_id, "Insert Failed")
                 stats["insert_failed"] += 1
+                return
+            stats["inserted"] += 1
+            try:
+                await asyncio.to_thread(update_status, list_id, "Scanned")
+            except Exception as exc:
+                logger.error("Status update failed after insert for %s: %s", company_name, exc)
+                stats["status_update_failed"] += 1
 
     await asyncio.gather(*(worker(row) for row in rows))
     logger.info("Pipeline complete: %s", dict(stats))

@@ -106,31 +106,30 @@ def _seed_cookies(api_base: str, site_name: str) -> bool:
             try:
                 ui_url = f"{api_base}/hcmUI/CandidateExperience/en/sites/{site_name}"
                 response = page.goto(ui_url, timeout=30000, wait_until="domcontentloaded")
-                if response and response.status >= 400:
-                    return False
-                page.wait_for_timeout(2500)
-                clicked = False
-                for pattern in (r"All\s+Jobs", r"New\s+Jobs", r"Search\s+Jobs"):
-                    lnk = page.locator("a, span, div", has_text=re.compile(pattern, re.IGNORECASE)).first
-                    if lnk.count() > 0:
-                        try:
-                            lnk.scroll_into_view_if_needed()
-                            lnk.click(timeout=5000)
-                            page.wait_for_timeout(2500)
-                            clicked = True
-                            break
-                        except Exception:
-                            continue
-                if not clicked:
-                    fallback = page.locator("a", has_text=re.compile(r"\(\d+\)")).first
-                    if fallback.count() > 0:
-                        try:
-                            fallback.scroll_into_view_if_needed()
-                            fallback.click(timeout=5000)
-                            page.wait_for_timeout(2500)
-                        except Exception:
-                            pass
-                cookies = ctx.cookies()
+                if not (response and response.status >= 400):
+                    page.wait_for_timeout(2500)
+                    clicked = False
+                    for pattern in (r"All\s+Jobs", r"New\s+Jobs", r"Search\s+Jobs"):
+                        lnk = page.locator("a, span, div", has_text=re.compile(pattern, re.IGNORECASE)).first
+                        if lnk.count() > 0:
+                            try:
+                                lnk.scroll_into_view_if_needed()
+                                lnk.click(timeout=5000)
+                                page.wait_for_timeout(2500)
+                                clicked = True
+                                break
+                            except Exception:
+                                continue
+                    if not clicked:
+                        fallback = page.locator("a", has_text=re.compile(r"\(\d+\)")).first
+                        if fallback.count() > 0:
+                            try:
+                                fallback.scroll_into_view_if_needed()
+                                fallback.click(timeout=5000)
+                                page.wait_for_timeout(2500)
+                            except Exception:
+                                pass
+                    cookies = ctx.cookies()
             finally:
                 browser.close()
     except Exception as exc:
@@ -155,7 +154,10 @@ def _api_get(url: str, api_base: str, site_name: str) -> dict:
         try:
             resp = session.get(url, timeout=API_TIMEOUT)
             if resp.status_code in (401, 403) and session.cookies:
-                resp = requests.get(url, headers=HEADERS, timeout=API_TIMEOUT)
+                fallback = requests.get(url, headers=HEADERS, timeout=API_TIMEOUT)
+                if fallback.status_code == 200:
+                    session.cookies.clear()
+                resp = fallback
             resp.raise_for_status()
             data = resp.json()
             if isinstance(data, dict):
@@ -245,13 +247,17 @@ def scrape_company(target: dict, existing_urls: set[str], allow_ocs_fallback: bo
         data = _api_get(list_url, api_base, site_name)
         items = data.get("items") or []
         if not items:
+            if offset > 0:
+                print(f"::warning::Oracle API truncated for {company_name} at offset {offset}")
             break
         top = items[0]
         if offset == 0 and top.get("SiteNumber"):
             site_number = top["SiteNumber"]
         req_list = top.get("requisitionList") or []
-        total_count = top.get("TotalJobsCount") or 0
+        total_count = top.get("TotalJobsCount")
         if not req_list:
+            if offset > 0 and isinstance(total_count, int) and offset < total_count:
+                print(f"::warning::Oracle API empty page for {company_name} at offset {offset}/{total_count}")
             break
 
         page_new = 0
@@ -301,7 +307,7 @@ def scrape_company(target: dict, existing_urls: set[str], allow_ocs_fallback: bo
             break
         # Advance by actual page size returned, in case the tenant caps limit below 100.
         offset += len(req_list)
-        if offset >= total_count:
+        if isinstance(total_count, int) and total_count > 0 and offset >= total_count:
             break
         time.sleep(DELAY_SEC)
 

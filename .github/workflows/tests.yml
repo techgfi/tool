@@ -16,7 +16,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
-      - run: pip install beautifulsoup4 groq httpx postgrest python-dotenv RapidFuzz requests supabase
+      - run: pip install beautifulsoup4==4.14.3 groq==1.0.0 httpx==0.28.1 python-dotenv==1.2.1 RapidFuzz==3.14.3 requests==2.32.5 supabase==2.27.2
+      - run: pip install --dry-run -r requirements.txt
       - run: python -m unittest discover -s tests
 
   scheduler:

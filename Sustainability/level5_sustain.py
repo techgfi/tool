@@ -38,7 +38,7 @@ GENERIC_DEPARTMENTS = {
 }
 
 KEYWORD_RULES = [
-    (r"\b(ehs|hse|s\.?h\.?e\.?\s+(?:manager|officer|engineer|lead|specialist|coordinator|executive|director)|environmental\s+health|occupational\s+health|safety\s+(?:officer|engineer|manager)\s+.*(?:ehs|hse|env|plant|site)|health\s+and\s+safety)\b", "EHS / HSE (Environmental Health & Safety)"),
+    (r"\b(ehs|hse|hsse|s\.?h\.?e\.?\s+(?:manager|officer|engineer|lead|specialist|coordinator|executive|director)|environmental\s+health|occupational\s+health|safety\s+(?:officer|engineer|manager)\s+.*(?:ehs|hse|env|plant|site)|health\s+and\s+safety)\b", "EHS / HSE (Environmental Health & Safety)"),
     (r"\b(gri|sasb|tcfd|csrd|brsr|issb|tnfd|sbti|esg\s+(?:reporting|compliance|audit)|sustainability\s+(?:reporting|audit)|(?:carbon|ghg|environmental|energy|ehs)\s+(?:reporting|audit)|lca|life\s+cycle\s+assessment)\b", "Environmental, ESG & Sustainability"),
     (r"\b(climate\s+data|esg\s+data|esg\s+(?:analyst|analytics)|sustainability\s+(?:analyst|data)|climate\s+analytics|gis|geospatial)\b", "Climate Data & ESG Analytics"),
     (r"\b(solar|pv|photovoltaic|rooftop|distributed\s+energy|microgrid)\b", "Solar & Distributed Energy"),

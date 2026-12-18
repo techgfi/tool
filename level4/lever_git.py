@@ -86,10 +86,10 @@ def _get_json_list(session: requests.Session, url: str, params: dict, retries: i
     return None
 
 
-def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str) -> list[dict] | None:
+def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str) -> tuple[list[dict] | None, str]:
     board = _parse_lever_board(ats_url)
     if not board:
-        return None
+        return None, "fallback"
     api_host, slug = board
     hosts = [api_host, "api.lever.co" if "eu" in api_host else "api.eu.lever.co"]
     postings = []
@@ -104,8 +104,9 @@ def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str) -
             postings.extend(first)
             break
     if chosen_host is None:
-        return None
+        return None, "fallback"
 
+    truncated = False
     skip = len(postings)
     if len(postings) == API_LIMIT:
         for _ in range(MAX_API_PAGES - 1):
@@ -114,6 +115,10 @@ def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str) -
                 f"https://{chosen_host}/v0/postings/{slug}",
                 {"mode": "json", "limit": API_LIMIT, "skip": skip},
             )
+            if page is None:
+                print(f"::warning::Lever API truncated for {slug} at skip {skip}")
+                truncated = True
+                break
             if not page:
                 break
             postings.extend(page)
@@ -161,7 +166,7 @@ def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str) -
                 "original_description": _format_lever_description(post),
             }
         )
-    return jobs
+    return jobs, ("partial" if truncated else ("success" if jobs else "empty"))
 
 
 def _scrape_site_playwright(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
@@ -260,7 +265,7 @@ def run_discovery(supabase) -> int:
             continue
         scrape_uuid = str(uuid.uuid4())
         now_iso = datetime.now(timezone.utc).isoformat()
-        jobs = fetch_lever_api(session, ats_url, scrape_uuid)
+        jobs, status = fetch_lever_api(session, ats_url, scrape_uuid)
         if jobs is None:
             pw_pending.append((row, scrape_uuid, now_iso))
             continue
@@ -268,7 +273,7 @@ def run_discovery(supabase) -> int:
             {
                 "id": scrape_uuid,
                 "ats_website_id": row["id"],
-                "status": "success" if jobs else "empty",
+                "status": status,
                 "created_at": now_iso,
                 "updated_at": now_iso,
                 "finished_at": now_iso,

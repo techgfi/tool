@@ -44,7 +44,7 @@ CITY_STATE_MAP = {
     "jalgaon": ("Jalgaon", "Maharashtra"), "ahmednagar": ("Ahmednagar", "Maharashtra"),
     # Delhi / NCR
     "delhi": ("Delhi", "Delhi"), "new delhi": ("New Delhi", "Delhi"),
-    "delhi ncr": ("Delhi NCR", "Delhi"), "ncr": ("Delhi NCR", "Delhi"),
+    "delhi ncr": ("Delhi NCR", "Delhi"), "delhi-ncr": ("Delhi NCR", "Delhi"), "ncr": ("Delhi NCR", "Delhi"),
     "noida": ("Noida", "Uttar Pradesh"), "greater noida": ("Greater Noida", "Uttar Pradesh"),
     "noida extension": ("Noida", "Uttar Pradesh"),
     "gurugram": ("Gurugram", "Haryana"), "gurgaon": ("Gurugram", "Haryana"),
@@ -197,6 +197,13 @@ HARD_FOREIGN_MARKERS = {
 }
 
 REGION_MARKERS = {"europe", "eu", "emea", "apac", "latam", "americas", "global", "worldwide"}
+_AMBIGUOUS_INDIAN_CITIES = {"hyderabad", "delhi", "new delhi", "salem", "agra", "salt lake", "saltlake"}
+# Excludes "in" because it collides with India's ISO country code.
+_FOREIGN_REGION_ABBRS = {
+    "or", "ny", "on", "ca", "tx", "wa", "ut", "ks", "nj", "ma", "il", "ga",
+    "fl", "pa", "oh", "va", "co", "az", "nc", "sc", "mi", "mn", "mo", "md",
+    "wi", "bc", "qc", "ab", "mb", "sk", "ns", "nb",
+}
 
 
 def _compile_markers(markers):
@@ -209,6 +216,8 @@ def _compile_markers(markers):
 # (?<!\w)...(?!\w) handles markers ending in punctuation like "u.s." / "u.s.a."
 _ANY_FOREIGN_RE = _compile_markers(HARD_FOREIGN_MARKERS | REGION_MARKERS)
 INDIA_TOKEN_RE = re.compile(r"(?<!\w)india(?!\w)", re.IGNORECASE)
+_NEGATED_INDIA_RE = re.compile(r"\b(?:not|outside|non|ex(?:cluding)?)[\s-]+india\b", re.IGNORECASE)
+_NEGATED_REMOTE_RE = re.compile(r"\b(?:not|non|no)[\s-]+remote\b", re.IGNORECASE)
 REMOTE_RE = re.compile(r"\b(?:remote|work\s*from\s*home|wfh)\b", re.IGNORECASE)
 _WORK_MODE_QUALIFIERS_RE = re.compile(r"\b(?:hybrid|on[\s-]?site|full[\s-]?time|part[\s-]?time|ist)\b", re.IGNORECASE)
 
@@ -274,27 +283,59 @@ def lookup_city(fragment: str, score_cutoff=90):
 
 
 def _is_bare_remote(text: str) -> bool:
-    if not REMOTE_RE.search(text):
+    stripped = _NEGATED_REMOTE_RE.sub("", text)
+    if not REMOTE_RE.search(stripped):
         return False
-    remainder = REMOTE_RE.sub("", text)
+    remainder = REMOTE_RE.sub("", stripped)
     remainder = _WORK_MODE_QUALIFIERS_RE.sub("", remainder)
     return not re.sub(r"[\s,;/|()\-]+", "", remainder)
+
+
+def _is_hard_foreign_fragment(frag: str, allow_region_abbr: bool = False) -> bool:
+    norm = frag.strip().lower()
+    if not norm:
+        return False
+    bare = norm.rstrip(".")
+    if norm in HARD_FOREIGN_MARKERS or bare in HARD_FOREIGN_MARKERS:
+        return True
+    return allow_region_abbr and bare in _FOREIGN_REGION_ABBRS
 
 
 def _has_conflicting_foreign_fragment(fragments: list[str], saw_india: bool) -> bool:
     if saw_india:
         return False
-    return any(f.strip().lower() in HARD_FOREIGN_MARKERS for f in fragments)
+    return any(_is_hard_foreign_fragment(f) for f in fragments)
+
+
+def _expand_hyphenated_fragments(fragments: list[str]) -> list[str]:
+    out = []
+    for frag in fragments:
+        low = frag.lower()
+        if low in CITY_STATE_MAP or low in INDIAN_STATES or "-" not in frag:
+            out.append(frag)
+            continue
+        parts = [p.strip() for p in frag.split("-") if p.strip()]
+        if len(parts) == 2:
+            p0, p1 = parts[0].lower(), parts[1].lower()
+            if REMOTE_RE.fullmatch(p0) or REMOTE_RE.fullmatch(p1):
+                out.extend(parts)
+                continue
+            if (p0 in CITY_STATE_MAP or p0 in INDIAN_STATES) and (p1 in CITY_STATE_MAP or p1 in INDIAN_STATES):
+                out.extend(parts)
+                continue
+        out.append(frag)
+    return out
 
 
 def standardize_location_offline(cleaned: str) -> tuple[str, bool]:
     if not cleaned:
         return "", True
+    cleaned_no_neg_remote = _NEGATED_REMOTE_RE.sub("", cleaned)
     if _is_bare_remote(cleaned):
         return "Remote", True
 
-    is_remote = bool(REMOTE_RE.search(cleaned))
-    fragments = split_fragments(cleaned)
+    is_remote = bool(REMOTE_RE.search(cleaned_no_neg_remote))
+    fragments = _expand_hyphenated_fragments(split_fragments(cleaned_no_neg_remote))
     saw_india = any(f.lower() == "india" for f in fragments)
     if _has_conflicting_foreign_fragment(fragments, saw_india):
         return "", False
@@ -412,9 +453,10 @@ def standardize_location(raw_location, llm_complete=None, cache=None, fallback_t
 def offline_india_check(raw_location: str) -> bool | None:
     """Return True/False/None from raw location text.
 
-    Standalone conflicting foreign-geography fragments beat city names
-    ("Hyderabad, Pakistan", "Salt Lake, Utah"), while soft region tags or shift
-    notes ("Bengaluru (APAC)", "Hyderabad, US Shift") keep Indian city matches.
+    Negated India phrases return False. Unambiguous Indian cities/states accept
+    multi-location postings ("Bengaluru, UK", "Pune | Berlin"), while ambiguous
+    homonyms ("Hyderabad, Pakistan", "Salem, OR", "Delhi, NY") yield to foreign
+    fragments.
     """
     if _is_missing(raw_location):
         return False
@@ -422,21 +464,31 @@ def offline_india_check(raw_location: str) -> bool | None:
     if not low:
         return False
 
+    if _NEGATED_INDIA_RE.search(low):
+        return False
     if INDIA_TOKEN_RE.search(low):
         return True
 
-    fragments = split_fragments(re.sub(r"[()]", ", ", low))
-    if _has_conflicting_foreign_fragment(fragments, saw_india=False):
+    fragments = _expand_hyphenated_fragments(split_fragments(re.sub(r"[()]", ", ", low)))
+    norm_frags = [f.strip().lower() for f in fragments]
+    has_unambiguous_india = any(
+        (f in INDIAN_STATES or f in CITY_STATE_MAP) and f not in _AMBIGUOUS_INDIAN_CITIES
+        for f in norm_frags
+    )
+    if has_unambiguous_india:
+        return True
+
+    has_ambiguous_india = any(f in _AMBIGUOUS_INDIAN_CITIES for f in norm_frags)
+    if any(_is_hard_foreign_fragment(f, allow_region_abbr=has_ambiguous_india) for f in norm_frags):
         return False
 
-    for frag in fragments:
-        if frag in CITY_STATE_MAP or frag in INDIAN_STATES:
-            return True
+    if has_ambiguous_india:
+        return True
 
     if _ANY_FOREIGN_RE.search(low):
         return False
 
-    for frag in fragments:
+    for frag in norm_frags:
         if lookup_city(frag, score_cutoff=95):
             return True
     if _is_bare_remote(low):

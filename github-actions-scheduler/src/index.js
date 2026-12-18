@@ -48,8 +48,8 @@ const WORKFLOWS = {
 
 const GITHUB_API = "https://api.github.com";
 
-/** Attempts per workflow, including the first. */
-const MAX_ATTEMPTS = 3;
+/** Attempts per workflow (18 * 2 = 36, safely under Cloudflare Free's 50-subrequest limit). */
+const MAX_ATTEMPTS = 2;
 
 /**
  * Workflows dispatched at once. GitHub applies a secondary rate limit to bursts

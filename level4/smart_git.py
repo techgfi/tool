@@ -46,6 +46,10 @@ _POSTING_ID_RE = re.compile(r"smartrecruiters\.com/[^/?#]+/(\d+)", re.IGNORECASE
 _THREAD_LOCAL = threading.local()
 
 
+def _label(obj) -> str:
+    return clean_text(obj.get("label")) if isinstance(obj, dict) else ""
+
+
 def _extract_company_slug(ats_url: str) -> str | None:
     parsed = urlparse((ats_url or "").strip())
     if "smartrecruiters.com" not in parsed.netloc.lower():
@@ -148,9 +152,9 @@ def fetch_via_api(ats_url: str, scrape_uuid: str) -> tuple[list[dict] | None, st
                 continue
             seen_ids.add(posting_id)
             added += 1
-            emp_type = clean_text((item.get("typeOfEmployment") or {}).get("label"))
-            dept = clean_text((item.get("department") or {}).get("label"))
-            industry = clean_text((item.get("industry") or {}).get("label"))
+            emp_type = _label(item.get("typeOfEmployment"))
+            dept = _label(item.get("department"))
+            industry = _label(item.get("industry"))
             jobs.append(
                 {
                     "created_at": now_iso,
@@ -182,15 +186,15 @@ def fetch_posting_detail_api(slug: str, posting_id: str) -> dict | None:
     data = _get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{posting_id}")
     if not data:
         return None
-    raw_jt = clean_text((data.get("typeOfEmployment") or {}).get("label"))
+    raw_jt = _label(data.get("typeOfEmployment"))
     posting_url = safe_url("", data.get("postingUrl"))
     return {
         "job_url": posting_url,
         "original_description": _format_job_ad(data.get("jobAd")),
         "location": _format_api_location(data.get("location")),
         "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
-        "department": clean_text((data.get("department") or {}).get("label")) or None,
-        "industry": clean_text((data.get("industry") or {}).get("label")) or None,
+        "department": _label(data.get("department")) or None,
+        "industry": _label(data.get("industry")) or None,
         "published_date": parse_posted_date(data.get("releasedDate")),
     }
 
@@ -377,9 +381,16 @@ def run_discovery(supabase) -> int:
             return item
 
         with ThreadPoolExecutor(max_workers=8) as pool:
-            futures = [pool.submit(_enrich_one, j) for j in api_new]
-            for f in as_completed(futures):
-                rec = f.result()
+            future_map = {pool.submit(_enrich_one, j): j for j in api_new}
+            for f in as_completed(future_map):
+                orig = future_map[f]
+                try:
+                    rec = f.result()
+                except Exception as exc:
+                    print(f"::warning::SmartRecruiters detail enrich failed for {orig.get('job_url')}: {exc}")
+                    rec = orig
+                    rec.pop("slug", None)
+                    rec.pop("posting_id", None)
                 if rec["job_url"] not in existing_urls:
                     enriched_api.append(rec)
 
@@ -501,7 +512,12 @@ async def run_enrichment(supabase):
         future_map = {pool.submit(_try_api, j): j for j in jobs}
         for f in as_completed(future_map):
             job = future_map[f]
-            detail = f.result()
+            try:
+                detail = f.result()
+            except Exception as exc:
+                print(f"::warning::SmartRecruiters API detail failed for {job['job_url']}: {exc}")
+                pw_jobs.append(job)
+                continue
             if detail and detail.get("original_description"):
                 payload = {
                     "original_description": detail["original_description"],

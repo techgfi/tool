@@ -1,3 +1,6 @@
-scrapling[fetchers]==0.3.14
+scrapling==0.3.14
+curl_cffi==0.14.0
+browserforge==1.2.3
+playwright==1.57.0
 supabase==2.27.2
 python-dotenv==1.2.1

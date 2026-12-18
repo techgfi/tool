@@ -1,7 +1,12 @@
+# For CPU-only PyTorch, install torch==2.10.0 from https://download.pytorch.org/whl/cpu first.
 beautifulsoup4==4.14.3
 groq==1.0.0
 httpx==0.28.1
+huggingface-hub==0.36.0
 python-dotenv==1.2.1
 RapidFuzz==3.14.3
+requests==2.32.5
 sentence-transformers==5.2.0
 supabase==2.27.2
+tokenizers==0.22.2
+transformers==4.57.6

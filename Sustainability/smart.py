@@ -38,6 +38,10 @@ _POSTING_ID_RE = re.compile(r"smartrecruiters\.com/[^/?#]+/(\d+)", re.IGNORECASE
 _THREAD_LOCAL = threading.local()
 
 
+def _label(obj) -> str:
+    return clean_text(obj.get("label")) if isinstance(obj, dict) else ""
+
+
 def _extract_slug(url: str) -> str | None:
     parsed = urlparse((url or "").strip())
     if "smartrecruiters.com" not in parsed.netloc.lower():
@@ -142,7 +146,7 @@ def _discover_api(target: dict, existing_urls: set[str], existing_ids: set[str],
             if posting_id in existing_ids or posting_id in seen_ids:
                 continue
             seen_ids.add(posting_id)
-            raw_jt = clean_text((item.get("typeOfEmployment") or {}).get("label"))
+            raw_jt = _label(item.get("typeOfEmployment"))
             discovered.append(
                 {
                     "company_sustain_id": target["company_sustain_id"],
@@ -152,7 +156,7 @@ def _discover_api(target: dict, existing_urls: set[str], existing_ids: set[str],
                     "posting_id": posting_id,
                     "location": _format_api_location(item.get("location")),
                     "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
-                    "department": clean_text((item.get("department") or {}).get("label")) or None,
+                    "department": _label(item.get("department")) or None,
                     "published_date": parse_posted_date(item.get("releasedDate")),
                 }
             )
@@ -168,19 +172,21 @@ def _discover_api(target: dict, existing_urls: set[str], existing_ids: set[str],
 def _fetch_detail_api(job: dict) -> dict | None:
     data = _get_json(f"https://api.smartrecruiters.com/v1/companies/{job['slug']}/postings/{job['posting_id']}")
     if not data:
+        print(f"::warning::SmartRecruiters detail API failed for {job['job_url']}")
         return None
     description = _format_job_ad(data.get("jobAd"))
     if not description:
+        print(f"::warning::SmartRecruiters detail API missing description for {job['job_url']}")
         return None
     canonical_url = safe_url("", data.get("postingUrl")) or job["job_url"]
-    raw_jt = clean_text((data.get("typeOfEmployment") or {}).get("label"))
+    raw_jt = _label(data.get("typeOfEmployment"))
     return {
         "company_sustain_id": job["company_sustain_id"],
         "title": job["title"],
         "job_url": canonical_url,
         "location": _format_api_location(data.get("location")) or job["location"],
         "job_type": normalize_job_type(raw_jt) or (raw_jt or job["job_type"]),
-        "department": clean_text((data.get("department") or {}).get("label")) or job["department"],
+        "department": _label(data.get("department")) or job["department"],
         "published_date": parse_posted_date(data.get("releasedDate")) or job["published_date"],
         "original_description": description,
         "is_active": True,
@@ -344,9 +350,14 @@ def run():
     if api_discovered:
         batch = []
         with ThreadPoolExecutor(max_workers=8) as pool:
-            futures = [pool.submit(_fetch_detail_api, j) for j in api_discovered]
-            for f in as_completed(futures):
-                rec = f.result()
+            future_map = {pool.submit(_fetch_detail_api, j): j for j in api_discovered}
+            for f in as_completed(future_map):
+                job = future_map[f]
+                try:
+                    rec = f.result()
+                except Exception as exc:
+                    print(f"::warning::SmartRecruiters detail worker failed for {job['job_url']}: {exc}")
+                    continue
                 if not rec or rec["job_url"] in existing_urls:
                     continue
                 batch.append(rec)
