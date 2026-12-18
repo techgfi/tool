@@ -1,50 +1,30 @@
 import os
-import time
 import re
 import random
 import string
 import pandas as pd
 import torch
-import requests
 from dotenv import load_dotenv
 from supabase import create_client, Client
 from urllib.parse import urlparse, urlunparse
 from rapidfuzz import process, fuzz
 from sentence_transformers import SentenceTransformer, util
-from groq import Groq, RateLimitError
+from pathlib import Path
+import sys
+
+# Support the direct script entry points used by Actions.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from publishing import Enrichment, publish
 
 load_dotenv()
 
-TARGET_TABLE = "jobs_uploadable_wp"
 SOURCE_TABLE = "jobs"
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
-GROQ_API_KEYS = [
-    os.getenv("API_KEY1"),
-    os.getenv("API_KEY2"),
-    os.getenv("API_KEY3"),
-    os.getenv("API_KEY4"),
-    os.getenv("API_KEY5"),
-    os.getenv("API_KEY6"),
-]
-
-GROQ_API_KEYS = [k for k in GROQ_API_KEYS if k]
-
-for i, key in enumerate(GROQ_API_KEYS, start=1):
-    print(f"API_KEY{i}: {key}")
-
-GROQ_MODELS = [
-    "openai/gpt-oss-120b",
-    "qwen/qwen3.6-27b"
-]
-
-current_key_index = 0
-current_model_index = 0
-
-BATCH_SIZE = 50
-Rate_Limit_Sleep = 1
+enrichment = Enrichment()
 
 UTM_QUERY_PARAM = "ref=growthforimpact.co&utm_source=growthforimpact.co&utm_medium=referral"
 
@@ -352,43 +332,9 @@ def post_process_location(llm_output: str) -> str:
         cities.remove(country)
     return f"{', '.join(cities[:2])}, {country}"
 
-def call_groq_location(cleaned_loc: str, retries: int = 3):
-    """Call Groq for a single location, retrying on transient errors.
-    Uses the same key-rotation pool as the rest of the pipeline (current_key_index)."""
-    global current_key_index
+def call_groq_location(cleaned_loc: str):
+    return enrichment.complete(LOCATION_PROMPT_TEMPLATE.format(location=cleaned_loc))
 
-    total_keys = len(GROQ_API_KEYS)
-    if total_keys == 0:
-        return None
-
-    for attempt in range(retries):
-        active_key = GROQ_API_KEYS[current_key_index]
-
-        try:
-            client = Groq(api_key=active_key)
-            response = client.chat.completions.create(
-                model="openai/gpt-oss-120b",
-                messages=[{"role": "user", "content": LOCATION_PROMPT_TEMPLATE.format(location=cleaned_loc)}],
-                temperature=0,
-                max_tokens=300,  # reasoning model needs headroom beyond just the answer
-            )
-            choice = response.choices[0]
-            content = choice.message.content.strip() if choice.message.content else ""
-
-            if not content and choice.finish_reason == "length":
-                print(f"  [WARN] LLM truncated before producing content for '{cleaned_loc}'")
-            return content
-
-        except RateLimitError:
-            print(f"Rate limit hit (location) for '{cleaned_loc}'. Rotating key...")
-            current_key_index = (current_key_index + 1) % total_keys
-            time.sleep(2)
-
-        except Exception as e:
-            print(f"Groq location call failed (attempt {attempt+1}/{retries}) for '{cleaned_loc}': {e}")
-            time.sleep(2 * (attempt + 1))
-
-    return None
 
 def standardize_single_location(raw_location: str) -> str:
     """Standardize a single location: offline lookup first, LLM only as fallback."""
@@ -435,17 +381,6 @@ def standardize_location(raw_location: str) -> str:
 # ==================================================
 # UTILS & HELPERS
 # ==================================================
-
-def supabase_execute_with_retry(query_builder, retries=5):
-    for attempt in range(retries):
-        try:
-            return query_builder.execute()
-        except Exception as e:
-            wait_time = (attempt + 1) * 2
-            print(f"Network Error (Attempt {attempt+1}): {e}")
-            time.sleep(wait_time)
-    print("Critical: Supabase request failed.")
-    return None
 
 def generate_slug(job_title, company_name):
     def slugify(text):
@@ -499,28 +434,13 @@ def clean_utm_url(url):
     except Exception:
         return url
 
-def cleanup_old_jobs():
-    # CHANGED: Using 90 days instead of 3 months
-    cutoff_date = (pd.Timestamp.utcnow() - pd.DateOffset(days=90)).strftime("%Y-%m-%d")
-    try:
-        res = (
-            supabase.table(TARGET_TABLE)
-            .delete()
-            .lt("published_at", cutoff_date)
-            .execute()
-        )
-        deleted_count = len(res.data) if res and res.data else 0
-        print(f"🗑️ Deleted {deleted_count} jobs published more than 90 days ago from {TARGET_TABLE}")
-    except Exception as e:
-        print(f"❌ Cleanup failed: {e}")
-
 def calculate_experience_string(min_exp, max_exp):
     try:
         mn = int(min_exp) if pd.notna(min_exp) else 0
         mx = int(max_exp) if pd.notna(max_exp) else 0
 
         if mn < 1 and mx < 1:
-            return None 
+            return None
 
         if mx > mn:
             return f"{mn}-{mx} years"
@@ -528,46 +448,6 @@ def calculate_experience_string(min_exp, max_exp):
             return f"{mn}+ years"
     except:
         return None
-
-def call_groq_with_retry(prompt):
-    global current_key_index, current_model_index
-    total_keys = len(GROQ_API_KEYS)
-    total_models = len(GROQ_MODELS)
-    max_attempts = total_keys * total_models
-    attempts = 0
-
-    while attempts < max_attempts:
-        active_key = GROQ_API_KEYS[current_key_index]
-        active_model = GROQ_MODELS[current_model_index]
-        client = Groq(api_key=active_key)
-
-        try:
-            response = client.chat.completions.create(
-                model=active_model,
-                messages=[
-                    {"role": "system", "content": "You are a strict job description cleaner. You never explain, infer, or add content."},
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=0.2,
-                max_tokens=1000
-            )
-            return response.choices[0].message.content.strip()
-
-        except RateLimitError:
-            print(f"Rate Limit: Key ...{active_key[-6:]} | Model {active_model}")
-            current_key_index = (current_key_index + 1) % total_keys
-            if current_key_index == 0:
-                print("Switching Model to fallback...")
-                current_model_index = (current_model_index + 1) % total_models
-                if current_model_index == 0:
-                    print("ALL KEYS EXHAUSTED. Pause for 2 mins...")
-                    time.sleep(120)
-            attempts += 1
-
-        except Exception as e:
-            print(f"Groq Error: {e}")
-            return None
-    return None
 
 def normalize_job_type(job_type):
     jt = job_type.lower() if isinstance(job_type, str) and job_type.strip() else ""
@@ -590,107 +470,6 @@ def normalize_job_type(job_type):
 # ==================================================
 # DESCRIPTION CLEANING LOGIC (With Enforcement)
 # ==================================================
-
-def enforce_structural_rules(text):
-    if not text:
-        return ""
-
-    sections = {"ROLE": [], "REQUIREMENTS": [], "BENEFITS": []}
-    current_section = None
-
-    placeholder_phrases = (
-        "not mentioned",
-        "not provided",
-        "not listed",
-        "not specified",
-        "no specific",
-        "no particular",
-        "no information",
-        "none",
-        "n/a",
-        "(",
-        ")"
-    )
-
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-
-        heading = line.upper()
-
-        if heading in ("ROLE", "RESPONSIBILITIES"):
-            current_section = "ROLE"
-            continue
-
-        if heading in ("REQUIREMENTS", "QUALIFICATIONS"):
-            current_section = "REQUIREMENTS"
-            continue
-
-        if heading in ("BENEFITS", "PERKS"):
-            current_section = "BENEFITS"
-            continue
-
-        if current_section and line.startswith("-"):
-            if not any(p in line.lower() for p in placeholder_phrases):
-                sections[current_section].append(line)
-
-    # ROLE must always exist
-    if not sections["ROLE"]:
-        return ""
-
-    output = []
-    output.append("ROLE")
-    output.extend(sections["ROLE"])
-
-    # REQUIREMENTS only if real bullets exist
-    if sections["REQUIREMENTS"]:
-        output.append("")
-        output.append("REQUIREMENTS")
-        output.extend(sections["REQUIREMENTS"])
-
-    # BENEFITS only if real bullets exist
-    if sections["BENEFITS"]:
-        output.append("")
-        output.append("BENEFITS")
-        output.extend(sections["BENEFITS"])
-
-    return "\n".join(output)
-
-def clean_description_groq(text):
-    if not text or len(str(text)) < 50:
-        return ""
-    
-    prompt = f"""
-You are a job description cleaner and formatter.
-
-Task:
-Extract and structure the job description into these three sections:
-
-ROLE
-- List all the key tasks and responsibilities using bullets that begin with '-'.
-
-REQUIREMENTS
-- List all skills, experience, and qualifications needed using bullets with '-'.
-
-BENEFITS
-- List benefits or perks offered using bullets with '-'.
-
-Formatting rules:
-- Use the headings exactly as: ROLE, REQUIREMENTS, BENEFITS
-- In case the job description doesn't list any benefits or perks, have only 2 headings- ROLE and REQUIREMENTS. In such cases don't have a separate section for BENEFITS.
-- Leave a blank line between each section.
-- Do not include company introductions, marketing fluff, culture statements, About company stuff or legal disclaimers.
-- Output only plain text (no commentary or emoticons)
-
-Input job posting:
-<<<{text}>>>
-"""
-    raw_response = call_groq_with_retry(prompt)
-    if not raw_response:
-        return ""
-    
-    return enforce_structural_rules(raw_response)
 
 def clean_val(val):
     if pd.isna(val):
@@ -737,166 +516,61 @@ def extract_company_data(row):
 # MAIN PIPELINE
 # ==================================================
 
+def build_row(row):
+    generated_description = enrichment.description(row["original_description"])
+    # Prioritize 'department' if it exists, otherwise use 'title'
+    source_dept_text = row.get("department") or row.get("title")
+    mapped_department = map_department(source_dept_text)
+
+    comp_data = extract_company_data(row)
+    company_name = comp_data["name"]
+
+    job_url_cleaned = clean_utm_url(row.get("job_url"))
+    company_website_cleaned = clean_utm_url(comp_data["homepage_url"])
+
+    internal_slug = generate_slug(row.get("title"), company_name)
+
+    min_e = row.get("min_exp")
+    max_e = row.get("max_exp")
+    exp_range = calculate_experience_string(min_e, max_e)
+
+    # Standardize location (offline lookup first, LLM fallback second)
+    raw_location = row.get("location")
+    standardized_location = standardize_location(raw_location)
+
+    return {
+        "job_id": int(clean_val(row["id"])),
+        "source_table": SOURCE_TABLE,  # Tag source to avoid conflicts with jobs_sustain pipeline
+
+        "company_name": company_name,
+        "company_website": company_website_cleaned,
+
+        "job_url": job_url_cleaned,
+        "title": clean_val(row.get("title")),
+        "published_at": row["published_date"],
+
+        "min_ex": int(min_e) if pd.notna(min_e) else None,
+        "max_ex": int(max_e) if pd.notna(max_e) else None,
+        "experience_range": exp_range,
+
+        "location": standardized_location,
+        "job_type": normalize_job_type(row.get("job_type")),
+
+        "logo_file": clean_val(comp_data["logo_file_name"]),
+        "internal_slug": internal_slug,
+        "generated_description": generated_description,
+        "company_description": clean_val(comp_data["description"]),
+
+        "department": mapped_department,
+        "industry": clean_val(row.get("industry")),
+        "is_synced": False,
+    }
+
+
 def run_pipeline():
-    cleanup_old_jobs()
-    print(f"Starting Optimized Pipeline -> Target: {TARGET_TABLE}")
-    print("   - Filter: Job ID Exists in Target")
-    print("   - Filter: Description words <= 50")  # CHANGED: 20 to 50
-    print("   - Filter: Published Date > 90 days ago")  # CHANGED: 3 months to 90 days
-    print("   - Added: Location Standardization (offline lookup + LLM fallback)")
+    return publish(supabase, SOURCE_TABLE, "*, scrapes(ats_website(companies(name, homepage_url, logo_file_name, description)))",
+                   enrichment, build_row)
 
-    offset = 0
-    total_processed = 0
-
-    # CHANGED: Using 90 days instead of 3 months
-    cutoff_date = pd.Timestamp.now(tz="UTC") - pd.DateOffset(days=90)
-
-    while True:
-        print(f"\nFetching batch: Rows {offset} to {offset + BATCH_SIZE}...")
-
-        query = "*, scrapes(ats_website(companies(name, homepage_url, logo_file_name, description)))"
-
-        query_builder = (
-            supabase.table(SOURCE_TABLE)
-            .select(query)
-            .eq("is_active", True)
-            .range(offset, offset + BATCH_SIZE - 1)
-        )
-
-        res = supabase_execute_with_retry(query_builder)
-
-        if not res or not res.data:
-            print("Source exhausted. Pipeline Finished.")
-            break
-
-        df = pd.DataFrame(res.data)
-
-        batch_ids = df["id"].tolist()
-
-        check_query = (
-            supabase.table(TARGET_TABLE)
-            .select("job_id")
-            .in_("job_id", batch_ids)
-            .eq("source_table", SOURCE_TABLE)  # Only check this pipeline's records
-        )
-
-        check_res = supabase_execute_with_retry(check_query)
-
-        existing_ids = set()
-        if check_res and check_res.data:
-            existing_ids = {item["job_id"] for item in check_res.data}
-
-        mask_new_id = ~df["id"].isin(existing_ids)
-
-        df["word_count"] = df["original_description"].apply(
-            lambda x: len(str(x).split()) if pd.notna(x) else 0
-        )
-        mask_long_desc = df["word_count"] > 50  # This stays as > 50
-
-        df["published_date_dt"] = pd.to_datetime(
-            df["published_date"], errors="coerce", utc=True
-        )
-        mask_fresh_date = (df["published_date_dt"].notna()) & (df["published_date_dt"] >= cutoff_date)
-
-        final_mask = mask_new_id & mask_long_desc & mask_fresh_date
-        df_clean = df[final_mask].copy()
-
-        skipped_exists = (~mask_new_id).sum()
-        skipped_short = (mask_new_id & ~mask_long_desc).sum()
-        skipped_old = (mask_new_id & mask_long_desc & ~mask_fresh_date).sum()
-
-        if skipped_exists > 0:
-            print(f"Skipped {skipped_exists} jobs (Already Exist)")
-        if skipped_short > 0:
-            print(f"Skipped {skipped_short} jobs (Desc <= 50 words)")  # CHANGED: 20 to 50
-        if skipped_old > 0:
-            print(f"Skipped {skipped_old} jobs (Older than 90 days)")  # CHANGED: 3 months to 90 days
-
-        if df_clean.empty:
-            print("Batch fully filtered out. Next...")
-            offset += BATCH_SIZE
-            continue
-
-        print(f"Processing {len(df_clean)} valid jobs...")
-        processed_rows = []
-
-        for _, row in df_clean.iterrows():
-            job_id = row["id"]
-
-            raw_desc = row.get("original_description", "")
-            generated_description = clean_description_groq(raw_desc)
-
-            if not generated_description:
-               print(f"Skipping Job ID {job_id} due to empty/invalid generated description.")
-               continue
-
-            # Prioritize 'department' if it exists, otherwise use 'title'
-            source_dept_text = row.get("department") or row.get("title")
-            mapped_department = map_department(source_dept_text)
-
-            comp_data = extract_company_data(row)
-            company_name = comp_data["name"]
-
-            job_url_cleaned = clean_utm_url(row.get("job_url"))
-            company_website_cleaned = clean_utm_url(comp_data["homepage_url"])
-
-            internal_slug = generate_slug(row.get("title"), company_name)
-            
-            published_at_str = None
-            if pd.notna(row.get("published_date")):
-                 try:
-                     published_at_str = pd.to_datetime(row["published_date"]).strftime("%Y-%m-%d")
-                 except:
-                     published_at_str = None
-
-            min_e = row.get("min_exp")
-            max_e = row.get("max_exp")
-            exp_range = calculate_experience_string(min_e, max_e)
-
-            # Standardize location (offline lookup first, LLM fallback second)
-            raw_location = row.get("location")
-            standardized_location = standardize_location(raw_location)
-
-            final_obj = {
-                "job_id": int(clean_val(row["id"])),
-                "source_table": SOURCE_TABLE,  # Tag source to avoid conflicts with jobs_sustain pipeline
-
-                "company_name": company_name,
-                "company_website": company_website_cleaned,
-
-                "job_url": job_url_cleaned,
-                "title": clean_val(row.get("title")),
-                "published_at": published_at_str,
-                
-                "min_ex": int(min_e) if pd.notna(min_e) else None,
-                "max_ex": int(max_e) if pd.notna(max_e) else None,
-                "experience_range": exp_range,
-
-                "location": standardized_location,
-                "job_type": normalize_job_type(row.get("job_type")),
-
-                "logo_file": clean_val(comp_data["logo_file_name"]),
-                "internal_slug": internal_slug,
-                "generated_description": generated_description,
-                "company_description": clean_val(comp_data["description"]),
-
-                "department": mapped_department,
-                "industry": clean_val(row.get("industry")),
-                "is_synced": False,
-            }
-
-            processed_rows.append(final_obj)
-
-        if processed_rows:
-            print(f"Upserting {len(processed_rows)} rows to {TARGET_TABLE}...")
-            upsert_query = supabase.table(TARGET_TABLE).upsert(processed_rows)
-            upsert_res = supabase_execute_with_retry(upsert_query)
-            if upsert_res:
-                total_processed += len(processed_rows)
-                print(f"Success. Total: {total_processed}")
-
-        offset += BATCH_SIZE
-        time.sleep(Rate_Limit_Sleep)
 
 if __name__ == "__main__":
     run_pipeline()

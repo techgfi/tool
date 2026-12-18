@@ -34,8 +34,6 @@ GROQ_API_KEYS = [
 
 GROQ_API_KEYS = [k for k in GROQ_API_KEYS if k]
 
-for i, key in enumerate(GROQ_API_KEYS, start=1):
-    print(f"API_KEY{i}: {key}")
 
 GROQ_MODELS = [
     "openai/gpt-oss-120b",
@@ -243,7 +241,7 @@ def call_groq_with_retry(prompt):
             return response.choices[0].message.content.strip()
 
         except RateLimitError:
-            print(f"Rate Limit: Key ...{active_key[-6:]} | Model {active_model}")
+            print(f"Rate Limit: Model {active_model}")
             current_key_index = (current_key_index + 1) % total_keys
             if current_key_index == 0:
                 print("Switching Model to fallback...")
@@ -254,7 +252,7 @@ def call_groq_with_retry(prompt):
             attempts += 1
 
         except Exception as e:
-            print(f"Groq Error: {e}")
+            print(f"Groq Error: {type(e).__name__}")
             return None
     return None
 
