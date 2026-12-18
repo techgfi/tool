@@ -1,0 +1,7 @@
+beautifulsoup4==4.14.3
+groq==1.0.0
+httpx==0.28.1
+python-dotenv==1.2.1
+RapidFuzz==3.14.3
+sentence-transformers==5.2.0
+supabase==2.27.2

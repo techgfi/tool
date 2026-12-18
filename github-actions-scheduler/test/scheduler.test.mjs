@@ -196,11 +196,11 @@ test("a rate-limited 403 is retried", async () => {
   assert.ok(calls.length > 2, "expected retries after a rate-limited 403");
 });
 
-test("an unrecognised cron dispatches nothing", async () => {
+test("an unrecognised cron throws without dispatching anything", async () => {
   const { calls, logs, thrown } = await runScheduled({ cron: "0 0 * * *" });
 
   assert.equal(calls.length, 0);
-  assert.equal(thrown, null);
+  assert.match(thrown.message, /Unrecognised cron expression/);
   assert.equal(eventsIn(logs)[0].event, "unknown_cron");
 });
 
@@ -244,7 +244,8 @@ test("every scheduled workflow name matches a real file in .github/workflows", a
   const missing = scheduled.filter((file) => !onDisk.has(file));
   assert.deepEqual(missing, [], "scheduled workflows with no file on disk");
 
-  const unscheduled = [...onDisk].filter((file) => !scheduled.includes(file));
+  const ciOnly = new Set(["tests.yml"]);
+  const unscheduled = [...onDisk].filter((file) => !ciOnly.has(file) && !scheduled.includes(file));
   assert.deepEqual(unscheduled, [], "workflow files no schedule triggers");
 });
 
@@ -253,7 +254,7 @@ test("no workflow still carries its own schedule: trigger", async () => {
   const dir = new URL("../../.github/workflows/", import.meta.url);
 
   const offenders = readdirSync(dir)
-    .filter((file) => file.endsWith(".yml") || file.endsWith(".yaml"))
+    .filter((file) => (file.endsWith(".yml") || file.endsWith(".yaml")) && file !== "tests.yml")
     .filter((file) => {
       const text = readFileSync(new URL(file, dir), "utf8");
       // Strip comments first: the replacement comment mentions "schedule:".

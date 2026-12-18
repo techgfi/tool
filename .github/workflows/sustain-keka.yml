@@ -1,22 +1,26 @@
 name: Running sustain-keka URLs
 
 on:
-  # Runs once immediately on every deploy to main. The recurring schedule now
-  # lives in the github-actions-scheduler Cloudflare Worker, which dispatches
-  # this workflow at fixed IST times via workflow_dispatch. A schedule: block
-  # here would double-run it.
   push:
     branches: [main]
+    paths:
+      - "Sustainability/keka.py"
+      - "scraper_utils.py"
+      - "requirements-scraper.txt"
+      - ".github/workflows/sustain-keka.yml"
   workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: api_key
-
-    env:
-      SUPABASE_URL: ${{secrets.SUPABASE_URL}}
-      SUPABASE_KEY: ${{secrets.SUPABASE_KEY}}
 
     steps:
       - uses: actions/checkout@v4
@@ -26,43 +30,37 @@ jobs:
         with:
           python-version: "3.10"
 
-      # Restores the whole virtualenv. Every workflow in this repo installs the
-      # same requirements.txt, so they all share one cache entry - whichever
-      # runs first each day populates it for the rest. On a hit the install
-      # step below is skipped entirely: no pip, no downloads. The key includes
-      # the exact Python patch version because a venv symlinks into it.
       - name: Restore Python venv
         id: cache-venv
         uses: actions/cache@v4
         with:
           path: .venv
-          key: venv-${{ github.event.repository.name }}-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements.txt') }}
+          key: venv-${{ github.event.repository.name }}-scraper-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements-scraper.txt') }}
 
       - name: Install dependencies
         if: steps.cache-venv.outputs.cache-hit != 'true'
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
-          .venv/bin/pip install -r requirements.txt
+          .venv/bin/pip install -r requirements-scraper.txt
 
-      # Browser binaries (~150 MB) live in ~/.cache/ms-playwright, outside the
-      # venv, so they need their own cache entry.
-      - name: Restore Playwright browsers
+      - name: Restore Playwright chromium
         id: cache-playwright
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('requirements-scraper.txt') }}
 
-      - name: Install Playwright browsers
+      - name: Install Playwright chromium
         if: steps.cache-playwright.outputs.cache-hit != 'true'
-        run: .venv/bin/python -m playwright install --with-deps
+        run: .venv/bin/python -m playwright install --with-deps chromium
 
-      # Cached browsers still need the apt system libraries on a fresh runner.
       - name: Install Playwright system deps
         if: steps.cache-playwright.outputs.cache-hit == 'true'
-        run: .venv/bin/python -m playwright install-deps
+        run: .venv/bin/python -m playwright install-deps chromium
 
       - name: Run script
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: .venv/bin/python "Sustainability/keka.py"

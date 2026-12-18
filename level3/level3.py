@@ -1,221 +1,264 @@
 from __future__ import annotations
 
-import os
-import re
+import asyncio
+from collections import Counter
+from html import unescape
 import logging
+import os
+from pathlib import Path
+import re
+import sys
 from typing import Dict, Optional, Tuple
-
-import pandas as pd
-from playwright.sync_api import sync_playwright, Page
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
-from supabase import create_client, Client
+from playwright.async_api import Page, async_playwright
 
-OUTPUT_FILE = "cleaned_job_urls13.csv"
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scraper_utils import (
+    block_non_essential_resources_async,
+    create_supabase_from_env,
+    fetch_all_rows,
+    retry_call,
+)
 
-MAX_PAGES = int(os.getenv("MAX_PAGES", "20"))
+MAX_PAGES = int(os.getenv("MAX_PAGES", "10"))
 NAV_TIMEOUT = int(os.getenv("NAV_TIMEOUT", "15000"))
-DOM_TIMEOUT = int(os.getenv("DOM_TIMEOUT", "3000"))
+SETTLE_MS = int(os.getenv("SETTLE_MS", "1500"))
 
 STATUS_SCANNED = "scanned"
 STATUS_NOT_FOUND = "not ats found"
 
+RESERVED_SLUGS = {
+    "www", "blog", "resources", "about", "pricing", "docs", "help", "support",
+    "developers", "developer", "api", "app", "embed", "oauth", "login", "signup",
+    "static", "cdn", "assets", "status", "careers", "career", "jobs", "job",
+    "legal", "privacy", "terms", "security", "customers", "partners", "press",
+    "contact", "apply", "recruiting", "search", "candidate", "en", "en-us",
+    "open-roles", "iam", "jobdetail", "jobdetail.ftl", "jobsearch.ftl",
+}
+
 load_dotenv()
 
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY")
-
-if not SUPABASE_URL or not SUPABASE_KEY:
-    raise ValueError("Missing SUPABASE_URL or SUPABASE_KEY in environment variables.")
-
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 logger = logging.getLogger(__name__)
 
 ATS_CONFIG: Dict[str, Dict[str, object]] = {
     "iCIMS": {
-        "domains": ["icims.com"],
-        "regex": r"https?://([^.]+)\.icims\.com",
-        "template": "https://{}.icims.com/jobs/",
+        "domains": ("icims.com",),
+        "regex": r"https?://([^./?#]+)\.icims\.com",
+        "template": "https://{0}.icims.com/jobs/",
     },
     "SuccessFactors": {
-        # Handles .com, .eu, and career4/career5/career012 sub-domains
-        "domains": ["successfactors.com", "successfactors.eu", "sapsf.com"],
-        "regex": r"(?:successfactors\.(?:com|eu)|sapsf\.com)/career\?(?:.*&)?company=([^&]+)",
-        "template": "https://career5.successfactors.com/career?company={}",
+        "domains": ("successfactors.com", "successfactors.eu", "sapsf.com"),
+        "regex": r"https?://((?:career\d*\.)?(?:successfactors\.(?:com|eu)|sapsf\.com))/career\?(?:.*&)?company=([^&#]+)",
+        "template": "https://{0}/career?company={1}",
+        "slug_group": 2,
     },
     "Taleo": {
-        "domains": ["taleo.net"],
-        "regex": r"https?://([^.]+)\.taleo\.net",
-        "template": "https://{}.taleo.net/careersection/2/jobsearch.ftl",
+        "domains": ("taleo.net",),
+        "regex": r"https?://([^./?#]+)\.taleo\.net(?:/careersection/([^/?#]+)(?=/jobsearch\.ftl|/|$))?",
     },
     "Freshteam": {
-        "domains": ["freshteam.com"],
-        "regex": r"https?://([^.]+)\.freshteam\.com",
-        "template": "https://{}.freshteam.com/jobs",
+        "domains": ("freshteam.com",),
+        "regex": r"https?://([^./?#]+)\.freshteam\.com",
+        "template": "https://{0}.freshteam.com/jobs",
     },
     "Recruiterbox": {
-        "domains": ["recruiterbox.com"],
-        "regex": r"recruiterbox\.com/([^/]+)",
-        "template": "https://{}.recruiterbox.com/jobs",
+        "domains": ("recruiterbox.com",),
+        "regex": r"recruiterbox\.com/([^/?#]+)",
+        "template": "https://{0}.recruiterbox.com/jobs",
     },
     "JazzHR": {
-        "domains": ["applytojob.com"],
-        "regex": r"https?://([^.]+)\.applytojob\.com",
-        "template": "https://{}.applytojob.com/apply",
+        "domains": ("applytojob.com",),
+        "regex": r"https?://([^./?#]+)\.applytojob\.com",
+        "template": "https://{0}.applytojob.com/apply",
     },
     "Breezy HR": {
-        "domains": ["breezy.hr"],
-        "regex": r"https?://([^.]+)\.breezy\.hr",
-        "template": "https://{}.breezy.hr/",
+        "domains": ("breezy.hr",),
+        "regex": r"https?://([^./?#]+)\.breezy\.hr",
+        "template": "https://{0}.breezy.hr/",
     },
     "FactoHR": {
-        "domains": ["factohr.com"],
-        "regex": r"factohr\.com/([^/]+)",
-        "template": "https://{}.factohr.com/careers",
+        "domains": ("factohr.com",),
+        "regex": r"factohr\.com/([^/?#]+)",
+        "template": "https://{0}.factohr.com/careers",
     },
     "Ashby": {
-        "domains": ["ashbyhq.com", "jobs.ashbyhq.com"],
-        "regex": r"ashbyhq\.com/([^/]+)",
-        "template": "https://jobs.ashbyhq.com/{}",
+        "domains": ("ashbyhq.com",),
+        "regex": r"jobs\.ashbyhq\.com/([^/?#]+)",
+        "template": "https://jobs.ashbyhq.com/{0}",
     },
     "RecruitCRM": {
-        "domains": ["recruitcrm.io"],
-        "regex": r"recruitcrm\.io/(?:apply/\S+|([^/]+))",
-        "template": "https://recruitcrm.io/{}",
+        "domains": ("recruitcrm.io",),
+        "regex": r"recruitcrm\.io/(apply/[^/?#]+|[^/?#]+)",
+        "template": "https://recruitcrm.io/{0}",
     },
     "Rippling": {
-        # Handles both ats.rippling.com/<company>/jobs and www.rippling.com/careers/<company>
-        "domains": ["rippling.com"],
-        "regex": r"rippling\.com/(?:careers/|)([^/?#]+)",
-        "template": "https://ats.rippling.com/{}/jobs",
+        "domains": ("rippling.com",),
+        "regex": r"(?:ats\.rippling\.com/(?:[a-z]{2}-[A-Z]{2}/)?([^/?#]+)|www\.rippling\.com/careers/([^/?#]+))",
+        "template": "https://ats.rippling.com/{0}/jobs",
     },
     "PyjamaHR": {
-        "domains": ["pyjamahr.com"],
-        "regex": r"pyjamahr\.com/careers\?(?:.*&)?company=([^&]+)",
-        "template": "https://app.pyjamahr.com/careers?company={}",
+        "domains": ("pyjamahr.com",),
+        "regex": r"pyjamahr\.com/careers\?(?:.*&)?company=([^&#]+)",
+        "template": "https://app.pyjamahr.com/careers?company={0}",
     },
     "ZipRecruiter": {
-        "domains": ["ziprecruiter.com"],
-        "regex": r"ziprecruiter\.com/([^/]+)",
-        "template": "https://www.ziprecruiter.com/candidate/search?company={}",
+        "domains": ("ziprecruiter.com",),
+        "regex": r"ziprecruiter\.com/(?:candidate/search\?(?:.*&)?company=([^&#]+)|c/([^/?#]+)/Jobs)",
+        "template": "https://www.ziprecruiter.com/candidate/search?company={0}",
     },
     "Lever": {
-        "domains": ["jobs.lever.co", "lever.co"],
-        "regex": r"lever\.co/([^/?#]+)",
-        "template": "https://jobs.lever.co/{}",
+        "domains": ("lever.co",),
+        "regex": r"jobs\.(?:(eu)\.)?lever\.co/([^/?#]+)",
     },
     "Zoho Recruit": {
-        "domains": ["zohorecruit.com", "zohorecruit.in", "zohorecruit.eu"],
-        "regex": r"https?://([^.]+)\.zohorecruit\.(com|in|eu)",
-        "template": "https://{}.zohorecruit.{}/jobs/careers",
+        "domains": ("zohorecruit.com", "zohorecruit.in", "zohorecruit.eu"),
+        "regex": r"https?://([^./?#]+)\.zohorecruit\.(com|in|eu)",
+        "template": "https://{0}.zohorecruit.{1}/jobs/careers",
     },
     "Keka": {
-        "domains": ["keka.com"],
-        "regex": r"https?://([^.]+)\.keka\.com",
-        "template": "https://{}.keka.com/careers/",
+        "domains": ("keka.com",),
+        "regex": r"https?://([^./?#]+)\.keka\.com",
+        "template": "https://{0}.keka.com/careers/",
     },
     "Workable": {
-        "domains": ["apply.workable.com"],
-        "regex": r"workable\.com/([^/?#]+)",
-        "template": "https://apply.workable.com/{}/",
+        "domains": ("workable.com",),
+        "regex": r"apply\.workable\.com/([^/?#]+)",
+        "template": "https://apply.workable.com/{0}/",
     },
     "Workday": {
-        # Handles myworkdayjobs.com AND myworkdaysite.com (wd3.myworkdaysite.com/recruiting/<company>/...)
-        "domains": ["myworkdayjobs.com", "myworkdaysite.com"],
+        "domains": ("myworkdayjobs.com", "myworkdaysite.com"),
         "regex": (
-            r"https?://(?:([^.]+)\.myworkdayjobs\.com"
-            r"|wd\d+\.myworkdaysite\.com/recruiting/([^/?#]+))"
+            r"https?://("
+            r"[^./?#]+\.(?:wd\d+\.)?myworkdayjobs\.com(?:/(?:[a-z]{2}(?:-[A-Z]{2})?/)?(?!job\b)[^/?#]+)?"
+            r"|wd\d+\.myworkdaysite\.com/(?:[a-z]{2}(?:-[A-Z]{2})?/)?recruiting/([^/?#]+)(?:/(?!job\b)[^/?#]+)?"
+            r")"
         ),
-        "template": "https://{}.myworkdayjobs.com/en-US/Careers",
     },
     "Darwinbox": {
-        "domains": ["darwinbox.in"],
-        "regex": r"https?://([^.]+)\.darwinbox\.in",
-        "template": "https://{}.darwinbox.in/ms/candidatev2/main/careers/allJobs",
+        "domains": ("darwinbox.in",),
+        "regex": r"https?://([^./?#]+)\.darwinbox\.in",
+        "template": "https://{0}.darwinbox.in/ms/candidatev2/main/careers/allJobs",
     },
     "Greenhouse": {
-        "domains": ["greenhouse.io", "boards.greenhouse.io"],
-        "regex": r"greenhouse\.io/([^/?#]+)",
-        "template": "https://boards.greenhouse.io/{}",
+        "domains": ("greenhouse.io",),
+        "regex": r"(?:(?:boards|job-boards)\.(?:(eu)\.)?greenhouse\.io/(?:embed/job_board(?:/js)?\?(?:.*&)?for=([^&#]+)|([^/?#]+)))",
     },
     "Teamtailor": {
-        "domains": ["teamtailor.com"],
-        "regex": r"https?://([^.]+)\.teamtailor\.com",
-        "template": "https://{}.teamtailor.com/jobs",
+        "domains": ("teamtailor.com",),
+        "regex": r"https?://([^./?#]+)\.teamtailor\.com",
+        "template": "https://{0}.teamtailor.com/jobs",
     },
     "Jobvite": {
-        "domains": ["jobvite.com"],
-        "regex": r"jobvite\.com/([^/?#]+)",
-        "template": "https://jobs.jobvite.com/{}/jobs",
+        "domains": ("jobvite.com",),
+        "regex": r"jobs\.jobvite\.com/([^/?#]+)",
+        "template": "https://jobs.jobvite.com/{0}/jobs",
     },
     "SmartRecruiters": {
-        "domains": ["smartrecruiters.com", "jobs.smartrecruiters.com"],
-        "regex": r"smartrecruiters\.com/([^/?#]+)",
-        "template": "https://careers.smartrecruiters.com/{}",
+        "domains": ("smartrecruiters.com",),
+        "regex": r"(?:careers|jobs|www)\.smartrecruiters\.com/([^/?#]+)",
+        "template": "https://careers.smartrecruiters.com/{0}",
     },
     "BambooHR": {
-        "domains": ["bamboohr.com"],
-        "regex": r"https?://([^.]+)\.bamboohr\.com",
-        "template": "https://{}.bamboohr.com/careers",
+        "domains": ("bamboohr.com",),
+        "regex": r"https?://([^./?#]+)\.bamboohr\.com",
+        "template": "https://{0}.bamboohr.com/careers",
+    },
+    "Eightfold": {
+        "domains": ("eightfold.ai",),
+        "regex": r"https?://([^./?#]+)\.eightfold\.ai/careers",
+        "template": "https://{0}.eightfold.ai/careers",
+    },
+    "Oracle Cloud": {
+        "domains": ("oraclecloud.com",),
+        "regex": r"https?://([^/?#]+\.oraclecloud\.com)/hcmUI/CandidateExperience/[^/?#]+/sites/([^/?#]+)",
+        "template": "https://{0}/hcmUI/CandidateExperience/en/sites/{1}/jobs",
+        "slug_group": 2,
     },
 }
 
-def get_companies_from_supabase() -> pd.DataFrame:
-    res = supabase.table("companies").select("id,name,homepage_url,careers_url,status").execute()
-    return pd.DataFrame(res.data)
-
-
-def get_ats_website_from_supabase() -> pd.DataFrame:
-    res = supabase.table("ats_website").select("company_id").execute()
-    return pd.DataFrame(res.data)
-
-
-def insert_into_ats_website(company_id: str, ats_name: str, ats_url: str, code_name: str) -> None:
-    payload = {
-        "company_id": company_id,
-        "ats_name": ats_name,
-        "ats_url": ats_url,
-        "code_name": code_name,
-    }
-
-    try:
-        supabase.table("ats_website").insert(payload).execute()
-        logger.info("Inserted into ats_website: %s", payload)
-    except Exception as e:
-        logger.error("Failed inserting into ats_website: %s", e)
-
-
-def update_company_status(company_id: str, status: str) -> None:
-    try:
-        supabase.table("companies").update({"status": status}).eq("id", company_id).execute()
-        logger.info("Updated company status: %s -> %s", company_id, status)
-    except Exception as e:
-        logger.error("Failed updating company status (%s): %s", company_id, e)
-
 
 def is_valid_url(value: object) -> bool:
-    return isinstance(value, str) and value.startswith("http")
+    if not isinstance(value, str):
+        return False
+    parsed = urlparse(value.strip())
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
 def extract_urls_from_html(html: str) -> list[str]:
-    return re.findall(r'https?://[^\s"\'<>]+', html)
+    text = unescape(html)
+    urls = []
+    for raw in re.findall(r'(?:https?:)?//[^\s"\'<>]+', text):
+        urls.append(f"https:{raw}" if raw.startswith("//") else raw)
+    return urls
+
+
+def _first_group(match: re.Match) -> Optional[str]:
+    for group in match.groups():
+        if group:
+            return group
+    return None
 
 
 def reconstruct_url(text: str, ats: str) -> Optional[str]:
     cfg = ATS_CONFIG[ats]
-    match = re.search(cfg["regex"], text, re.IGNORECASE)
+    match = re.search(str(cfg["regex"]), text, re.IGNORECASE)
     if not match:
         return None
 
-    if ats == "Zoho Recruit":
-        return cfg["template"].format(match.group(1), match.group(2))
+    if ats == "Workday":
+        full_path = match.group(1).rstrip("/")
+        host = full_path.split("/", 1)[0].lower()
+        sub = host.split(".", 1)[0]
+        if sub in RESERVED_SLUGS and "myworkdaysite.com" not in host:
+            return None
+        if match.group(2) and match.group(2).lower() in RESERVED_SLUGS:
+            return None
+        return f"https://{full_path}"
 
-    return cfg["template"].format(match.group(1))
+    if ats == "Lever":
+        region, slug = match.group(1), match.group(2)
+        if not slug or slug.lower() in RESERVED_SLUGS:
+            return None
+        host = "jobs.eu.lever.co" if region else "jobs.lever.co"
+        return f"https://{host}/{slug}"
+
+    if ats == "Greenhouse":
+        region = match.group(1)
+        slug = match.group(2) or match.group(3)
+        if not slug or slug.lower() in RESERVED_SLUGS:
+            return None
+        host = "boards.eu.greenhouse.io" if region else "boards.greenhouse.io"
+        return f"https://{host}/{slug}"
+
+    if ats == "Taleo":
+        tenant = match.group(1)
+        if tenant.lower() in RESERVED_SLUGS:
+            return None
+        section = match.group(2)
+        if not section or section.lower() in RESERVED_SLUGS or "." in section:
+            section = "2"
+        return f"https://{tenant}.taleo.net/careersection/{section}/jobsearch.ftl"
+
+    if ats == "RecruitCRM":
+        slug = match.group(1)
+        if slug.lower() in RESERVED_SLUGS or slug.lower() == "apply/":
+            return None
+        return f"https://recruitcrm.io/{slug}"
+
+    if ats in ("Zoho Recruit", "SuccessFactors", "Oracle Cloud"):
+        slug_group = int(cfg.get("slug_group", 1))
+        if match.group(slug_group).lower() in RESERVED_SLUGS:
+            return None
+        return str(cfg["template"]).format(*match.groups())
+
+    slug = _first_group(match)
+    if not slug or slug.lower() in RESERVED_SLUGS:
+        return None
+    return str(cfg["template"]).format(slug)
 
 
 def match_ats(text: str) -> Tuple[Optional[str], Optional[str]]:
@@ -228,172 +271,161 @@ def match_ats(text: str) -> Tuple[Optional[str], Optional[str]]:
     return None, None
 
 
-def append_to_csv(row: dict) -> None:
-    write_header = not os.path.exists(OUTPUT_FILE)
-    pd.DataFrame([row]).to_csv(
-        OUTPUT_FILE,
-        mode="a",
-        index=False,
-        header=write_header,
-    )
-
-
 def to_snake_case(text: str) -> str:
-    text = str(text).strip().lower()
-    text = re.sub(r"[^a-z0-9]+", "_", text)
-    text = re.sub(r"_+", "_", text)
-    return text.strip("_")
+    return re.sub(r"[^a-z0-9]+", "_", str(text).strip().lower()).strip("_")
 
 
-def is_status_already_set(status: object) -> bool:
-    if status is None:
-        return False
-    s = str(status).strip().lower()
-    return s != ""
+async def scrape_page(page: Page, url: str) -> Tuple[str, Optional[str]]:
+    network_hits: list[str] = []
+    seen_hits: set[str] = set()
 
+    def on_request(request):
+        req_url = request.url
+        if req_url not in seen_hits:
+            seen_hits.add(req_url)
+            network_hits.append(req_url)
 
-def scrape_page(page: Page, url: str) -> Tuple[str, str, Optional[str]]:
-    network_hits: set[str] = set()
-    page.on("request", lambda r: network_hits.add(r.url))
-
+    page.on("request", on_request)
     try:
-        page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
-    except Exception:
-        return url, "Error", None
-
-    ats, clean = match_ats(page.url)
-    if ats:
-        return url, ats, clean
-
-    for hit in network_hits:
-        ats, clean = match_ats(hit)
+        await page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
+        ats, clean = match_ats(page.url)
         if ats:
-            return url, ats, clean
+            return ats, clean
 
-    try:
-        page.wait_for_load_state("domcontentloaded", timeout=DOM_TIMEOUT)
-        for found in extract_urls_from_html(page.content()):
+        # Allow client-side embeds/iframes a brief window to fire requests.
+        await page.wait_for_timeout(SETTLE_MS)
+        for hit in network_hits:
+            ats, clean = match_ats(hit)
+            if ats:
+                return ats, clean
+
+        for found in extract_urls_from_html(await page.content()):
             ats, clean = match_ats(found)
             if ats:
-                return url, ats, clean
-    except Exception:
-        pass
+                return ats, clean
+        return "Unknown", None
+    except Exception as exc:
+        logger.debug("Error loading %s: %s", url, exc)
+        return "Error", None
+    finally:
+        page.remove_listener("request", on_request)
 
-    return url, "Unknown", None
 
-
-def main() -> None:
-    logger.info("Starting ATS detection job (skip by status + skip homepage already in ats_website)")
-
-    companies_df = get_companies_from_supabase()
-    if companies_df.empty:
+async def run() -> None:
+    supabase = create_supabase_from_env()
+    companies = fetch_all_rows(
+        lambda: supabase.table("companies")
+        .select("id,name,homepage_url,careers_url,status")
+        .order("id")
+    )
+    if not companies:
         logger.error("No companies found in companies table.")
         return
 
-    ats_df = get_ats_website_from_supabase()
-
-    existing_homepages: set[str] = set()
-
-    if not ats_df.empty and "company_id" in ats_df.columns:
-        existing_ids = set(str(x) for x in ats_df["company_id"].dropna().tolist())
-
-        existing_homepages = set(
-            str(x).strip().lower()
-            for x in companies_df[companies_df["id"].astype(str).isin(existing_ids)]["homepage_url"]
-            .dropna()
-            .tolist()
-        )
-
-    logger.info("Existing homepage_urls found via ats_website join: %s", len(existing_homepages))
-
-    companies_df["Company Name"] = companies_df["name"]
-    companies_df["domain"] = companies_df["homepage_url"]
-    companies_df["job_url"] = companies_df["careers_url"]
-
-    rows = (
-        companies_df[companies_df["job_url"].apply(is_valid_url)][
-            ["id", "Company Name", "domain", "job_url", "status"]
-        ]
-        .to_dict("records")
+    ats_rows = fetch_all_rows(
+        lambda: supabase.table("ats_website").select("company_id").order("company_id")
     )
+    existing_ids = {str(r["company_id"]) for r in ats_rows if r.get("company_id") is not None}
+    existing_homepages = {
+        str(c["homepage_url"]).strip().lower()
+        for c in companies
+        if str(c["id"]) in existing_ids and c.get("homepage_url")
+    }
 
-    filtered_rows = []
-    skipped_homepage = 0
-    skipped_status = 0
-
-    for r in rows:
-        if is_status_already_set(r.get("status")):
-            skipped_status += 1
+    pending = []
+    for c in companies:
+        if not is_valid_url(c.get("careers_url")):
             continue
-
-        homepage = str(r.get("domain") or "").strip().lower()
+        if c.get("status") is not None and str(c["status"]).strip() != "":
+            continue
+        if str(c["id"]) in existing_ids:
+            continue
+        homepage = str(c.get("homepage_url") or "").strip().lower()
         if homepage and homepage in existing_homepages:
-            skipped_homepage += 1
             continue
+        pending.append(c)
 
-        filtered_rows.append(r)
-
-    logger.info("Total companies with valid careers_url: %s", len(rows))
-    logger.info("Skipped (status already set): %s", skipped_status)
-    logger.info("Skipped (homepage already in ats_website): %s", skipped_homepage)
-    logger.info("Remaining to check: %s", len(filtered_rows))
-
-    if not filtered_rows:
-        logger.info("Nothing to check. Exiting.")
+    logger.info("Pending companies to detect ATS: %d", len(pending))
+    if not pending:
         return
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(ignore_https_errors=True)
+    stats = Counter()
+    sem = asyncio.Semaphore(MAX_PAGES)
 
-        context.route(
-            "**/*",
-            lambda route, request: route.abort()
-            if request.resource_type in {"image", "font", "media"}
-            else route.continue_(),
+    def save_match(company_id: str, ats_name: str, ats_url: str, code_name: str):
+        retry_call(
+            lambda: supabase.table("ats_website")
+            .insert(
+                {
+                    "company_id": company_id,
+                    "ats_name": ats_name,
+                    "ats_url": ats_url,
+                    "code_name": code_name,
+                }
+            )
+            .execute()
+        )
+        retry_call(
+            lambda: supabase.table("companies")
+            .update({"status": STATUS_SCANNED})
+            .eq("id", company_id)
+            .execute()
         )
 
-        pages = [context.new_page() for _ in range(MAX_PAGES)]
+    def mark_not_found(company_id: str):
+        retry_call(
+            lambda: supabase.table("companies")
+            .update({"status": STATUS_NOT_FOUND})
+            .eq("id", company_id)
+            .execute()
+        )
 
-        for index, row in enumerate(filtered_rows, start=1):
-            page = pages[index % MAX_PAGES]
-            job_url = row["job_url"]
-            company_id = str(row["id"])
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        context = await browser.new_context(ignore_https_errors=True)
+        await context.route("**/*", block_non_essential_resources_async)
 
-            company_url, ats, clean = scrape_page(page, job_url)
+        async def worker(row):
+            async with sem:
+                company_id = str(row["id"])
+                company_name = row.get("name") or ""
+                page = await context.new_page()
+                try:
+                    ats, clean = await scrape_page(page, row["careers_url"])
+                finally:
+                    await page.close()
 
-            if ats not in {"Unknown", "Error"} and clean:
-                logger.info("MATCH [%s] %s → %s", index, row["Company Name"], ats)
+                if ats == "Error":
+                    # Leave status unset so transient timeouts/errors retry next run.
+                    stats["errors"] += 1
+                    return
+                if ats != "Unknown" and clean:
+                    code_name = f"{to_snake_case(company_name)}_{to_snake_case(ats)}"
+                    try:
+                        await asyncio.to_thread(save_match, company_id, ats, clean, code_name)
+                        stats["matched"] += 1
+                        logger.info("MATCH %s -> %s (%s)", company_name, ats, clean)
+                    except Exception as exc:
+                        logger.error("Failed saving match for %s: %s", company_name, exc)
+                        stats["save_failed"] += 1
+                else:
+                    try:
+                        await asyncio.to_thread(mark_not_found, company_id)
+                        stats["not_found"] += 1
+                    except Exception as exc:
+                        logger.error("Failed updating status for %s: %s", company_name, exc)
+                        stats["save_failed"] += 1
 
-                code_name = f"{to_snake_case(row['Company Name'])}_{to_snake_case(ats)}"
+        try:
+            await asyncio.gather(*(worker(row) for row in pending))
+        finally:
+            await context.close()
+            await browser.close()
 
-                insert_into_ats_website(
-                    company_id=company_id,
-                    ats_name=ats,
-                    ats_url=clean,
-                    code_name=code_name,
-                )
-
-                update_company_status(company_id, STATUS_SCANNED)
-
-                append_to_csv(
-                    {
-                        "Company Name": row["Company Name"],
-                        "Domain": row["domain"],
-                        "Company URL": company_url,
-                        "ATS_Detected": ats,
-                        "Jobs_Page_URL": clean,
-                    }
-                )
-            else:
-                logger.info("NO MATCH [%s] %s", index, row["Company Name"])
-                update_company_status(company_id, STATUS_NOT_FOUND)
-
-        context.close()
-        browser.close()
-
-    logger.info("Finished. CSV written to %s", OUTPUT_FILE)
+    logger.info("Finished ATS detection: %s", dict(stats))
+    if stats["save_failed"]:
+        raise RuntimeError(f"{stats['save_failed']} database writes failed")
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(run())

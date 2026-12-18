@@ -87,7 +87,6 @@ class EnrichmentTests(unittest.TestCase):
 @patch.dict(os.environ, {}, clear=True)
 class TransferTests(unittest.TestCase):
     def test_both_entry_points_with_real_postgrest_queries(self):
-        importlib.import_module("pandas")  # Load native modules before patching sys.modules.
         for module, source in [
             ("level5.level5", "jobs"),
             ("Sustainability.level5_sustain", "jobs_sustain"),

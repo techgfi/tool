@@ -67,22 +67,17 @@ export default {
     const workflows = WORKFLOWS[event.cron];
 
     if (!workflows) {
-      // A Cron Trigger exists that this file has no batch for - most likely a
-      // cron edited in wrangler.toml or the dashboard without updating the keys
-      // above. Log it rather than dispatching an arbitrary batch.
       log("unknown_cron", {
         cron: event.cron,
         knownCrons: Object.keys(WORKFLOWS),
       });
-      return;
+      throw new Error(`Unrecognised cron expression: ${event.cron}`);
     }
 
-    if (!env.GITHUB_TOKEN) {
-      // Thrown, not logged and swallowed, so the run is marked failed in the
-      // dashboard. The message names the secret but never reads its value.
-      throw new Error(
-        "GITHUB_TOKEN is not set. Run: wrangler secret put GITHUB_TOKEN",
-      );
+    for (const name of ["GITHUB_TOKEN", "GITHUB_OWNER", "GITHUB_REPO", "GITHUB_REF"]) {
+      if (!env[name]) {
+        throw new Error(`${name} is not set.`);
+      }
     }
 
     const startedAt = Date.now();
@@ -126,6 +121,9 @@ export default {
    * `wrangler dev --test-scheduled` and hit /__scheduled?cron=<expression>.
    */
   async fetch(request, env) {
+    if (request.method !== "GET") {
+      return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET" } });
+    }
     return Response.json({
       worker: "github-actions-scheduler",
       repo: `${env.GITHUB_OWNER}/${env.GITHUB_REPO}`,
@@ -173,7 +171,7 @@ async function dispatchWorkflow(workflowFile, env) {
   // level1&2.yml contains an "&". Encoding the file name keeps that from being
   // read as anything other than part of the path segment.
   const url =
-    `${GITHUB_API}/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}` +
+    `${GITHUB_API}/repos/${encodeURIComponent(env.GITHUB_OWNER)}/${encodeURIComponent(env.GITHUB_REPO)}` +
     `/actions/workflows/${encodeURIComponent(workflowFile)}/dispatches`;
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -182,6 +180,7 @@ async function dispatchWorkflow(workflowFile, env) {
     try {
       response = await fetch(url, {
         method: "POST",
+        signal: AbortSignal.timeout(15_000),
         headers: {
           Accept: "application/vnd.github+json",
           Authorization: `Bearer ${env.GITHUB_TOKEN}`,
@@ -256,18 +255,32 @@ function isRetryable(response) {
 
 /** Honours GitHub's Retry-After when present, capped so a batch cannot stall. */
 function retryDelayMs(response, attempt) {
-  const retryAfter = Number(response.headers.get("retry-after"));
+  const rawRetryAfter = response.headers.get("retry-after");
+  if (rawRetryAfter) {
+    const seconds = Number(rawRetryAfter);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(seconds * 1000, 30_000);
+    }
+    const dateMs = Date.parse(rawRetryAfter);
+    if (Number.isFinite(dateMs) && dateMs > Date.now()) {
+      return Math.min(dateMs - Date.now(), 30_000);
+    }
+  }
 
-  if (Number.isFinite(retryAfter) && retryAfter > 0) {
-    return Math.min(retryAfter * 1000, 30_000);
+  const resetEpoch = Number(response.headers.get("x-ratelimit-reset"));
+  if (response.headers.get("x-ratelimit-remaining") === "0" && Number.isFinite(resetEpoch)) {
+    const waitMs = resetEpoch * 1000 - Date.now();
+    if (waitMs > 0) {
+      return Math.min(waitMs, 30_000);
+    }
   }
 
   return backoffMs(attempt);
 }
 
-/** 1s, then 2s. */
+/** 1s, then 2s with small jitter to avoid synchronized retries. */
 function backoffMs(attempt) {
-  return 1000 * 2 ** (attempt - 1);
+  return 1000 * 2 ** (attempt - 1) + Math.floor(Math.random() * 250);
 }
 
 function sleep(ms) {
