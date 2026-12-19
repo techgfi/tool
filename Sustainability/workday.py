@@ -20,7 +20,7 @@ from scraper_utils import (
     normalize_job_type,
     parse_posted_date,
     safe_url,
-    upsert_jobs_batched,
+    SustainabilityBatch,
 )
 
 load_dotenv()
@@ -119,19 +119,7 @@ def discover_jobs_for_company(page, target: dict, seen: set[str], existing_urls:
 
 async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
     sem = asyncio.Semaphore(CONCURRENCY)
-    batch = []
-    saved_total = 0
-    failed_total = 0
-
-    async def flush():
-        nonlocal saved_total, failed_total
-        if not batch:
-            return
-        chunk = list(batch)
-        batch.clear()
-        s, fl = await asyncio.to_thread(upsert_jobs_batched, supabase, "jobs_sustain", chunk, BATCH_SIZE)
-        saved_total += s
-        failed_total += fl
+    batch = SustainabilityBatch(supabase, BATCH_SIZE)
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -155,7 +143,7 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
                     if not description:
                         return
                     raw_jt = await safe_async('[data-automation-id="time"] dd')
-                    batch.append(
+                    await batch.add(
                         {
                             "company_sustain_id": job["company_sustain_id"],
                             "title": job["title"],
@@ -170,8 +158,6 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
                             "is_active": True,
                         }
                     )
-                    if len(batch) >= BATCH_SIZE:
-                        await flush()
                 except Exception as exc:
                     print(f"Detail failed {job['url']}: {exc}")
                 finally:
@@ -179,10 +165,9 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
 
         try:
             await asyncio.gather(*(worker(j) for j in discovered))
-            await flush()
         finally:
             await browser.close()
-    return saved_total, failed_total
+    return await batch.finish()
 
 
 def run():

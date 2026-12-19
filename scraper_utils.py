@@ -1,5 +1,6 @@
 """Shared stdlib-first helpers for Level 1-4 and Sustainability scrapers."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from html import unescape
 import json
@@ -301,6 +302,44 @@ def upsert_jobs_batched(supabase, table, jobs, batch_size=50, on_conflict="job_u
                     print(f"::error::Upsert failed for {row.get('job_url')}: {row_exc}")
                     failed += 1
     return saved, failed
+
+
+class SustainabilityBatch:
+    """Track every submitted batch even when a detail worker catches exceptions."""
+
+    def __init__(self, supabase, size, *, ignore_duplicates=False):
+        self.supabase = supabase
+        self.size = size
+        self.ignore_duplicates = ignore_duplicates
+        self.pending = []
+        self.saved = 0
+        self.failed = 0
+
+    async def add(self, row):
+        self.pending.append(row)
+        if len(self.pending) >= self.size:
+            await self.flush()
+
+    async def flush(self):
+        if not self.pending:
+            return
+        # Detach before yielding so concurrent workers cannot submit these rows twice.
+        rows, self.pending = self.pending, []
+        try:
+            saved, failed = await asyncio.to_thread(
+                upsert_jobs_batched, self.supabase, "jobs_sustain", rows,
+                batch_size=self.size, ignore_duplicates=self.ignore_duplicates,
+            )
+        except Exception as exc:
+            self.failed += len(rows)
+            print(f"::error::Could not confirm {len(rows)} sustainability writes ({type(exc).__name__})")
+        else:
+            self.saved += saved
+            self.failed += failed
+
+    async def finish(self):
+        await self.flush()
+        return self.saved, self.failed
 
 
 def clean_text(text) -> str:

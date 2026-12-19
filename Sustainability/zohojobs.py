@@ -23,7 +23,7 @@ from scraper_utils import (
     parse_experience_range,
     parse_posted_date,
     safe_url,
-    upsert_jobs_batched,
+    SustainabilityBatch,
 )
 
 load_dotenv()
@@ -221,8 +221,6 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
     sem = asyncio.Semaphore(CONCURRENCY)
     discovered = []
     seen_urls = set()
-    saved_total = 0
-    failed_total = 0
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -249,17 +247,7 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
             await asyncio.gather(*(discover(t) for t in targets))
             print(f"Phase 1: discovered {len(discovered)} sustainability jobs.")
 
-            batch = []
-
-            async def flush():
-                nonlocal saved_total, failed_total
-                if not batch:
-                    return
-                chunk = list(batch)
-                batch.clear()
-                s, fl = await asyncio.to_thread(upsert_jobs_batched, supabase, "jobs_sustain", chunk, BATCH_SIZE)
-                saved_total += s
-                failed_total += fl
+            batch = SustainabilityBatch(supabase, BATCH_SIZE)
 
             async def enrich(job: dict):
                 async with sem:
@@ -277,7 +265,7 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
                     min_exp, max_exp = parse_experience_range(details["experience"])
                     posted = parse_posted_date(details["posted"], prefer_day_first=_prefer_day_first(url))
                     raw_jt = details["job_type"] or job["job_type"]
-                    batch.append(
+                    await batch.add(
                         {
                             "company_sustain_id": job["company_sustain_id"],
                             "title": details["title"] or job["title"],
@@ -292,12 +280,9 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
                             "is_active": True,
                         }
                     )
-                    if len(batch) >= BATCH_SIZE:
-                        await flush()
 
             await asyncio.gather(*(enrich(j) for j in discovered))
-            await flush()
-            return saved_total, failed_total
+            return await batch.finish()
         finally:
             await browser.close()
 

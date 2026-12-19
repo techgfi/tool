@@ -23,7 +23,7 @@ from scraper_utils import (
     normalize_job_type,
     parse_posted_date,
     safe_url,
-    upsert_jobs_batched,
+    SustainabilityBatch,
 )
 
 load_dotenv()
@@ -92,19 +92,7 @@ def _extract_detail(html: str, job: dict) -> dict | None:
 
 async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
     sem = asyncio.Semaphore(CONCURRENCY)
-    batch = []
-    saved_total = 0
-    failed_total = 0
-
-    async def flush():
-        nonlocal saved_total, failed_total
-        if not batch:
-            return
-        chunk = list(batch)
-        batch.clear()
-        s, fl = await asyncio.to_thread(upsert_jobs_batched, supabase, "jobs_sustain", chunk, BATCH_SIZE)
-        saved_total += s
-        failed_total += fl
+    batch = SustainabilityBatch(supabase, BATCH_SIZE)
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -122,9 +110,7 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
                         pass
                     rec = _extract_detail(await page.content(), job)
                     if rec:
-                        batch.append(rec)
-                        if len(batch) >= BATCH_SIZE:
-                            await flush()
+                        await batch.add(rec)
                 except Exception as exc:
                     print(f"  -> Detail failed {job['url']}: {exc}")
                 finally:
@@ -132,10 +118,9 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
 
         try:
             await asyncio.gather(*(worker(j) for j in discovered))
-            await flush()
         finally:
             await browser.close()
-    return saved_total, failed_total
+    return await batch.finish()
 
 
 def run():
