@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Cloudflare Worker that triggers Jobs-scraping-tool GitHub Actions workflows on an IST schedule.",
+  "description": "Cloudflare Worker that triggers techgfi/tool GitHub Actions workflows on an IST schedule.",
   "scripts": {
     "test": "node --test",
     "dev": "wrangler dev --test-scheduled",

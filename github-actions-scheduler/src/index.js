@@ -1,5 +1,5 @@
 /**
- * Triggers the GitHub Actions workflows in gfiuser09/Jobs-scraping-tool on a
+ * Triggers the GitHub Actions workflows in techgfi/tool on a
  * fixed IST schedule, replacing the `schedule:` triggers that used to live in
  * each workflow file.
  *

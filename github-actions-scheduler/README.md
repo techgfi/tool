@@ -1,7 +1,7 @@
 # github-actions-scheduler
 
 A Cloudflare Worker that starts the GitHub Actions workflows in
-`gfiuser09/Jobs-scraping-tool` at fixed IST times, replacing the `schedule:`
+`techgfi/tool` at fixed IST times, replacing the `schedule:`
 triggers that used to live in each workflow file.
 
 ```
@@ -33,8 +33,8 @@ the routing needs.
 A **fine-grained** personal access token at
 <https://github.com/settings/personal-access-tokens/new>:
 
-- **Resource owner**: `gfiuser09`
-- **Repository access**: Only select repositories -> `Jobs-scraping-tool`
+- **Resource owner**: `techgfi`
+- **Repository access**: Only select repositories -> `tool`
 - **Repository permissions**: `Actions` -> **Read and write**
   (`Metadata` -> Read-only is added automatically and is required)
 

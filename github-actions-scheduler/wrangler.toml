@@ -20,8 +20,8 @@ crons = ["30 6,10 * * *", "30 7,11 * * *"]
 # with `wrangler secret put GITHUB_TOKEN` so it is stored encrypted and never
 # appears in this file or in git history.
 [vars]
-GITHUB_OWNER = "gfiuser09"
-GITHUB_REPO = "Jobs-scraping-tool"
+GITHUB_OWNER = "techgfi"
+GITHUB_REPO = "tool"
 GITHUB_REF = "main"
 
 # Retains console output so a failed dispatch can be diagnosed from the

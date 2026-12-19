@@ -10,8 +10,8 @@ const TOKEN = "ghp_ThisIsAFakeTokenForTests000000000000";
 
 const ENV = {
   GITHUB_TOKEN: TOKEN,
-  GITHUB_OWNER: "gfiuser09",
-  GITHUB_REPO: "Jobs-scraping-tool",
+  GITHUB_OWNER: "techgfi",
+  GITHUB_REPO: "tool",
   GITHUB_REF: "main",
 };
 
@@ -94,7 +94,7 @@ test("each request targets the configured repo and ref with auth headers", async
 
   assert.ok(
     url.startsWith(
-      "https://api.github.com/repos/gfiuser09/Jobs-scraping-tool/actions/workflows/",
+      "https://api.github.com/repos/techgfi/tool/actions/workflows/",
     ),
     url,
   );
@@ -218,7 +218,7 @@ test("the status endpoint reports config without revealing the token", async () 
   const response = await worker.fetch(new Request("https://example.com/"), ENV);
   const body = await response.json();
 
-  assert.equal(body.repo, "gfiuser09/Jobs-scraping-tool");
+  assert.equal(body.repo, "techgfi/tool");
   assert.equal(body.tokenConfigured, true);
   assert.ok(!JSON.stringify(body).includes(TOKEN));
 });

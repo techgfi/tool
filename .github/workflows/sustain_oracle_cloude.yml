@@ -36,7 +36,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .venv
-          key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements.txt') }}
+          key: venv-${{ github.event.repository.name }}-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements.txt') }}
 
       - name: Install dependencies
         if: steps.cache-venv.outputs.cache-hit != 'true'
@@ -57,12 +57,12 @@ jobs:
 
       - name: Install Playwright browsers
         if: steps.cache-playwright.outputs.cache-hit != 'true'
-        run: .venv/bin/playwright install --with-deps
+        run: .venv/bin/python -m playwright install --with-deps
 
       # Cached browsers still need the apt system libraries on a fresh runner.
       - name: Install Playwright system deps
         if: steps.cache-playwright.outputs.cache-hit == 'true'
-        run: .venv/bin/playwright install-deps
+        run: .venv/bin/python -m playwright install-deps
 
       - name: Run script
         run: .venv/bin/python "Sustainability/oracle_cloud.py"
