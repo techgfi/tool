@@ -299,6 +299,11 @@ async def scrape_page(page: Page, url: str) -> Tuple[str, Optional[str]]:
     network_hits: list[str] = []
     seen_hits: set[str] = set()
 
+    def reset_hits():
+        # Discard providers loaded by an error document before retrying.
+        network_hits.clear()
+        seen_hits.clear()
+
     def on_request(request):
         req_url = request.url
         if req_url not in seen_hits:
@@ -307,7 +312,7 @@ async def scrape_page(page: Page, url: str) -> Tuple[str, Optional[str]]:
 
     page.on("request", on_request)
     try:
-        response = await navigate_pending(page, url, timeout=NAV_TIMEOUT)
+        response = await navigate_pending(page, url, timeout=NAV_TIMEOUT, before_retry=reset_hits)
         # Playwright resolves goto even for HTTP error pages.
         if response is None or response.status >= 400:
             logger.warning("Could not scan %s (HTTP %s)", url, response.status if response else "no response")

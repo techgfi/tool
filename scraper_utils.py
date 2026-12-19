@@ -596,11 +596,13 @@ _CLOSED_HEADING = re.compile(
 )
 
 
-async def navigate_pending(page, url, *, timeout, job_detail=False):
+async def navigate_pending(page, url, *, timeout, job_detail=False, before_retry=None):
     """Confirm removal three times. Transport errors and blank pages never prove closure."""
     for attempt in range(3):
         if attempt:
             await asyncio.sleep(2 ** (attempt - 1))
+            if before_retry:
+                before_retry()
         response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
         if response is None:
             return None
