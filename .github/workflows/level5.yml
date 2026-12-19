@@ -1,28 +1,29 @@
 name: Running level 5
 
 on:
-  # Runs once immediately on every deploy to main. The recurring schedule now
-  # lives in the github-actions-scheduler Cloudflare Worker, which dispatches
-  # this workflow at fixed IST times via workflow_dispatch. A schedule: block
-  # here would double-run it.
   push:
     branches: [main]
+    paths:
+      - "level5/level5.py"
+      - "publishing.py"
+      - "location_utils.py"
+      - "scraper_utils.py"
+      - "requirements-level5.txt"
+      - ".github/workflows/level5.yml"
   workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     environment: api_key
 
-    env:
-      API_KEY1: ${{ secrets.API_KEY1 }}
-      API_KEY2: ${{ secrets.API_KEY2 }}
-      API_KEY3: ${{ secrets.API_KEY3 }}
-      API_KEY4: ${{ secrets.API_KEY4 }}
-      API_KEY5: ${{ secrets.API_KEY5 }}
-      API_KEY6: ${{ secrets.API_KEY6 }}
-      SUPABASE_URL: ${{secrets.SUPABASE_URL}}
-      SUPABASE_KEY: ${{secrets.SUPABASE_KEY}}
     steps:
       - uses: actions/checkout@v4
 
@@ -31,15 +32,12 @@ jobs:
         with:
           python-version: "3.10"
 
-      # Restores the whole virtualenv. On a hit the install step is skipped
-      # entirely - no pip, no downloads. The key includes the exact patch
-      # version because a cached venv symlinks into that interpreter.
       - name: Restore Python venv
         id: cache-venv
         uses: actions/cache@v4
         with:
           path: .venv
-          key: venv-${{ github.event.repository.name }}-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements.txt') }}
+          key: venv-${{ github.event.repository.name }}-level5-torch2.10.0-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements-level5.txt') }}
 
       - name: Install dependencies
         if: steps.cache-venv.outputs.cache-hit != 'true'
@@ -47,10 +45,8 @@ jobs:
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
-          .venv/bin/pip install -r requirements.txt
+          .venv/bin/pip install -r requirements-level5.txt
 
-      # all-MiniLM-L6-v2 (~90 MB) is otherwise re-downloaded from HuggingFace
-      # on every run.
       - name: Cache HuggingFace models
         uses: actions/cache@v4
         with:
@@ -59,4 +55,13 @@ jobs:
           restore-keys: hf-all-MiniLM-L6-v2-
 
       - name: Run script
-        run: .venv/bin/python level5/level5.py
+        env:
+          API_KEY1: ${{ secrets.API_KEY1 }}
+          API_KEY2: ${{ secrets.API_KEY2 }}
+          API_KEY3: ${{ secrets.API_KEY3 }}
+          API_KEY4: ${{ secrets.API_KEY4 }}
+          API_KEY5: ${{ secrets.API_KEY5 }}
+          API_KEY6: ${{ secrets.API_KEY6 }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: .venv/bin/python "level5/level5.py"

@@ -1,0 +1,662 @@
+"""Shared stdlib-first helpers for Level 1-4 and Sustainability scrapers."""
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from html import unescape
+import json
+import os
+import re
+import time
+from urllib.parse import urljoin, urlparse
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
+
+INVALID_HREFS = {"", "na", "n/a", "none", "null", "#"}
+BLOCKED_RESOURCE_TYPES = {"image", "media", "font"}
+
+_RELATIVE_DATE_RE = re.compile(
+    r"\b(?:(\d+|an?|one)\s*(\+)?\s*(min(?:ute)?s?|hours?|hrs?|days?|weeks?|wks?|months?|mos?|years?|yrs?)\s*(\+)?\s+ago)\b",
+    re.IGNORECASE,
+)
+_UNIT_DAYS = {
+    "min": 0,
+    "minute": 0,
+    "hr": 0,
+    "hour": 0,
+    "day": 1,
+    "wk": 7,
+    "week": 7,
+    "mo": 30,
+    "month": 30,
+    "yr": 365,
+    "year": 365,
+}
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?![\d-])")
+
+_DMY_FORMATS = (
+    "%d/%m/%Y",
+    "%d-%m-%Y",
+    "%d.%m.%Y",
+    "%m/%d/%Y",
+    "%m-%d-%Y",
+    "%d %b %Y",
+    "%d %B %Y",
+    "%b %d, %Y",
+    "%B %d, %Y",
+    "%b %d %Y",
+    "%B %d %Y",
+    "%Y/%m/%d",
+    "%Y.%m.%d",
+    "%d-%b-%Y",
+    "%d-%B-%Y",
+    "%d-%b-%y",
+    "%d-%m-%y",
+    "%m-%d-%y",
+    "%d/%m/%y",
+    "%m/%d/%y",
+)
+_MDY_FORMATS = (
+    "%m/%d/%Y",
+    "%m-%d-%Y",
+    "%d/%m/%Y",
+    "%d-%m-%Y",
+    "%d.%m.%Y",
+    "%d %b %Y",
+    "%d %B %Y",
+    "%b %d, %Y",
+    "%B %d, %Y",
+    "%b %d %Y",
+    "%B %d %Y",
+    "%Y/%m/%d",
+    "%Y.%m.%d",
+    "%d-%b-%Y",
+    "%d-%B-%Y",
+    "%m-%d-%y",
+    "%d-%m-%y",
+    "%m/%d/%y",
+    "%d/%m/%y",
+)
+
+_NUM = r"(\d+(?:\.\d+)?)"
+_RANGE_SEP = r"(?:\s*[-–—]\s*|\s+to\s+|(?<=\d)to(?=\d))"
+_EXP_RANGE_RE = re.compile(
+    rf"(?:min(?:imum)?\s*)?{_NUM}\s*(?:years?|yrs?)?{_RANGE_SEP}(?:max(?:imum)?\s*)?{_NUM}\s*(?:years?|yrs?)",
+    re.IGNORECASE,
+)
+_EXP_BARE_RANGE_RE = re.compile(
+    rf"(?:min(?:imum)?\s*)?{_NUM}\s*(?:[-–—]|\bto\b)\s*(?:max(?:imum)?\s*)?{_NUM}",
+    re.IGNORECASE,
+)
+_EXP_UPTO_RE = re.compile(
+    rf"(?:(?:up\s*to|less\s*than|under|max(?:imum)?|no\s+more\s+than)\s*{_NUM}\s*(?:years?|yrs?)|{_NUM}\s*(?:years?|yrs?)\s+or\s+less)",
+    re.IGNORECASE,
+)
+_EXP_MIN_RE = re.compile(r"(?:min(?:imum)?|at\s*least|over|more\s*than)?\s*" + _NUM + r"\s*\+?\s*(?:years?|yrs?)", re.IGNORECASE)
+_EXP_PLUS_RE = re.compile(r"\b" + _NUM + r"\s*\+", re.IGNORECASE)
+_MONTHS_TO_YEARS_RE = re.compile(rf"(\d+)\s*months?{_RANGE_SEP}{_NUM}\s*(?:years?|yrs?)", re.IGNORECASE)
+_MONTHS_RANGE_RE = re.compile(rf"{_NUM}\s*(?:months?|mos?)?{_RANGE_SEP}{_NUM}\s*(?:months?|mos?)", re.IGNORECASE)
+_MONTHS_UPTO_RE = re.compile(
+    rf"(?:(?:up\s*to|less\s*than|under|max(?:imum)?|no\s+more\s+than)\s*{_NUM}\s*(?:months?|mos?)|{_NUM}\s*(?:months?|mos?)\s+or\s+less)",
+    re.IGNORECASE,
+)
+_MONTHS_MIN_RE = re.compile(
+    rf"(min(?:imum)?|at\s*least|over|more\s*than)?\s*{_NUM}\s*(\+)?\s*(?:months?|mos?)",
+    re.IGNORECASE,
+)
+_ISO_DATE_STRIP_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_FOUR_DIGIT_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+
+_SUSTAINABILITY_TERMS = (
+    r"sustainab\w*",
+    r"esg",
+    r"csr",
+    r"corporate\s+social\s+responsibility",
+    r"climate",
+    r"carbon",
+    r"net[\s-]?zero",
+    r"decarboni[sz]\w*",
+    r"ghg",
+    r"greenhouse\s+gas",
+    r"emissions?",
+    r"scope\s*[123]",
+    r"csrd",
+    r"brsr",
+    r"tcfd",
+    r"tnfd",
+    r"issb",
+    r"sbti",
+    r"gri",
+    r"global\s+reporting\s+initiative",
+    r"cdp",
+    r"carbon\s+disclosure\s+project",
+    r"sasb",
+    r"cbam",
+    r"lca",
+    r"life[\s-]?cycle\s+assessment",
+    r"energy\s+transition",
+    r"solar",
+    r"photovoltaic",
+    r"\bpv\b",
+    r"wind\s+(?:energy|power|farm|turbine|project|analyst|technician|operations|lead|resource\w*|engineer\w*)",
+    r"(?:offshore|onshore)\s+wind",
+    r"renewable\w*",
+    r"clean[\s-]?tech",
+    r"clean[\s-]?energy",
+    r"green\s+(?:energy|hydrogen|buildings?|finance|bonds?|tech|supply|manufacturing|mobility)",
+    r"hydrogen",
+    r"hydropower",
+    r"geothermal",
+    r"biomass",
+    r"biogas",
+    r"biofuel\w*",
+    r"bess",
+    r"energy\s+storage",
+    r"battery\s+(?:storage|pack|cells?|management|recycling|engineer\w*)",
+    r"electric\s+vehicle\w*",
+    r"\bev\b",
+    r"charging\s+infrastructure",
+    r"energy\s+efficiency",
+    r"microgrid\w*",
+    r"smart\s+grid",
+    r"leed",
+    r"breeam",
+    r"circular\s+(?:economy|design)",
+    r"recycling",
+    r"e[\s-]?waste",
+    r"(?:hazardous|solid|zero)\s+waste",
+    r"waste\s+(?:management|water|to[\s-]?energy|diversion|reduction|engineer\w*)",
+    r"landfill",
+    r"wastewater",
+    r"stormwater",
+    r"groundwater",
+    r"effluent",
+    r"desalination",
+    r"hydrolog\w*",
+    r"hydrogeolog\w*",
+    r"water\s+(?:analyst|consultant|specialist|infrastructure|management|treatment|stewardship|resources?|conservation|quality|engineer\w*|utility|plant)",
+    r"\behs\b",
+    r"\bhse\b",
+    r"\bhsse\b",
+    r"industrial\s+hygien\w*",
+    r"process\s+safety",
+    r"environment(?:al)?[\s,&/]+health[\s,&/]+(?:and\s+)?safety",
+    r"health[\s,&/]+safety[\s,&/]+(?:and\s+)?environment(?:al)?",
+    r"environmental[\s,&/]+(?:and\s+)?social",
+    r"environmental\s+(?:educator|economist|researcher|attorney|director|vp|technician|associate|advis[eo]r|intern|counsel|affairs|health|management|engineer\w*|scientist|consultant|impact|compliance|planner|specialist|analyst|manager|officer|auditor|coordinator|lead|executive|head|permitting|protection)",
+    r"\beia\b",
+    r"biodiversity",
+    r"ecolog\w*",
+    r"ecosystem\s+(?:restoration|conservation|management|services)",
+    r"occupational\s+health",
+    r"hazardous\s+materials?",
+    r"soil\s+(?:scientist|science|engineer\w*|health|conservation|remediation)",
+    r"forestry",
+    r"reforestation",
+    r"afforestation",
+    r"wildlife",
+    r"habitat",
+    r"conservation\s+(?:officer|scientist|biologist|manager|specialist|lead|coordinator|engineer\w*)",
+    r"pollution",
+    r"remediation",
+    r"air\s+quality",
+    r"gis",
+    r"sustainable\s+agriculture",
+    r"agritech",
+    r"regenerative\s+ag\w*",
+    r"impact\s+(?:investing|assessment|measurement|finance)",
+)
+SUSTAINABILITY_RE = re.compile(
+    r"(?<!\w)(?:" + "|".join(_SUSTAINABILITY_TERMS) + r")(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def is_sustainability_title(title: str) -> bool:
+    if not title:
+        return False
+    return bool(SUSTAINABILITY_RE.search(str(title)))
+
+
+def create_supabase_from_env():
+    from supabase import create_client
+
+    url = (os.getenv("SUPABASE_URL") or "").strip()
+    key = (os.getenv("SUPABASE_KEY") or "").strip()
+    if not url or not key:
+        raise ValueError("Missing SUPABASE_URL or SUPABASE_KEY in environment variables.")
+    return create_client(url, key)
+
+
+def retry_call(fn, attempts=4, base_delay=1.0):
+    last_exc = None
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            code = str(getattr(exc, "code", ""))
+            if code.startswith(("22", "23", "42", "PGRST")) or attempt == attempts - 1:
+                raise
+            time.sleep(base_delay * (2**attempt))
+    raise last_exc
+
+
+def fetch_all_rows(query_factory, page_size=1000):
+    """Paginate a PostgREST query factory (callable returning a fresh builder)."""
+    rows = []
+    offset = 0
+    while True:
+        res = retry_call(lambda o=offset: query_factory().range(o, o + page_size - 1).execute())
+        batch = res.data if res and res.data is not None else None
+        if batch is None:
+            raise RuntimeError("Missing Supabase response while paginating")
+        rows.extend(batch)
+        if len(batch) < page_size:
+            break
+        offset += page_size
+    return rows
+
+
+def load_existing_urls(supabase, table, column="job_url"):
+    rows = fetch_all_rows(lambda: supabase.table(table).select(column).order(column))
+    return {r[column] for r in rows if r.get(column)}
+
+
+def upsert_jobs_batched(supabase, table, jobs, batch_size=50, on_conflict="job_url", ignore_duplicates=False):
+    """Upsert jobs in batches with row-level fallback so one bad row never drops a batch."""
+    deduped = dedupe_by_url(jobs, key="job_url")
+    saved = 0
+    failed = 0
+    for i in range(0, len(deduped), batch_size):
+        batch = deduped[i : i + batch_size]
+        try:
+            res = retry_call(
+                lambda b=batch: supabase.table(table)
+                .upsert(b, on_conflict=on_conflict, ignore_duplicates=ignore_duplicates)
+                .execute()
+            )
+            if ignore_duplicates and res is not None and isinstance(getattr(res, "data", None), list):
+                saved += len(res.data)
+            else:
+                saved += len(batch)
+        except Exception as exc:
+            if not str(getattr(exc, "code", "")).startswith(("22", "23")):
+                raise
+            if len(batch) == 1:
+                print(f"::error::Upsert failed for {batch[0].get('job_url')}: {exc}")
+                failed += 1
+                continue
+            for row in batch:
+                try:
+                    res = retry_call(
+                        lambda r=row: supabase.table(table)
+                        .upsert([r], on_conflict=on_conflict, ignore_duplicates=ignore_duplicates)
+                        .execute()
+                    )
+                    if ignore_duplicates and res is not None and isinstance(getattr(res, "data", None), list):
+                        saved += len(res.data)
+                    else:
+                        saved += 1
+                except Exception as row_exc:
+                    if not str(getattr(row_exc, "code", "")).startswith(("22", "23")):
+                        raise
+                    print(f"::error::Upsert failed for {row.get('job_url')}: {row_exc}")
+                    failed += 1
+    return saved, failed
+
+
+class SustainabilityBatch:
+    """Track every submitted batch even when a detail worker catches exceptions."""
+
+    def __init__(self, supabase, size, *, ignore_duplicates=False):
+        self.supabase = supabase
+        self.size = size
+        self.ignore_duplicates = ignore_duplicates
+        self.pending = []
+        self.saved = 0
+        self.failed = 0
+
+    async def add(self, row):
+        self.pending.append(row)
+        if len(self.pending) >= self.size:
+            await self.flush()
+
+    async def flush(self):
+        if not self.pending:
+            return
+        # Detach before yielding so concurrent workers cannot submit these rows twice.
+        rows, self.pending = self.pending, []
+        try:
+            saved, failed = await asyncio.to_thread(
+                upsert_jobs_batched, self.supabase, "jobs_sustain", rows,
+                batch_size=self.size, ignore_duplicates=self.ignore_duplicates,
+            )
+        except Exception as exc:
+            self.failed += len(rows)
+            print(f"::error::Could not confirm {len(rows)} sustainability writes ({type(exc).__name__})")
+        else:
+            self.saved += saved
+            self.failed += failed
+
+    async def finish(self):
+        await self.flush()
+        return self.saved, self.failed
+
+
+def clean_text(text) -> str:
+    """Collapse horizontal whitespace while keeping paragraph/line boundaries."""
+    if text is None:
+        return ""
+    s = unescape(str(text)).replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
+    lines = []
+    for raw_line in s.split("\n"):
+        line = re.sub(r"[ \t\f\v]+", " ", raw_line).strip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def html_to_text(html) -> str:
+    if not html:
+        return ""
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(str(html), "html.parser")
+    for tag in soup(["script", "style", "noscript", "template"]):
+        tag.decompose()
+    for tag in soup.find_all(["p", "div", "br", "li", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"]):
+        tag.insert_before("\n")
+        tag.insert_after("\n")
+    return clean_text(soup.get_text(" "))
+
+
+def safe_url(base: str, href) -> str | None:
+    if href is None:
+        return None
+    raw = str(href).strip()
+    if raw.lower() in INVALID_HREFS:
+        return None
+    low = raw.lower()
+    if low.startswith(("javascript:", "mailto:", "tel:", "data:")):
+        return None
+    joined = urljoin(base, raw) if base else raw
+    parsed = urlparse(joined)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return joined
+
+
+def dedupe_by_url(jobs, key="job_url"):
+    seen = set()
+    out = []
+    for job in jobs:
+        url = (job.get(key) or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        out.append(job)
+    return out
+
+
+def parse_posted_date(value, prefer_day_first=True, now=None) -> str | None:
+    """Return YYYY-MM-DD in UTC, or None when unparseable."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in INVALID_HREFS:
+        return None
+
+    ref = (now or datetime.now(timezone.utc)).date()
+    low = text.lower()
+
+    iso = _ISO_DATE_RE.search(text)
+    if iso:
+        try:
+            return datetime(int(iso.group(1)), int(iso.group(2)), int(iso.group(3))).date().isoformat()
+        except ValueError:
+            return None
+
+    rel = _RELATIVE_DATE_RE.search(low)
+    if rel:
+        raw_num, plus_left, raw_unit, plus_right = rel.group(1), rel.group(2), rel.group(3).lower(), rel.group(4)
+        plus = plus_left or plus_right
+        # "30+ days ago" hides the true age; anchoring to today-30 lets it expire naturally on first insert.
+        amount = 1 if raw_num in ("a", "an", "one") else int(raw_num)
+        unit_key = raw_unit.rstrip("s")
+        days = amount * _UNIT_DAYS.get(unit_key, _UNIT_DAYS.get(raw_unit, 1))
+        if plus and unit_key == "day" and amount >= 30:
+            days = amount
+        try:
+            return (ref - timedelta(days=days)).isoformat()
+        except OverflowError:
+            return None
+
+    if any(tok in low for tok in ("just now", "moments ago", "less than an hour")) or re.search(r"\btoday\b", low):
+        return ref.isoformat()
+    if re.search(r"\byesterday\b", low):
+        return (ref - timedelta(days=1)).isoformat()
+
+    cleaned = re.sub(r"(?i)^(?:posted(?:\s+on)?|published(?:\s+on)?|date\s+posted)\s*:?\s*", "", text)
+    cleaned = re.sub(r"(\d+)(?:st|nd|rd|th)\b", r"\1", cleaned, flags=re.IGNORECASE).strip(" ,")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+
+    formats = _DMY_FORMATS if prefer_day_first else _MDY_FORMATS
+    for fmt in formats:
+        try:
+            return datetime.strptime(cleaned, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def parse_experience_range(text) -> tuple[int | None, int | None]:
+    if not text:
+        return None, None
+    s = str(text).strip()
+    if not s or s.lower() in INVALID_HREFS:
+        return None, None
+
+    s_clean = _FOUR_DIGIT_YEAR_RE.sub("", _ISO_DATE_STRIP_RE.sub("", s)).strip()
+    if not s_clean:
+        return None, None
+
+    m = _MONTHS_TO_YEARS_RE.search(s_clean)
+    if m:
+        hi = int(float(m.group(2)))
+        if hi <= 40:
+            return 0, hi
+
+    if re.search(r"\b(?:months?|mos?)\b", s_clean, re.IGNORECASE) and not re.search(r"\b(?:years?|yrs?)\b", s_clean, re.IGNORECASE):
+        m = _MONTHS_RANGE_RE.search(s_clean)
+        if m:
+            lo_m, hi_m = int(float(m.group(1))), int(float(m.group(2)))
+            if hi_m < lo_m:
+                return None, None
+            return lo_m // 12, hi_m // 12
+        m = _MONTHS_UPTO_RE.search(s_clean)
+        if m:
+            val_m = int(float(m.group(1) or m.group(2)))
+            return 0, val_m // 12
+        m = _MONTHS_MIN_RE.search(s_clean)
+        if m:
+            qualifier, raw_val, plus = m.group(1), m.group(2), m.group(3)
+            yrs = int(float(raw_val)) // 12
+            if yrs > 0 and (qualifier or plus):
+                return yrs, None
+            return yrs, yrs
+        return 0, 0
+
+    m = _EXP_RANGE_RE.search(s_clean)
+    if m:
+        lo, hi = int(float(m.group(1))), int(float(m.group(2)))
+        if lo <= 40 and hi <= 40:
+            return (lo, hi) if hi >= lo else (None, None)
+
+    m = _EXP_BARE_RANGE_RE.fullmatch(s_clean)
+    if m:
+        lo, hi = int(float(m.group(1))), int(float(m.group(2)))
+        if lo <= 40 and hi <= 40:
+            return (lo, hi) if hi >= lo else (None, None)
+
+    m = _EXP_UPTO_RE.search(s_clean)
+    if m:
+        hi = int(float(m.group(1) or m.group(2)))
+        if hi <= 40:
+            return 0, hi
+
+    m = _EXP_MIN_RE.search(s_clean) or _EXP_PLUS_RE.search(s_clean)
+    if m:
+        val = int(float(m.group(1)))
+        if val <= 40:
+            if re.search(r"\b(?:fresher|entry[\s-]?level|no\s+experience)\b", s, re.IGNORECASE) and not re.search(r"\+|min(?:imum)?|at\s*least|over|more\s*than", s_clean, re.IGNORECASE):
+                return 0, val
+            return val, None
+
+    if re.search(r"\b(?:fresher|entry[\s-]?level|no\s+experience)\b", s, re.IGNORECASE):
+        return 0, 0
+    return None, None
+
+
+def smart_browser_location(listing, detail):
+    """Keep geographic restrictions when one source only reports remote work."""
+    listing = clean_text(listing)
+    detail = clean_text(detail)
+    if not listing or not detail:
+        return listing or detail or None
+    if listing.lower() == "remote":
+        return detail if re.search(r"\bremote\b", detail, re.I) else f"Remote, {detail}"
+    if detail.lower() == "remote" and not re.search(r"\bremote\b", listing, re.I):
+        return f"Remote, {listing}"
+    if detail.lower().removeprefix("remote, ").startswith(listing.lower().removeprefix("remote, ") + ","):
+        if listing.lower().startswith("remote, ") and not detail.lower().startswith("remote, "):
+            return f"Remote, {detail}"
+        return detail
+    return listing
+
+
+def smart_location(loc, previous=None):
+    """A partial SmartRecruiters detail must not erase the listing's country."""
+    if not isinstance(loc, dict):
+        return previous
+    country = str(loc.get("country") or "").strip()
+    if not country and previous and previous.lower() != "remote":
+        if loc.get("remote") and not previous.lower().startswith("remote"):
+            return f"Remote, {previous}"
+        return previous
+    if country.lower() in {"in", "ind", "india"}:
+        country = "India"
+    elif len(country) == 2:
+        # Persist the name and code together so state abbreviations in
+        # free-form locations (e.g. Mumbai, MH) remain distinguishable.
+        import pycountry
+
+        country = country.upper()
+        match = pycountry.countries.get(alpha_2=country)
+        if match:
+            country = f"{match.name} ({country})"
+    parts = [loc.get("city"), loc.get("region"), country]
+    text = ", ".join(str(p).strip() for p in parts if p and str(p).strip())
+    if loc.get("remote") or re.match(r"^remote(?:,|$)", previous or "", re.I):
+        if re.match(r"^remote(?:,|$)", text, re.I):
+            return text
+        return f"Remote, {text}" if text else "Remote"
+    return text or previous
+
+
+def normalize_job_type(job_type, default=None):
+    if not job_type or not isinstance(job_type, str):
+        return default
+    jt = job_type.strip().lower().replace("_", " ")
+    if not jt or jt in INVALID_HREFS:
+        return default
+    if re.search(r"\b(?:intern(?:ship)?|trainee|apprentice)\b", jt):
+        return "Internship"
+    if jt == "training":
+        return "Contractor"
+    if re.search(r"\b(?:freelance|contract(?:or|ual)?|fixed[\s-]+term|part[\s-]?time|temporary|temp|fractional|consultant)\b", jt):
+        return "Contractor"
+    if re.search(r"\b(?:full[\s-]?time|permanent|regular)\b", jt):
+        return "Full Time"
+    return default
+
+
+class PageGone(Exception):
+    """The pending URL repeatedly returned an explicit removal signal."""
+
+
+_CLOSED_HEADING = re.compile(
+    r"(?:this )?(?:job(?: posting)?|position|vacancy|listing|opening) "
+    r"(?:(?:is )?no longer (?:available|open|accepting applications)|"
+    r"(?:(?:has been|is|has) )?(?:closed|filled|expired|removed))[.!]?",
+    re.I,
+)
+
+
+async def navigate_pending(page, url, *, timeout, job_detail=False, before_retry=None):
+    """Confirm removal three times. Transport errors and blank pages never prove closure."""
+    for attempt in range(3):
+        if attempt:
+            await asyncio.sleep(2 ** (attempt - 1))
+            if before_retry:
+                before_retry()
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        if response is None:
+            return None
+        missing = response.status in (404, 410)
+        if job_detail and response.status == 200:
+            headings = await page.locator("h1:visible, h2:visible, [role=alert]:visible").all_inner_texts()
+            missing = any(_CLOSED_HEADING.fullmatch(clean_text(text)) for text in headings)
+        if not missing:
+            return response
+    raise PageGone(url)
+
+
+def block_non_essential_resources(route):
+    if route.request.resource_type in BLOCKED_RESOURCE_TYPES:
+        route.abort()
+    else:
+        route.continue_()
+
+
+async def block_non_essential_resources_async(route):
+    if route.request.resource_type in BLOCKED_RESOURCE_TYPES:
+        await route.abort()
+    else:
+        await route.continue_()
+
+
+def extract_jsonld_jobposting(html: str) -> dict | None:
+    """Return the first schema.org JobPosting dict from HTML (handles lists and @graph)."""
+    if not html:
+        return None
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "html.parser")
+    for script in soup.find_all("script", type="application/ld+json"):
+        raw = script.string or script.get_text()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        stack = data if isinstance(data, list) else [data]
+        while stack:
+            item = stack.pop(0)
+            if isinstance(item, list):
+                stack.extend(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("@type")
+            types = item_type if isinstance(item_type, list) else [item_type]
+            if any(isinstance(t, str) and t.lower() == "jobposting" for t in types):
+                return item
+            graph = item.get("@graph")
+            if isinstance(graph, list):
+                stack.extend(graph)
+    return None

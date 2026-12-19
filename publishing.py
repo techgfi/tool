@@ -13,7 +13,7 @@ from httpx import TransportError
 from postgrest.exceptions import APIError
 
 TARGET = "jobs_uploadable_wp"
-MODELS = ("openai/gpt-oss-120b", "qwen/qwen3.6-27b")
+MODELS = ("openai/gpt-oss-120b", "qwen/qwen3.8-27b")
 
 
 class Enrichment:
@@ -39,12 +39,15 @@ class Enrichment:
                 if time.monotonic() < self.cooldown.get(pair, 0):
                     continue
                 try:
-                    response = client.chat.completions.create(
-                        model=model,
-                        messages=messages,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                    )
+                    kwargs = {
+                        "model": model,
+                        "messages": messages,
+                        "temperature": temperature,
+                        "max_tokens": max_tokens,
+                    }
+                    if model.startswith("qwen/"):
+                        kwargs["reasoning_effort"] = "none"
+                    response = client.chat.completions.create(**kwargs)
                     content = response.choices[0].message.content
                     if content and content.strip():
                         return content.strip()
@@ -58,6 +61,9 @@ class Enrichment:
                         self.clients.remove(client)
                     elif status in (400, 413, 422):
                         return None
+                    elif status == 404:
+                        # Retired/missing model: skip it for the rest of the run.
+                        self.cooldown[pair] = float("inf")
                     else:
                         self.cooldown[pair] = time.monotonic() + 60
         return None
@@ -70,6 +76,15 @@ class Enrichment:
         return source_description(text)
 
 
+def plain_word_count(text):
+    if not text:
+        return 0
+    soup = BeautifulSoup(str(text), "html.parser")
+    for tag in soup(["script", "style", "noscript", "template"]):
+        tag.decompose()
+    return len(soup.get_text(" ", strip=True).split())
+
+
 def source_description(text):
     """Keep employer wording and paragraph boundaries when generation fails."""
     soup = BeautifulSoup(text, "html.parser")
@@ -78,7 +93,7 @@ def source_description(text):
     for tag in soup.find_all(["p", "div", "br", "li", "h1", "h2", "h3", "h4"]):
         tag.insert_before("\n")
         tag.insert_after("\n")
-    plain = soup.get_text()
+    plain = soup.get_text(" ")
     if len(plain.split()) <= 50:
         return ""
     sections = {"ROLE": [], "REQUIREMENTS": [], "BENEFITS": []}
@@ -181,7 +196,7 @@ def publish(db, source, selection, enrichment, build_row, batch_size=50):
         for row in page:
             if row["id"] in seen:
                 stats["already_present"] += 1
-            elif len((row.get("original_description") or "").split()) <= 50:
+            elif plain_word_count(row.get("original_description")) <= 50:
                 stats["short"] += 1
             else:
                 obj = build_row(row)
@@ -204,6 +219,17 @@ def publish(db, source, selection, enrichment, build_row, batch_size=50):
     return stats
 
 
+PLACEHOLDER_BULLET_RE = re.compile(
+    r"^(?:-\s*)?(?:"
+    r"none(?:\s+(?:mentioned|provided|listed|specified|offered|available))?|"
+    r"n/?a|not\s+(?:mentioned|provided|listed|specified|applicable|available|stated)|"
+    r"no\s+(?:specific|particular|additional)\s+(?:benefits|perks|requirements|information|details)(?:\s+(?:mentioned|provided|listed|specified|offered|available))?|"
+    r"no\s+(?:information|benefits|perks|requirements|data)(?:\s+(?:mentioned|provided|listed|specified|offered|available|included))?"
+    r")\s*\.?$",
+    re.IGNORECASE,
+)
+
+
 def enforce_structural_rules(text):
     if not text:
         return ""
@@ -211,26 +237,12 @@ def enforce_structural_rules(text):
     sections = {"ROLE": [], "REQUIREMENTS": [], "BENEFITS": []}
     current_section = None
 
-    placeholder_phrases = (
-        "not mentioned",
-        "not provided",
-        "not listed",
-        "not specified",
-        "no specific",
-        "no particular",
-        "no information",
-        "none",
-        "n/a",
-        "(",
-        ")",
-    )
-
     for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
 
-        heading = line.upper()
+        heading = line.upper().rstrip(":")
 
         if heading in ("ROLE", "RESPONSIBILITIES"):
             current_section = "ROLE"
@@ -245,7 +257,7 @@ def enforce_structural_rules(text):
             continue
 
         if current_section and line.startswith("-"):
-            if not any(p in line.lower() for p in placeholder_phrases):
+            if not PLACEHOLDER_BULLET_RE.match(line):
                 sections[current_section].append(line)
 
     # ROLE must always exist
@@ -272,7 +284,7 @@ def enforce_structural_rules(text):
 
 
 def clean_description(enrichment, text):
-    if not text or len(str(text)) < 50:
+    if plain_word_count(text) <= 50:
         return ""
 
     prompt = f"""
