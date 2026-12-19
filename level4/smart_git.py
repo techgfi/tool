@@ -16,6 +16,7 @@ import requests
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation
 from scraper_utils import (
     USER_AGENT,
     block_non_essential_resources,
@@ -201,7 +202,7 @@ def fetch_posting_detail_api(slug: str, posting_id: str) -> dict | None:
 
 def _scrape_site_playwright(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
     try:
-        page.goto(url, timeout=45000, wait_until="domcontentloaded")
+        check_navigation(page.goto(url, timeout=45000, wait_until="domcontentloaded"))
         try:
             page.wait_for_selector("div.openings-body", timeout=15000)
         except Exception:
@@ -397,6 +398,7 @@ def run_discovery(supabase) -> int:
     new_jobs = enriched_api + pw_jobs
     print(f"Inserting {len(new_jobs)} new SmartRecruiters jobs.")
     failed = _insert_jobs(supabase, new_jobs)
+    check_discovery(all_scrapes)
     print(f"Stage 1 done in {time.time() - start:.1f}s (inserted={len(new_jobs) - failed}, failed={failed})")
     return failed
 
@@ -483,20 +485,13 @@ async def _extract_details_playwright(page) -> dict:
     return data
 
 
-def _update_job(supabase, job_id, payload: dict):
-    clean_payload = {k: v for k, v in payload.items() if v is not None and v != ""}
-    if not clean_payload:
-        return
-    clean_payload["updated_at"] = datetime.now(timezone.utc).isoformat()
-    retry_call(lambda: supabase.table(JOBS_TABLE).update(clean_payload).eq("id", job_id).execute())
-
-
 async def run_enrichment(supabase):
     jobs = fetch_pending_jobs(supabase)
     if not jobs:
         print("No SmartRecruiters jobs pending enrichment.")
         return
     print(f"Enriching {len(jobs)} pending SmartRecruiters jobs...")
+    batch = EnrichmentBatch(supabase, len(jobs))
 
     def _try_api(job: dict):
         m = re.search(r"smartrecruiters\.com/([^/?#]+)/([^/?#]+)", job["job_url"], re.IGNORECASE)
@@ -507,7 +502,6 @@ async def run_enrichment(supabase):
         return fetch_posting_detail_api(m.group(1), num_m.group(1) if num_m else raw_id)
 
     pw_jobs = []
-    updated = 0
     with ThreadPoolExecutor(max_workers=8) as pool:
         future_map = {pool.submit(_try_api, j): j for j in jobs}
         for f in as_completed(future_map):
@@ -527,11 +521,7 @@ async def run_enrichment(supabase):
                     "industry": detail.get("industry") or job.get("industry"),
                     "published_date": detail.get("published_date") or job.get("published_date"),
                 }
-                try:
-                    await asyncio.to_thread(_update_job, supabase, job["id"], payload)
-                    updated += 1
-                except Exception as exc:
-                    print(f"::warning::Update failed ID {job['id']}: {exc}")
+                await batch.save(job["id"], payload)
             else:
                 pw_jobs.append(job)
 
@@ -543,11 +533,10 @@ async def run_enrichment(supabase):
             await context.route("**/*", block_non_essential_resources_async)
 
             async def worker(job):
-                nonlocal updated
                 async with sem:
                     page = await context.new_page()
                     try:
-                        await page.goto(job["job_url"], timeout=45000, wait_until="domcontentloaded")
+                        check_navigation(await page.goto(job["job_url"], timeout=45000, wait_until="domcontentloaded"))
                         scraped = await _extract_details_playwright(page)
                         if not scraped["original_description"]:
                             return
@@ -559,19 +548,16 @@ async def run_enrichment(supabase):
                             "industry": scraped.get("industry") or job.get("industry"),
                             "published_date": scraped.get("published_date") or job.get("published_date"),
                         }
-                        await asyncio.to_thread(_update_job, supabase, job["id"], payload)
-                        updated += 1
-                    except Exception as exc:
-                        print(f"Failed ID {job['id']}: {exc}")
+                        await batch.save(job["id"], payload)
                     finally:
                         await page.close()
 
             try:
-                await asyncio.gather(*(worker(j) for j in pw_jobs))
+                await batch.run_workers(pw_jobs, worker)
             finally:
                 await browser.close()
 
-    print(f"Stage 2 done (updated={updated}/{len(jobs)}).")
+    batch.finish()
 
 
 if __name__ == "__main__":

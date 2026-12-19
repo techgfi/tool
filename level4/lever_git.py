@@ -13,6 +13,7 @@ import requests
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation
 from scraper_utils import (
     USER_AGENT,
     block_non_essential_resources,
@@ -171,7 +172,7 @@ def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str) -
 
 def _scrape_site_playwright(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
     try:
-        page.goto(url, timeout=45000, wait_until="domcontentloaded")
+        check_navigation(page.goto(url, timeout=45000, wait_until="domcontentloaded"))
         try:
             page.wait_for_selector("div.posting a.posting-title", timeout=15000)
         except Exception:
@@ -306,16 +307,9 @@ def run_discovery(supabase) -> int:
                 browser.close()
 
     failed = save_scrapes_and_jobs(supabase, all_scrapes, all_jobs)
+    check_discovery(all_scrapes)
     print(f"Stage 1 done in {time.time() - start:.1f}s (discovered={len(all_jobs)}, insert_failed={failed})")
     return failed
-
-
-def _update_job(supabase, job_id, payload: dict):
-    clean_payload = {k: v for k, v in payload.items() if v is not None and v != ""}
-    if not clean_payload:
-        return
-    clean_payload["updated_at"] = datetime.now(timezone.utc).isoformat()
-    retry_call(lambda: supabase.table(JOBS_TABLE).update(clean_payload).eq("id", job_id).execute())
 
 
 async def _extract_details_playwright(page) -> dict:
@@ -387,8 +381,8 @@ async def backfill_pending(supabase):
         print("No legacy Lever jobs pending enrichment.")
         return
     print(f"Backfilling {len(jobs)} pending Lever jobs...")
+    batch = EnrichmentBatch(supabase, len(jobs))
     sem = asyncio.Semaphore(STAGE2_CONCURRENCY)
-    updated = 0
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -396,11 +390,10 @@ async def backfill_pending(supabase):
         await context.route("**/*", block_non_essential_resources_async)
 
         async def worker(job):
-            nonlocal updated
             async with sem:
                 page = await context.new_page()
                 try:
-                    await page.goto(job["job_url"], timeout=45000, wait_until="domcontentloaded")
+                    check_navigation(await page.goto(job["job_url"], timeout=45000, wait_until="domcontentloaded"))
                     try:
                         await page.wait_for_selector(
                             'div.section.page-centered[data-qa="job-description"]', timeout=8000
@@ -418,18 +411,15 @@ async def backfill_pending(supabase):
                         "published_date": scraped.get("published_date") or job.get("published_date"),
                     }
                     # Use UPDATE (not partial upsert) so NOT NULL columns aren't violated.
-                    await asyncio.to_thread(_update_job, supabase, job["id"], payload)
-                    updated += 1
-                except Exception as exc:
-                    print(f"Failed ID {job['id']}: {exc}")
+                    await batch.save(job["id"], payload)
                 finally:
                     await page.close()
 
         try:
-            await asyncio.gather(*(worker(j) for j in jobs))
+            await batch.run_workers(jobs, worker)
         finally:
             await browser.close()
-    print(f"Backfill done (updated={updated}/{len(jobs)}).")
+    batch.finish()
 
 
 if __name__ == "__main__":

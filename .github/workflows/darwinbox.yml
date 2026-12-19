@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "level4/darwinbox_git.py"
+      - "level4/pipeline.py"
       - "scraper_utils.py"
       - "requirements-scraper.txt"
       - ".github/workflows/darwinbox.yml"

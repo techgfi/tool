@@ -11,6 +11,7 @@ from playwright.sync_api import sync_playwright
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation
 from scraper_utils import (
     USER_AGENT,
     block_non_essential_resources,
@@ -70,7 +71,7 @@ def save_scrapes_and_jobs(supabase, scrapes: list[dict], jobs: list[dict]) -> in
 
 def scrape_site(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
     try:
-        page.goto(url, timeout=45000, wait_until="domcontentloaded")
+        check_navigation(page.goto(url, timeout=45000, wait_until="domcontentloaded"))
         try:
             page.wait_for_selector('div[data-portal-id="jobs_list"]', timeout=15000)
         except Exception:
@@ -165,6 +166,7 @@ def run_discovery(supabase) -> int:
             browser.close()
 
     failed = save_scrapes_and_jobs(supabase, all_scrapes, all_jobs)
+    check_discovery(all_scrapes)
     print(f"Stage 1 done in {time.time() - start:.1f}s (discovered={len(all_jobs)}, insert_failed={failed})")
     return failed
 
@@ -230,6 +232,7 @@ async def run_enrichment(supabase):
         print("No pending Freshteam jobs.")
         return
     print(f"Enriching {len(jobs)} Freshteam jobs...")
+    batch = EnrichmentBatch(supabase, len(jobs))
     sem = asyncio.Semaphore(STAGE2_CONCURRENCY)
 
     async with async_playwright() as p:
@@ -240,40 +243,30 @@ async def run_enrichment(supabase):
         async def worker(job):
             url = job.get("job_url")
             if not url or not str(url).startswith("http"):
-                return False
+                return
             async with sem:
                 page = await context.new_page()
                 try:
-                    await page.goto(url, timeout=45000, wait_until="domcontentloaded")
+                    check_navigation(await page.goto(url, timeout=45000, wait_until="domcontentloaded"))
                     scraped = await _extract_details(page)
                     if not scraped["original_description"]:
-                        return False
+                        return
                     payload = {
                         "original_description": scraped["original_description"],
                         "location": scraped.get("location") or job.get("location"),
                         "job_type": scraped.get("job_type") or job.get("job_type"),
                         "department": scraped.get("department") or job.get("department"),
                         "published_date": scraped.get("published_date") or job.get("published_date"),
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
                     }
-                    payload = {k: v for k, v in payload.items() if v is not None and v != ""}
-                    await asyncio.to_thread(
-                        lambda: retry_call(
-                            lambda: supabase.table(JOBS_TABLE).update(payload).eq("id", job["id"]).execute()
-                        )
-                    )
-                    return True
-                except Exception as exc:
-                    print(f"Failed ID {job['id']}: {exc}")
-                    return False
+                    await batch.save(job["id"], payload)
                 finally:
                     await page.close()
 
         try:
-            results = await asyncio.gather(*(worker(j) for j in jobs))
+            await batch.run_workers(jobs, worker)
         finally:
             await browser.close()
-    print(f"Stage 2 done (updated={sum(results)}/{len(jobs)}).")
+    batch.finish()
 
 
 if __name__ == "__main__":

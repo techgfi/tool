@@ -13,6 +13,7 @@ import requests
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation
 from scraper_utils import (
     USER_AGENT,
     block_non_essential_resources_async,
@@ -258,7 +259,7 @@ def save_scrapes_and_jobs(supabase, scrapes: list[dict], jobs: list[dict]) -> in
 async def _fetch_html_pw(context, url: str, wait_ms: int = 2000) -> str | None:
     page = await context.new_page()
     try:
-        await page.goto(url, timeout=45000, wait_until="domcontentloaded")
+        check_navigation(await page.goto(url, timeout=45000, wait_until="domcontentloaded"))
         await page.wait_for_timeout(wait_ms)
         return await page.content()
     except Exception as exc:
@@ -322,6 +323,7 @@ async def run_discovery(supabase) -> int:
             await browser.close()
 
     failed = save_scrapes_and_jobs(supabase, all_scrapes, all_jobs)
+    check_discovery(all_scrapes)
     print(f"Stage 1 done in {time.time() - start:.1f}s (discovered={len(all_jobs)}, insert_failed={failed})")
     return failed
 
@@ -344,9 +346,9 @@ async def run_enrichment(supabase):
         print("No pending Zoho Recruit jobs.")
         return
     print(f"Enriching {len(jobs)} Zoho Recruit jobs...")
+    batch = EnrichmentBatch(supabase, len(jobs))
 
     sem = asyncio.Semaphore(CONCURRENCY)
-    updated = 0
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -354,7 +356,6 @@ async def run_enrichment(supabase):
         await context.route("**/*", block_non_essential_resources_async)
 
         async def worker(job):
-            nonlocal updated
             url = job.get("job_url")
             job_id = job.get("id")
             if not url or not str(url).startswith("http"):
@@ -384,24 +385,14 @@ async def run_enrichment(supabase):
                     "location": details["raw_location"] or None,
                     "department": details["department"] or None,
                     "industry": details["industry"] or None,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
                 }
-                payload = {k: v for k, v in payload.items() if v is not None}
-                try:
-                    await asyncio.to_thread(
-                        lambda: retry_call(
-                            lambda: supabase.table(JOBS_TABLE).update(payload).eq("id", job_id).execute()
-                        )
-                    )
-                    updated += 1
-                except Exception as exc:
-                    print(f"Update failed ID {job_id}: {exc}")
+                await batch.save(job_id, payload)
 
         try:
-            await asyncio.gather(*(worker(j) for j in jobs))
+            await batch.run_workers(jobs, worker)
         finally:
             await browser.close()
-    print(f"Stage 2 done (updated={updated}/{len(jobs)}).")
+    batch.finish()
 
 
 if __name__ == "__main__":

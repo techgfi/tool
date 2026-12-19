@@ -12,6 +12,7 @@ from playwright.sync_api import sync_playwright
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation
 from scraper_utils import (
     USER_AGENT,
     block_non_essential_resources,
@@ -89,7 +90,7 @@ def save_to_supabase(supabase, scrapes_data: list[dict], jobs_data: list[dict]) 
 
 def scrape_keka_jobs(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
     try:
-        page.goto(url, timeout=30000, wait_until="domcontentloaded")
+        check_navigation(page.goto(url, timeout=30000, wait_until="domcontentloaded"))
         try:
             page.wait_for_selector(JOB_CARD_SELECTOR, timeout=15000)
         except Exception:
@@ -180,6 +181,7 @@ def run_stage_1_discovery(supabase) -> int:
             browser.close()
 
     failed = save_to_supabase(supabase, all_scrapes, all_jobs)
+    check_discovery(all_scrapes)
     print(f"Stage 1 done in {time.time() - start:.1f}s (discovered={len(all_jobs)}, insert_failed={failed})")
     return failed
 
@@ -200,16 +202,16 @@ def fetch_pending_jobs(supabase) -> list[dict]:
     return res.data or []
 
 
-async def scrape_job_async(supabase, context, row: dict, semaphore: asyncio.Semaphore) -> bool:
+async def scrape_job_async(batch: EnrichmentBatch, context, row: dict, semaphore: asyncio.Semaphore):
     job_url = row.get("job_url")
     job_id = row.get("id")
     if not job_url or not str(job_url).startswith("http"):
-        return False
+        return
 
     async with semaphore:
         page = await context.new_page()
         try:
-            await page.goto(job_url, timeout=30000, wait_until="domcontentloaded")
+            check_navigation(await page.goto(job_url, timeout=30000, wait_until="domcontentloaded"))
             try:
                 await page.wait_for_selector(".job-description-container", timeout=15000)
             except Exception:
@@ -219,7 +221,7 @@ async def scrape_job_async(supabase, context, row: dict, semaphore: asyncio.Sema
                     )
                     await page.wait_for_timeout(800)
                 except Exception:
-                    return False
+                    return
 
             async def safe_text(selector: str) -> str:
                 loc = page.locator(selector).first
@@ -239,7 +241,7 @@ async def scrape_job_async(supabase, context, row: dict, semaphore: asyncio.Sema
                 description = clean_text(await container.inner_text())
 
             if not description:
-                return False
+                return
 
             min_exp, max_exp = parse_experience_range(experience_text)
             payload = {
@@ -250,18 +252,8 @@ async def scrape_job_async(supabase, context, row: dict, semaphore: asyncio.Sema
                 "department": department or row.get("department"),
                 # Detail-page ki-location always wins over Stage 1's ambiguous span.font-large.
                 "location": extracted_location or row.get("location"),
-                "updated_at": datetime.now(timezone.utc).isoformat(),
             }
-            payload = {k: v for k, v in payload.items() if v is not None and v != ""}
-            await asyncio.to_thread(
-                lambda: retry_call(
-                    lambda: supabase.table(JOBS_TABLE).update(payload).eq("id", job_id).execute()
-                )
-            )
-            return True
-        except Exception as exc:
-            print(f"Failed ID {job_id}: {exc}")
-            return False
+            await batch.save(job_id, payload)
         finally:
             await page.close()
 
@@ -272,6 +264,7 @@ async def run_stage_2_enrichment(supabase):
         print("No pending Keka jobs found.")
         return
     print(f"Enriching {len(jobs)} Keka jobs...")
+    batch = EnrichmentBatch(supabase, len(jobs))
 
     sem = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
     async with async_playwright() as p:
@@ -279,10 +272,10 @@ async def run_stage_2_enrichment(supabase):
         context = await browser.new_context(user_agent=USER_AGENT)
         await context.route("**/*", block_non_essential_resources_async)
         try:
-            results = await asyncio.gather(*(scrape_job_async(supabase, context, r, sem) for r in jobs))
+            await batch.run_workers(jobs, lambda row: scrape_job_async(batch, context, row, sem))
         finally:
             await browser.close()
-    print(f"Stage 2 done (updated={sum(results)}/{len(jobs)}).")
+    batch.finish()
 
 
 if __name__ == "__main__":
