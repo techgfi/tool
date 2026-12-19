@@ -173,7 +173,9 @@ def _api_get(url: str, api_base: str, site_name: str) -> dict:
 
 def _is_india_req(req: dict) -> bool:
     primary_cc = (req.get("PrimaryLocationCountry") or "").strip().upper()
-    if primary_cc == "IN":
+    # An absent country can mean city-only data or a detail-only location.
+    # Level 5 checks the resolved location before publishing.
+    if not primary_cc or primary_cc == "IN":
         return True
     primary_loc = (req.get("PrimaryLocation") or "").lower()
     if re.search(r"\bindia\b", primary_loc):

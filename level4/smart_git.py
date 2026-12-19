@@ -248,6 +248,7 @@ def _scrape_site_playwright(page, url: str, scrape_uuid: str) -> tuple[list[dict
                     "job_type": normalize_job_type(jtype) or (jtype or None),
                     "department": None,
                     "industry": None,
+                    "location": None,
                     "original_description": None,
                 }
             )

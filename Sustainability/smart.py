@@ -193,10 +193,13 @@ def _fetch_detail_api(job: dict) -> dict | None:
     }
 
 
-def _scrape_pw_fallback(supabase, targets: list[dict], existing_urls: set[str], existing_ids: set[str], seen_ids: set[str]) -> tuple[int, int]:
+def _scrape_pw_fallback(
+    supabase, targets: list[dict], existing_urls: set[str], existing_ids: set[str],
+    seen_ids: set[str], pending_details: list[dict],
+) -> tuple[int, int]:
     saved_total = 0
     failed_total = 0
-    discovered = []
+    discovered = list(pending_details)
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(user_agent=USER_AGENT)
@@ -247,7 +250,9 @@ def _scrape_pw_fallback(supabase, targets: list[dict], existing_urls: set[str], 
             batch = []
             for job in discovered:
                 try:
-                    page.goto(job["job_url"], timeout=45000, wait_until="domcontentloaded")
+                    response = page.goto(job["job_url"], timeout=45000, wait_until="domcontentloaded")
+                    if response is None or response.status >= 400:
+                        raise RuntimeError("Detail page unavailable")
                     posting = extract_jsonld_jobposting(page.content())
                     description = html_to_text(posting.get("description")) if posting else ""
                     if not description:
@@ -269,7 +274,7 @@ def _scrape_pw_fallback(supabase, targets: list[dict], existing_urls: set[str], 
                         if el.count() > 0:
                             description = clean_text(el.inner_text())
                     if not description:
-                        continue
+                        raise ValueError("No description on detail page")
 
                     loc_el = page.locator(".c-spl-job-location__place").first
                     location = clean_text(loc_el.inner_text()) if loc_el.count() > 0 else ""
@@ -289,21 +294,22 @@ def _scrape_pw_fallback(supabase, targets: list[dict], existing_urls: set[str], 
                             "company_sustain_id": job["company_sustain_id"],
                             "title": job["title"],
                             "job_url": job["job_url"],
-                            "location": location or None,
-                            "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
-                            "department": clean_text(dept_meta.get_attribute("content")) if dept_meta.count() > 0 else None,
-                            "published_date": published,
+                            "location": location or job.get("location"),
+                            "job_type": normalize_job_type(raw_jt) or raw_jt or job.get("job_type"),
+                            "department": (clean_text(dept_meta.get_attribute("content")) if dept_meta.count() else "") or job.get("department"),
+                            "published_date": published or job.get("published_date"),
                             "original_description": description,
                             "is_active": True,
                         }
                     )
-                    if len(batch) >= BATCH_SIZE:
-                        s, f = upsert_jobs_batched(supabase, "jobs_sustain", batch, batch_size=BATCH_SIZE)
-                        saved_total += s
-                        failed_total += f
-                        batch.clear()
-                except Exception:
+                except Exception as exc:
+                    print(f"::warning::SmartRecruiters detail failed for {job['job_url']} ({type(exc).__name__})")
                     continue
+                if len(batch) >= BATCH_SIZE:
+                    s, f = upsert_jobs_batched(supabase, "jobs_sustain", batch, batch_size=BATCH_SIZE)
+                    saved_total += s
+                    failed_total += f
+                    batch.clear()
             if batch:
                 s, f = upsert_jobs_batched(supabase, "jobs_sustain", batch, batch_size=BATCH_SIZE)
                 saved_total += s
@@ -338,6 +344,7 @@ def run():
     seen_ids = set()
     api_discovered = []
     pw_targets = []
+    pending_details = []
     for target in targets:
         found = _discover_api(target, existing_urls, existing_ids, seen_ids)
         if found is None:
@@ -357,8 +364,12 @@ def run():
                     rec = f.result()
                 except Exception as exc:
                     print(f"::warning::SmartRecruiters detail worker failed for {job['job_url']}: {exc}")
+                    rec = None
+                if not rec:
+                    if job["job_url"] not in existing_urls:
+                        pending_details.append(job)
                     continue
-                if not rec or rec["job_url"] in existing_urls:
+                if rec["job_url"] in existing_urls:
                     continue
                 batch.append(rec)
                 if len(batch) >= BATCH_SIZE:
@@ -370,12 +381,14 @@ def run():
             s, fl = upsert_jobs_batched(supabase, "jobs_sustain", batch, batch_size=BATCH_SIZE)
             saved_total += s
             failed_total += fl
-    if pw_targets:
-        s, fl = _scrape_pw_fallback(supabase, pw_targets, existing_urls, existing_ids, seen_ids)
+    if pw_targets or pending_details:
+        s, fl = _scrape_pw_fallback(supabase, pw_targets, existing_urls, existing_ids, seen_ids, pending_details)
         saved_total += s
         failed_total += fl
 
     print(f"SmartRecruiters done (saved={saved_total}, failed={failed_total}).")
+    if pending_details and not saved_total and not failed_total:
+        raise RuntimeError("No SmartRecruiters descriptions recovered after API failures")
     if failed_total:
         raise RuntimeError(f"{failed_total} SmartRecruiters upserts failed")
 
