@@ -1,9 +1,8 @@
 import asyncio
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
-import re
 import sys
 from urllib.parse import urljoin, urlparse
 import uuid
@@ -175,6 +174,7 @@ async def crawl_with_depth(base: str, max_depth: int = 2, max_pages: int = MAX_C
     visited = set()
     queued = {base}
     queue = deque([(base, 0)])
+    incomplete = False
 
     while queue and len(visited) < max_pages:
         url, depth = queue.popleft()
@@ -183,7 +183,10 @@ async def crawl_with_depth(base: str, max_depth: int = 2, max_pages: int = MAX_C
         visited.add(url)
 
         page = await fetch_static(url)
-        if not page or page.status != 200:
+        if page is None or page.status in (401, 403, 408, 429) or page.status >= 500:
+            incomplete = True
+            continue
+        if page.status != 200:
             continue
         final_url = getattr(page, "url", None) or url
         conf, why = evaluate_as_jobs_page(page, final_url)
@@ -194,11 +197,15 @@ async def crawl_with_depth(base: str, max_depth: int = 2, max_pages: int = MAX_C
             for u, t in extract_candidate_links(page, final_url):
                 if not looks_like_job_url(u, t):
                     continue
-                if normalize_host(u) != base_host:
+                host = normalize_host(u)
+                if host != base_host and not host.endswith("." + base_host):
                     continue
                 if u not in visited and u not in queued:
                     queued.add(u)
                     queue.append((u, depth + 1))
+    # Only actual links and the homepage count. Speculative paths often fail.
+    if incomplete:
+        return {"job_url": "", "incomplete": True}
     return None
 
 
@@ -210,9 +217,9 @@ async def find_job_page_for_domain(verified_origin: str):
     if hit:
         return hit
 
-    hit = await crawl_with_depth(verified_origin, max_depth=2)
-    if hit:
-        return hit
+    crawl = await crawl_with_depth(verified_origin, max_depth=2)
+    if crawl and crawl["job_url"]:
+        return crawl
 
     parsed = urlparse(verified_origin)
     bare_host = parsed.netloc.lower().removeprefix("www.")
@@ -222,7 +229,7 @@ async def find_job_page_for_domain(verified_origin: str):
         if hit:
             return hit
 
-    return {"job_url": ""}
+    return crawl or {"job_url": ""}
 
 
 async def process_supabase_companies(concurrency: int = 20):
@@ -242,7 +249,8 @@ async def process_supabase_companies(concurrency: int = 20):
     )
     existing_hosts = {normalize_host(r.get("homepage_url")) for r in existing if r.get("homepage_url")}
     existing_names = {(r.get("name") or "").strip().lower() for r in existing if r.get("name")}
-    state_lock = asyncio.Lock()
+    host_locks = defaultdict(asyncio.Lock)
+    name_locks = defaultdict(asyncio.Lock)
     sem = asyncio.Semaphore(concurrency)
     stats = Counter()
 
@@ -274,63 +282,49 @@ async def process_supabase_companies(concurrency: int = 20):
 
             host_key = normalize_host(verified_origin)
             name_key = company_name.lower()
-            already_exists = False
-            added_host = False
-            added_name = False
-            async with state_lock:
-                if (host_key and host_key in existing_hosts) or name_key in existing_names:
-                    already_exists = True
-                else:
-                    if host_key:
-                        existing_hosts.add(host_key)
-                        added_host = True
-                    existing_names.add(name_key)
-                    added_name = True
-            if already_exists:
-                await asyncio.to_thread(update_status, list_id, "Already Exist")
-                stats["already_exist"] += 1
-                return
+            # Wait for an in-flight duplicate. Only a committed company counts as existing.
+            async with host_locks[host_key], name_locks[name_key]:
+                if host_key in existing_hosts or name_key in existing_names:
+                    await asyncio.to_thread(update_status, list_id, "Already Exist")
+                    stats["already_exist"] += 1
+                    return
 
-            async def release_reservation():
-                async with state_lock:
-                    if added_host:
-                        existing_hosts.discard(host_key)
-                    if added_name:
-                        existing_names.discard(name_key)
+                try:
+                    res = await find_job_page_for_domain(verified_origin)
+                except Exception as exc:
+                    logger.warning("Discovery failed for %s (%s): %s", company_name, verified_origin, exc)
+                    res = {"job_url": "", "incomplete": True}
 
-            try:
-                res = await find_job_page_for_domain(verified_origin)
-            except Exception as exc:
-                logger.warning("Discovery failed for %s (%s): %s", company_name, verified_origin, exc)
-                await release_reservation()
-                res = {"job_url": ""}
+                if res.get("incomplete"):
+                    stats["incomplete"] += 1
+                    return
 
-            if not res.get("job_url"):
-                await asyncio.to_thread(update_status, list_id, "No Career Page")
-                stats["no_career_page"] += 1
-                return
+                if not res.get("job_url"):
+                    await asyncio.to_thread(update_status, list_id, "No Career Page")
+                    stats["no_career_page"] += 1
+                    return
 
-            now_ts = datetime.now(timezone.utc).isoformat()
-            db_row = {
-                "id": str(uuid.uuid4()),
-                "created_at": now_ts,
-                "updated_at": now_ts,
-                "name": company_name,
-                "homepage_url": verified_origin,
-                "careers_url": res["job_url"],
-                "logo_file_name": google_favicon_v2(verified_origin),
-                "description": list_description,
-                "list_id": list_id,
-            }
-            try:
-                await asyncio.to_thread(insert_company, db_row)
-            except Exception as exc:
-                logger.error("Insert failed for %s: %s", company_name, exc)
-                await release_reservation()
-                await asyncio.to_thread(update_status, list_id, "Insert Failed")
-                stats["insert_failed"] += 1
-                return
-            stats["inserted"] += 1
+                now_ts = datetime.now(timezone.utc).isoformat()
+                db_row = {
+                    "id": str(uuid.uuid4()),
+                    "created_at": now_ts,
+                    "updated_at": now_ts,
+                    "name": company_name,
+                    "homepage_url": verified_origin,
+                    "careers_url": res["job_url"],
+                    "logo_file_name": google_favicon_v2(verified_origin),
+                    "description": list_description,
+                    "list_id": list_id,
+                }
+                try:
+                    await asyncio.to_thread(insert_company, db_row)
+                except Exception as exc:
+                    logger.error("Insert failed for %s: %s", company_name, exc)
+                    stats["insert_failed"] += 1
+                    return
+                stats["inserted"] += 1
+                existing_hosts.add(host_key)
+                existing_names.add(name_key)
             try:
                 await asyncio.to_thread(update_status, list_id, "Scanned")
             except Exception as exc:
@@ -339,8 +333,10 @@ async def process_supabase_companies(concurrency: int = 20):
 
     await asyncio.gather(*(worker(row) for row in rows))
     logger.info("Pipeline complete: %s", dict(stats))
-    if stats["insert_failed"]:
-        raise RuntimeError(f"{stats['insert_failed']} company inserts failed")
+    if stats["insert_failed"] or stats["status_update_failed"]:
+        raise RuntimeError(f"Company database writes failed: {dict(stats)}")
+    if stats["incomplete"] and not (stats["inserted"] or stats["no_career_page"]):
+        raise RuntimeError("All attempted career page scans were inconclusive")
 
 
 if __name__ == "__main__":

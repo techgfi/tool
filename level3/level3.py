@@ -303,7 +303,11 @@ async def scrape_page(page: Page, url: str) -> Tuple[str, Optional[str]]:
 
     page.on("request", on_request)
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
+        # Playwright resolves goto even for HTTP error pages.
+        if response is None or response.status >= 400:
+            logger.warning("Could not scan %s (HTTP %s)", url, response.status if response else "no response")
+            return "Error", None
         ats, clean = match_ats(page.url)
         if ats:
             return ats, clean
@@ -439,6 +443,8 @@ async def run() -> None:
             await browser.close()
 
     logger.info("Finished ATS detection: %s", dict(stats))
+    if stats["errors"] == len(pending):
+        raise RuntimeError("All ATS scans failed; companies remain pending")
     if stats["save_failed"]:
         raise RuntimeError(f"{stats['save_failed']} database writes failed")
 
