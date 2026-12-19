@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   run:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: api_key
 
@@ -35,7 +35,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .venv
-          key: venv-${{ github.event.repository.name }}-scraper-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements-scraper.txt') }}
+          key: venv-${{ github.event.repository.name }}-scraper-ubuntu-24.04-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements-scraper.txt') }}
 
       - name: Install dependencies
         if: steps.cache-venv.outputs.cache-hit != 'true'
@@ -49,7 +49,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('requirements-scraper.txt') }}
+          key: playwright-chromium-ubuntu-24.04-${{ hashFiles('requirements-scraper.txt') }}
 
       - name: Install Playwright chromium
         if: steps.cache-playwright.outputs.cache-hit != 'true'
