@@ -8,7 +8,9 @@ from scraper_utils import SustainabilityBatch
 class SustainabilityBatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_full_chunk_and_healthy_tail_are_both_counted(self):
         batch = SustainabilityBatch(object(), 2, ignore_duplicates=True)
-        with patch("scraper_utils.upsert_jobs_batched", side_effect=[TimeoutError(), (1, 0)]) as write:
+        with patch(
+            "scraper_utils.upsert_jobs_batched", side_effect=[TimeoutError(), (1, 0)]
+        ) as write:
             for n in range(3):
                 await batch.add({"job_url": str(n)})
             self.assertEqual(await batch.finish(), (1, 2))

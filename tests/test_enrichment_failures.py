@@ -12,7 +12,10 @@ class RejectedWrite(Exception):
 
 class EnrichmentTests(unittest.IsolatedAsyncioTestCase):
     def test_failed_boards_are_not_empty_boards(self):
-        with patch.dict(sys.modules, {"playwright.async_api": MagicMock(), "playwright.sync_api": MagicMock()}):
+        with patch.dict(
+            sys.modules,
+            {"playwright.async_api": MagicMock(), "playwright.sync_api": MagicMock()},
+        ):
             from level4 import keka_git
         page = MagicMock()
         page.goto.return_value.status = 503
@@ -30,7 +33,9 @@ class EnrichmentTests(unittest.IsolatedAsyncioTestCase):
         execute.side_effect = [RejectedWrite(), MagicMock(data=[{"id": 2}])]
         batch = EnrichmentBatch(db, 2)
         await batch.save(1, {"original_description": "first"})
-        await batch.save(2, {"original_description": "second", "location": "", "min_exp": 0})
+        await batch.save(
+            2, {"original_description": "second", "location": "", "min_exp": 0}
+        )
         self.assertEqual(batch.updated, 1)
         payload = db.table.return_value.update.call_args.args[0]
         self.assertEqual(payload["min_exp"], 0)
@@ -39,28 +44,42 @@ class EnrichmentTests(unittest.IsolatedAsyncioTestCase):
             batch.finish()
 
     async def test_smart_api_detects_zero_row_write(self):
-        with patch.dict(sys.modules, {"playwright.async_api": MagicMock(), "playwright.sync_api": MagicMock()}):
+        with patch.dict(
+            sys.modules,
+            {"playwright.async_api": MagicMock(), "playwright.sync_api": MagicMock()},
+        ):
             from level4 import smart_git
         db = MagicMock()
         db.table.return_value.update.return_value.eq.return_value.execute.return_value.data = []
         jobs = [{"id": 1, "job_url": "https://jobs.smartrecruiters.com/acme/123"}]
-        with patch.object(smart_git, "fetch_pending_jobs", return_value=jobs), patch.object(
-            smart_git, "fetch_posting_detail_api", return_value={"original_description": "role"}
+        with (
+            patch.object(smart_git, "fetch_pending_jobs", return_value=jobs),
+            patch.object(
+                smart_git,
+                "fetch_posting_detail_api",
+                return_value={"original_description": "role"},
+            ),
         ):
             with self.assertRaisesRegex(RuntimeError, "1 job updates failed"):
                 await smart_git.run_enrichment(db)
 
     async def test_keka_all_timeouts_fail_after_browser_cleanup(self):
-        with patch.dict(sys.modules, {"playwright.async_api": MagicMock(), "playwright.sync_api": MagicMock()}):
+        with patch.dict(
+            sys.modules,
+            {"playwright.async_api": MagicMock(), "playwright.sync_api": MagicMock()},
+        ):
             from level4 import keka_git
         browser = AsyncMock()
         page = browser.new_context.return_value.new_page.return_value
         page.goto.side_effect = TimeoutError()
         jobs = [{"id": 1, "job_url": "https://acme.keka.com/jobdetails/1"}]
-        with patch.object(keka_git, "fetch_pending_jobs", return_value=jobs), patch.object(
-            keka_git, "async_playwright"
-        ) as playwright:
-            playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=browser)
+        with (
+            patch.object(keka_git, "fetch_pending_jobs", return_value=jobs),
+            patch.object(keka_git, "async_playwright") as playwright,
+        ):
+            playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(
+                return_value=browser
+            )
             with self.assertRaisesRegex(RuntimeError, "No descriptions saved"):
                 await keka_git.run_stage_2_enrichment(MagicMock())
         page.close.assert_awaited_once()
@@ -68,7 +87,9 @@ class EnrichmentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_isolated_extraction_failure_allows_healthy_jobs_to_finish(self):
         db = MagicMock()
-        db.table.return_value.update.return_value.eq.return_value.execute.return_value.data = [{"id": 2}]
+        db.table.return_value.update.return_value.eq.return_value.execute.return_value.data = [
+            {"id": 2}
+        ]
         batch = EnrichmentBatch(db, 2)
 
         async def worker(job):

@@ -1,4 +1,5 @@
 """Run separately with Playwright Chromium installed. All HTTP responses are local fixtures."""
+
 import os
 from pathlib import Path
 import sys
@@ -14,18 +15,28 @@ from level3 import level3
 class BrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_http_error_and_recovered_board(self):
         async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
+            browser = await playwright.chromium.launch(
+                executable_path=os.getenv("CHROMIUM_PATH")
+            )
             try:
                 page = await browser.new_page()
                 url = "https://jobs.acme.example/openings"
                 html = '<a href="https://jobs.lever.co/acme">Apply</a>'
-                for status, expected in [(503, ("Error", None)), (200, ("Lever", "https://jobs.lever.co/acme"))]:
+                for status, expected in [
+                    (503, ("Error", None)),
+                    (200, ("Lever", "https://jobs.lever.co/acme")),
+                ]:
                     with self.subTest(status=status):
-                        await page.route("**/*", lambda route: route.fulfill(
-                            status=status, content_type="text/html", body=html
-                        ))
+                        await page.route(
+                            "**/*",
+                            lambda route: route.fulfill(
+                                status=status, content_type="text/html", body=html
+                            ),
+                        )
                         with patch.object(level3, "SETTLE_MS", 0):
-                            self.assertEqual(await level3.scrape_page(page, url), expected)
+                            self.assertEqual(
+                                await level3.scrape_page(page, url), expected
+                            )
                         await page.unroute("**/*")
             finally:
                 await browser.close()

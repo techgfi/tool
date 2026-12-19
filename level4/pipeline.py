@@ -34,7 +34,12 @@ class EnrichmentBatch:
         try:
             result = await asyncio.to_thread(
                 retry_call,
-                lambda: self.supabase.table("jobs").update(values).eq("id", job_id).execute(),
+                lambda: (
+                    self.supabase.table("jobs")
+                    .update(values)
+                    .eq("id", job_id)
+                    .execute()
+                ),
             )
             # PostgREST can return success with no affected rows.
             if not result.data:
@@ -47,15 +52,21 @@ class EnrichmentBatch:
 
     async def run_workers(self, jobs, worker):
         # Allow healthy jobs to finish before the browser closes.
-        results = await asyncio.gather(*(worker(job) for job in jobs), return_exceptions=True)
+        results = await asyncio.gather(
+            *(worker(job) for job in jobs), return_exceptions=True
+        )
         for job, result in zip(jobs, results):
             if isinstance(result, asyncio.CancelledError):
                 raise result
             if isinstance(result, Exception):
-                print(f"::warning::Job {job['id']} extraction failed ({type(result).__name__})")
+                print(
+                    f"::warning::Job {job['id']} extraction failed ({type(result).__name__})"
+                )
 
     def finish(self):
-        print(f"Stage 2 done (updated={self.updated}/{self.total}, write_failed={self.write_failures}).")
+        print(
+            f"Stage 2 done (updated={self.updated}/{self.total}, write_failed={self.write_failures})."
+        )
         if self.write_failures:
             raise RuntimeError(f"{self.write_failures} job updates failed")
         if self.total and not self.updated:

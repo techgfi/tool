@@ -1,4 +1,5 @@
 """Offline discovery fixtures. No employer requests or database credentials."""
+
 import asyncio
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -12,16 +13,30 @@ ROOT = Path(__file__).resolve().parents[1]
 def load_script(path):
     spec = spec_from_file_location("discovery_fixture", ROOT / path)
     module = module_from_spec(spec)
-    with patch.dict(sys.modules, {name: MagicMock() for name in (
-        "scrapling", "scrapling.fetchers", "playwright", "playwright.async_api"
-    )}), patch("dotenv.load_dotenv"):
+    with (
+        patch.dict(
+            sys.modules,
+            {
+                name: MagicMock()
+                for name in (
+                    "scrapling",
+                    "scrapling.fetchers",
+                    "playwright",
+                    "playwright.async_api",
+                )
+            },
+        ),
+        patch("dotenv.load_dotenv"),
+    ):
         spec.loader.exec_module(module)
     return module
 
 
 def response(url, *links, status=200):
     page = MagicMock(url=url, status=status)
-    page.css.return_value = [MagicMock(text="Careers", attrib={"href": link}) for link in links]
+    page.css.return_value = [
+        MagicMock(text="Careers", attrib={"href": link}) for link in links
+    ]
     page.get_all_text.return_value = "Welcome"
     return page
 
@@ -32,7 +47,12 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         root = "https://www.acme.example"
         jobs = "https://jobs.acme.example/openings"
         pages = {
-            root: response(root, "https://fakeacme.example/jobs", "https://acme.example.org/jobs", jobs),
+            root: response(
+                root,
+                "https://fakeacme.example/jobs",
+                "https://acme.example.org/jobs",
+                jobs,
+            ),
             jobs: response(jobs, "https://jobs.lever.co/acme"),
         }
         with patch.object(mod, "fetch_static", side_effect=pages.get) as fetch:
@@ -46,9 +66,15 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         mod = load_script("level1&2/level1&2.py")
         db = MagicMock()
         row = {"id": 1, "name": "Acme", "domain": "acme.example"}
-        with patch.object(mod, "create_supabase_from_env", return_value=db), \
-             patch.object(mod, "fetch_all_rows", side_effect=[[row], []]), \
-             patch.object(mod, "fetch_static", return_value=response("https://acme.example", status=503)):
+        with (
+            patch.object(mod, "create_supabase_from_env", return_value=db),
+            patch.object(mod, "fetch_all_rows", side_effect=[[row], []]),
+            patch.object(
+                mod,
+                "fetch_static",
+                return_value=response("https://acme.example", status=503),
+            ),
+        ):
             with self.assertRaises(RuntimeError):
                 await mod.process_supabase_companies()
         db.table.assert_not_called()
@@ -62,10 +88,14 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             raise TimeoutError()
 
-        with patch.object(mod, "create_supabase_from_env", return_value=db), \
-             patch.object(mod, "fetch_all_rows", side_effect=[rows, []]), \
-             patch.object(mod, "verify_homepage_url", return_value="https://acme.example"), \
-             patch.object(mod, "find_job_page_for_domain", side_effect=unavailable):
+        with (
+            patch.object(mod, "create_supabase_from_env", return_value=db),
+            patch.object(mod, "fetch_all_rows", side_effect=[rows, []]),
+            patch.object(
+                mod, "verify_homepage_url", return_value="https://acme.example"
+            ),
+            patch.object(mod, "find_job_page_for_domain", side_effect=unavailable),
+        ):
             with self.assertRaisesRegex(RuntimeError, "inconclusive"):
                 await mod.process_supabase_companies()
         db.table.assert_not_called()
@@ -76,8 +106,14 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         for status in (403, 429, 503, None, 200):
             with self.subTest(status=status):
                 result = None if status is None else MagicMock(status=status)
-                page = MagicMock(url=url, goto=AsyncMock(return_value=result),
-                                 wait_for_timeout=AsyncMock(), content=AsyncMock(return_value=""))
-                self.assertEqual(await mod.scrape_page(page, url),
-                                 ("Unknown" if status == 200 else "Error", None))
+                page = MagicMock(
+                    url=url,
+                    goto=AsyncMock(return_value=result),
+                    wait_for_timeout=AsyncMock(),
+                    content=AsyncMock(return_value=""),
+                )
+                self.assertEqual(
+                    await mod.scrape_page(page, url),
+                    ("Unknown" if status == 200 else "Error", None),
+                )
                 page.remove_listener.assert_called_once()
