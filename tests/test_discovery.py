@@ -117,3 +117,35 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     ("Unknown" if status == 200 else "Error", None),
                 )
                 page.remove_listener.assert_called_once()
+
+    async def test_embedded_board_reaches_level_three(self):
+        mod = load_script("level1&2/level1&2.py")
+        root = "https://acme.example"
+        careers = root + "/careers"
+        for tag, src in (
+            ("script", "https://boards.greenhouse.io/embed/job_board/js?for=acme"),
+            ("iframe", "https://jobs.lever.co/acme"),
+        ):
+            page = response(careers)
+            page.css.side_effect = lambda query: (
+                [MagicMock(attrib={"src": src})] if tag + "[src]" in query else []
+            )
+            with patch.object(mod, "fetch_static", return_value=page):
+                result = await mod.find_job_page_for_domain(root)
+            self.assertEqual(result["job_url"], careers)
+            self.assertIn("acme", mod.match_ats(src)[1])
+
+    async def test_external_provider_link_is_evidence_without_crawling_it(self):
+        mod = load_script("level1&2/level1&2.py")
+        root = "https://acme.example"
+        for link in (
+            "https://ats.rippling.com/acme/jobs",
+            "https://acme.taleo.net/careersection/2/jobsearch.ftl",
+            "https://career.successfactors.com/career?company=acme",
+        ):
+            pages = {root: response(root, link)}
+            with patch.object(mod, "fetch_static", side_effect=pages.get) as fetch:
+                result = await mod.find_job_page_for_domain(root)
+            self.assertEqual(result["job_url"], root)
+            self.assertTrue(mod.match_ats(link)[0])
+            self.assertNotIn(link, [c.args[0] for c in fetch.await_args_list])

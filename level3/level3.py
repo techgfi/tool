@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
-from playwright.async_api import Page, async_playwright
+
+if TYPE_CHECKING:
+    from playwright.async_api import Page
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -332,6 +334,8 @@ async def scrape_page(page: Page, url: str) -> Tuple[str, Optional[str]]:
 
 
 async def run() -> None:
+    from playwright.async_api import async_playwright
+
     supabase = create_supabase_from_env()
     companies = fetch_all_rows(
         lambda: supabase.table("companies")

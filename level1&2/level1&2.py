@@ -12,6 +12,7 @@ from scrapling.fetchers import AsyncFetcher
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from level3.level3 import ATS_CONFIG, match_ats
 from scraper_utils import create_supabase_from_env, fetch_all_rows, retry_call
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -29,14 +30,9 @@ BASE_PATHS = (
     "/career", "/job", "/opening", "/vacancy",
 )
 
-ATS_HINTS = (
-    "greenhouse.io", "lever.co", "workable.com", "ashbyhq.com",
-    "myworkdayjobs.com", "myworkdaysite.com", "icims.com", "recruitee.com",
-    "smartrecruiters.com", "teamtailor.com", "bamboohr.com", "naukri.com",
-    "darwinbox.in", "keka.com", "wellfound.com", "zohorecruit.com",
-    "zohorecruit.in", "zohorecruit.eu", "personio.com", "jobs.jobvite.com",
-    "applytojob.com", "eightfold.ai", "oraclecloud.com", "freshteam.com",
-)
+ATS_HINTS = {domain for cfg in ATS_CONFIG.values() for domain in cfg["domains"]} | {
+    "naukri.com", "wellfound.com",
+}
 
 CONTENT_HINTS = (
     "openings", "positions", "roles", "departments", "location",
@@ -136,6 +132,12 @@ def extract_candidate_links(page, base_url: str):
 def evaluate_as_jobs_page(page, url: str):
     if contains_ats(url):
         return 0.95, "ats-url"
+
+    # Short careers pages may render the entire board from an embed.
+    for element in page.css("iframe[src], script[src]"):
+        src = urljoin(url, element.attrib.get("src") or "")
+        if contains_ats(src) and match_ats(src)[0]:
+            return 0.95, "ats-embed"
 
     txt = page.get_all_text(ignore_tags=("script", "style")) or ""
     content_score = score_page_text(txt)
