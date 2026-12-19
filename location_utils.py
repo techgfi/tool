@@ -5,6 +5,7 @@ import re
 import string
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+import pycountry
 from rapidfuzz import fuzz, process
 
 UTM_PARAMS = {
@@ -410,10 +411,25 @@ def post_process_location(llm_output: str) -> str:
     return f"{', '.join(cities[:2])}, {country}"
 
 
+def _structured_foreign_location(raw):
+    """Recognize the country suffix emitted by smart_location before fuzzy matching."""
+    code = re.search(r" \(([A-Z]{2})\)$", raw)
+    if not code or code[1] == "IN":
+        return None
+    country = pycountry.countries.get(alpha_2=code[1])
+    place = raw[:code.start()]
+    if country and (place == country.name or place.endswith(", " + country.name)):
+        return place
+    return None
+
+
 def standardize_location(raw_location, llm_complete=None, cache=None, fallback_to_title=True) -> str:
     if _is_missing(raw_location):
         return ""
     raw_str = str(raw_location).strip()
+    foreign = _structured_foreign_location(raw_str)
+    if foreign:
+        return foreign
     raw_lower = raw_str.lower()
     cleaned = clean_location(raw_str)
     if not cleaned:
@@ -459,6 +475,8 @@ def offline_india_check(raw_location: str) -> bool | None:
     fragments.
     """
     if _is_missing(raw_location):
+        return False
+    if _structured_foreign_location(str(raw_location).strip()):
         return False
     low = str(raw_location).strip().lower()
     if not low:

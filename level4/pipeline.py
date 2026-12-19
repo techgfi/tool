@@ -10,15 +10,20 @@ def insert_new_jobs(supabase, jobs):
     """Only retry confirmed rejections. A timed-out INSERT may already have committed."""
     rows = dedupe_by_url(jobs)
     existing = set()
-    # Keep URL filters short enough for the PostgREST gateway.
-    for start in range(0, len(rows), 20):
-        urls = [row["job_url"] for row in rows[start : start + 20]]
+
+    def stored_urls(urls):
         result = retry_call(
             lambda u=urls: (
                 supabase.table("jobs").select("job_url").in_("job_url", u).execute()
             )
         )
-        existing.update(row["job_url"] for row in result.data)
+        return {row["job_url"] for row in result.data}
+
+    # Keep URL filters short enough for the PostgREST gateway.
+    for start in range(0, len(rows), 20):
+        existing.update(
+            stored_urls([row["job_url"] for row in rows[start : start + 20]])
+        )
 
     def insert(batch):
         try:
@@ -29,6 +34,11 @@ def insert_new_jobs(supabase, jobs):
             if not code.startswith(("22", "23")):
                 raise
             if len(batch) == 1:
+                # A different unique constraint (e.g. the primary key) can also
+                # yield 23505. Only ignore it if the intended URL is present.
+                url = batch[0]["job_url"]
+                if code == "23505" and url in stored_urls([url]):
+                    return 0
                 print(f"::error::Job insert rejected ({code})")
                 return 1
             middle = len(batch) // 2

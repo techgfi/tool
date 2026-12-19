@@ -126,3 +126,20 @@ class EnrichmentTests(unittest.IsolatedAsyncioTestCase):
             insert_new_jobs(db, [{"job_url": "first"}, {"job_url": "second"}]), 1
         )
         self.assertEqual(table.insert.call_count, 3)
+
+    def test_unique_violation_only_skipped_when_url_now_exists(self):
+        class Conflict(Exception):
+            code = "23505"
+
+        for committed in (True, False):
+            table = MagicMock()
+            db = MagicMock()
+            db.table.return_value = table
+            row = {"job_url": "https://example.org/job"}
+            table.select.return_value.in_.return_value.execute.side_effect = [
+                MagicMock(data=[]),
+                MagicMock(data=[row] if committed else []),
+            ]
+            table.insert.return_value.execute.side_effect = Conflict()
+            self.assertEqual(insert_new_jobs(db, [row]), 0 if committed else 1)
+            table.insert.assert_called_once()

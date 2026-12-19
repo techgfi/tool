@@ -182,3 +182,48 @@ class BoardFallbackTests(unittest.TestCase):
         ):
             with self.assertRaises(self.smart.ForeignPosting):
                 self.smart._fetch_detail_api({"slug": "acme", "posting_id": "1"})
+
+    def test_structured_country_overrides_indian_homonyms(self):
+        import pycountry
+        from location_utils import is_india_location, standardize_location
+        from scraper_utils import smart_location
+
+        for country in pycountry.countries:
+            if country.alpha_2 == "IN":
+                continue
+            raw = smart_location({"city": "Mumbai", "country": country.alpha_2.lower()})
+            self.assertFalse(is_india_location(raw), raw)
+            self.assertFalse(
+                standardize_location(raw).endswith(", Maharashtra, India"), raw
+            )
+        for city, code in (
+            ("Salem", "de"),
+            ("Hyderabad", "gb"),
+            ("Agra", "it"),
+            ("Agra", "br"),
+            ("Bangalore", "fr"),
+            ("Delhi", "ca"),
+        ):
+            raw = smart_location({"remote": True, "city": city, "country": code})
+            self.assertFalse(is_india_location(raw), raw)
+            self.assertNotIn(
+                ", India",
+                standardize_location(raw, llm_complete=lambda _: "Delhi, India"),
+            )
+        self.assertTrue(
+            is_india_location(smart_location({"city": "Salem", "country": "in"}))
+        )
+
+    def test_partial_location_preserves_remote_once(self):
+        from scraper_utils import smart_browser_location, smart_location
+
+        self.assertEqual(
+            smart_browser_location("Boston", "Remote, Boston, US"), "Remote, Boston, US"
+        )
+        self.assertEqual(
+            smart_location(
+                {"city": "Mumbai", "country": "in"}, "Remote, Mumbai, India"
+            ),
+            "Remote, Mumbai, India",
+        )
+        self.assertEqual(smart_location({"city": "Remote"}, "Remote"), "Remote")

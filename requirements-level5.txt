@@ -3,6 +3,7 @@ beautifulsoup4==4.14.3
 groq==1.0.0
 httpx==0.28.1
 huggingface-hub==0.36.0
+pycountry==24.6.1
 python-dotenv==1.2.1
 RapidFuzz==3.14.3
 requests==2.32.5

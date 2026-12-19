@@ -531,7 +531,9 @@ def smart_browser_location(listing, detail):
         return detail if re.search(r"\bremote\b", detail, re.I) else f"Remote, {detail}"
     if detail.lower() == "remote" and not re.search(r"\bremote\b", listing, re.I):
         return f"Remote, {listing}"
-    if detail.lower().startswith(listing.lower() + ","):
+    if detail.lower().removeprefix("remote, ").startswith(listing.lower().removeprefix("remote, ") + ","):
+        if listing.lower().startswith("remote, ") and not detail.lower().startswith("remote, "):
+            return f"Remote, {detail}"
         return detail
     return listing
 
@@ -548,10 +550,19 @@ def smart_location(loc, previous=None):
     if country.lower() in {"in", "ind", "india"}:
         country = "India"
     elif len(country) == 2:
+        # Persist the name and code together so state abbreviations in
+        # free-form locations (e.g. Mumbai, MH) remain distinguishable.
+        import pycountry
+
         country = country.upper()
+        match = pycountry.countries.get(alpha_2=country)
+        if match:
+            country = f"{match.name} ({country})"
     parts = [loc.get("city"), loc.get("region"), country]
     text = ", ".join(str(p).strip() for p in parts if p and str(p).strip())
-    if loc.get("remote") or (previous or "").lower() == "remote":
+    if loc.get("remote") or re.match(r"^remote(?:,|$)", previous or "", re.I):
+        if re.match(r"^remote(?:,|$)", text, re.I):
+            return text
         return f"Remote, {text}" if text else "Remote"
     return text or previous
 
