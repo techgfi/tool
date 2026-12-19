@@ -12,14 +12,13 @@ from playwright.sync_api import sync_playwright
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation
+from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs
 from scraper_utils import (
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
     clean_text,
     create_supabase_from_env,
-    dedupe_by_url,
     extract_jsonld_jobposting,
     fetch_all_rows,
     html_to_text,
@@ -42,33 +41,7 @@ PENDING_DAYS = 90
 def save_scrapes_and_jobs(supabase, scrapes: list[dict], jobs: list[dict]) -> int:
     if scrapes:
         retry_call(lambda: supabase.table(SCRAPES_TABLE).upsert(scrapes).execute())
-    deduped = dedupe_by_url(jobs)
-    if not deduped:
-        return 0
-    existing = set()
-    urls = [j["job_url"] for j in deduped]
-    for i in range(0, len(urls), 100):
-        batch = urls[i : i + 100]
-        res = retry_call(lambda b=batch: supabase.table(JOBS_TABLE).select("job_url").in_("job_url", b).execute())
-        existing.update(r["job_url"] for r in res.data if r.get("job_url"))
-
-    new_jobs = [j for j in deduped if j["job_url"] not in existing]
-    print(f"Inserting {len(new_jobs)} new jobs ({len(deduped) - len(new_jobs)} skipped).")
-    failed = 0
-    for i in range(0, len(new_jobs), 100):
-        batch = new_jobs[i : i + 100]
-        try:
-            retry_call(lambda b=batch: supabase.table(JOBS_TABLE).insert(b).execute())
-        except Exception:
-            for row in batch:
-                try:
-                    retry_call(lambda r=row: supabase.table(JOBS_TABLE).insert([r]).execute())
-                except Exception as row_exc:
-                    if str(getattr(row_exc, "code", "")) == "23505":
-                        continue
-                    print(f"::error::Insert failed for {row.get('job_url')}: {row_exc}")
-                    failed += 1
-    return failed
+    return insert_new_jobs(supabase, jobs)
 
 
 def scrape_site(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:

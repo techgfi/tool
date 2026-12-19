@@ -3,7 +3,40 @@
 import asyncio
 from datetime import datetime, timezone
 
-from scraper_utils import retry_call
+from scraper_utils import dedupe_by_url, retry_call
+
+
+def insert_new_jobs(supabase, jobs):
+    """Only retry confirmed rejections. A timed-out INSERT may already have committed."""
+    rows = dedupe_by_url(jobs)
+    existing = set()
+    # Keep URL filters short enough for the PostgREST gateway.
+    for start in range(0, len(rows), 20):
+        urls = [row["job_url"] for row in rows[start : start + 20]]
+        result = retry_call(
+            lambda u=urls: (
+                supabase.table("jobs").select("job_url").in_("job_url", u).execute()
+            )
+        )
+        existing.update(row["job_url"] for row in result.data)
+
+    def insert(batch):
+        try:
+            supabase.table("jobs").insert(batch).execute()
+            return 0
+        except Exception as exc:
+            code = str(getattr(exc, "code", ""))
+            if not code.startswith(("22", "23")):
+                raise
+            if len(batch) == 1:
+                print(f"::error::Job insert rejected ({code})")
+                return 1
+            middle = len(batch) // 2
+            return insert(batch[:middle]) + insert(batch[middle:])
+
+    new = [row for row in rows if row["job_url"] not in existing]
+    print(f"Inserting {len(new)} new jobs ({len(rows) - len(new)} skipped).")
+    return sum(insert(new[i : i + 100]) for i in range(0, len(new), 100))
 
 
 def check_navigation(response):

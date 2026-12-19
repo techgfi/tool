@@ -25,6 +25,7 @@ from scraper_utils import (
     normalize_job_type,
     parse_posted_date,
     safe_url,
+    smart_location,
     upsert_jobs_batched,
 )
 
@@ -81,19 +82,6 @@ def _get_json(url: str, retries: int = 3) -> dict | None:
     return None
 
 
-def _format_api_location(loc: dict | None) -> str | None:
-    if not isinstance(loc, dict):
-        return None
-    country = str(loc.get("country") or "").strip()
-    if country.lower() == "in":
-        country = "India"
-    parts = [loc.get("city"), loc.get("region"), country]
-    text = ", ".join(str(p).strip() for p in parts if p and str(p).strip())
-    if loc.get("remote"):
-        return f"Remote, {text}" if text else "Remote"
-    return text or None
-
-
 def _format_job_ad(job_ad: dict | None) -> str | None:
     if not isinstance(job_ad, dict):
         return None
@@ -111,6 +99,15 @@ def _format_job_ad(job_ad: dict | None) -> str | None:
         if text:
             parts.append(f"{heading}\n{text}")
     return "\n\n".join(parts) or None
+
+
+def _foreign_location(loc):
+    country = str(loc.get("country") or "").strip().lower() if isinstance(loc, dict) else ""
+    return bool(country and country not in {"in", "ind", "india"})
+
+
+class ForeignPosting(Exception):
+    """Skip this posting even when the browser fallback has no country."""
 
 
 def _discover_api(target: dict, existing_urls: set[str], existing_ids: set[str], seen_ids: set[str]) -> list[dict] | None:
@@ -141,7 +138,7 @@ def _discover_api(target: dict, existing_urls: set[str], existing_ids: set[str],
                 continue
             page_seen_ids.add(posting_id)
             added += 1
-            if not is_sustainability_title(title):
+            if _foreign_location(item.get("location")) or not is_sustainability_title(title):
                 continue
             if posting_id in existing_ids or posting_id in seen_ids:
                 continue
@@ -154,7 +151,7 @@ def _discover_api(target: dict, existing_urls: set[str], existing_ids: set[str],
                     "job_url": f"https://jobs.smartrecruiters.com/{slug}/{posting_id}",
                     "slug": slug,
                     "posting_id": posting_id,
-                    "location": _format_api_location(item.get("location")),
+                    "location": smart_location(item.get("location")),
                     "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
                     "department": _label(item.get("department")) or None,
                     "published_date": parse_posted_date(item.get("releasedDate")),
@@ -174,6 +171,8 @@ def _fetch_detail_api(job: dict) -> dict | None:
     if not data:
         print(f"::warning::SmartRecruiters detail API failed for {job['job_url']}")
         return None
+    if _foreign_location(data.get("location")):
+        raise ForeignPosting
     description = _format_job_ad(data.get("jobAd"))
     if not description:
         print(f"::warning::SmartRecruiters detail API missing description for {job['job_url']}")
@@ -184,7 +183,7 @@ def _fetch_detail_api(job: dict) -> dict | None:
         "company_sustain_id": job["company_sustain_id"],
         "title": job["title"],
         "job_url": canonical_url,
-        "location": _format_api_location(data.get("location")) or job["location"],
+        "location": smart_location(data.get("location"), job["location"]),
         "job_type": normalize_job_type(raw_jt) or (raw_jt or job["job_type"]),
         "department": _label(data.get("department")) or job["department"],
         "published_date": parse_posted_date(data.get("releasedDate")) or job["published_date"],
@@ -294,7 +293,7 @@ def _scrape_pw_fallback(
                             "company_sustain_id": job["company_sustain_id"],
                             "title": job["title"],
                             "job_url": job["job_url"],
-                            "location": location or job.get("location"),
+                            "location": job.get("location") or location,
                             "job_type": normalize_job_type(raw_jt) or raw_jt or job.get("job_type"),
                             "department": (clean_text(dept_meta.get_attribute("content")) if dept_meta.count() else "") or job.get("department"),
                             "published_date": published or job.get("published_date"),
@@ -362,6 +361,8 @@ def run():
                 job = future_map[f]
                 try:
                     rec = f.result()
+                except ForeignPosting:
+                    continue
                 except Exception as exc:
                     print(f"::warning::SmartRecruiters detail worker failed for {job['job_url']}: {exc}")
                     rec = None

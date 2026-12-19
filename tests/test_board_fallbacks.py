@@ -124,3 +124,40 @@ class BoardFallbackTests(unittest.TestCase):
         self.assertEqual(row["published_date"], "2026-12-01")
         page.goto.assert_called_once()
         browser.close.assert_called_once()
+
+    def test_smart_foreign_listing_cannot_become_indian(self):
+        from location_utils import is_india_location, standardize_location
+        from scraper_utils import smart_location
+
+        target = {
+            "url": "https://careers.smartrecruiters.com/Acme",
+            "company_sustain_id": 1,
+        }
+        for city, region, code in (
+            ("Hyderabad", "Sindh", "pk"),
+            ("Lahore", "Punjab", "pk"),
+            ("Kochi", "", "jp"),
+            ("", "", "us"),
+        ):
+            loc = {"city": city, "region": region, "country": code}
+            payload = {
+                "content": [{"id": "1", "name": "Wind Analyst", "location": loc}],
+                "totalFound": 1,
+            }
+            with patch.object(self.smart, "_get_json", return_value=payload):
+                self.assertEqual(
+                    self.smart._discover_api(target, set(), set(), set()), []
+                )
+            raw = smart_location({"remote": True}, smart_location(loc))
+            self.assertFalse(is_india_location(raw))
+            self.assertNotIn("India", standardize_location(raw))
+        self.assertEqual(
+            smart_location({"remote": True}, "Mumbai, India"), "Remote, Mumbai, India"
+        )
+
+    def test_foreign_detail_blocks_browser_fallback(self):
+        with patch.object(
+            self.smart, "_get_json", return_value={"location": {"country": "us"}}
+        ):
+            with self.assertRaises(self.smart.ForeignPosting):
+                self.smart._fetch_detail_api({"slug": "acme", "posting_id": "1"})

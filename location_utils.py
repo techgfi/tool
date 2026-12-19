@@ -156,7 +156,7 @@ INDIAN_STATES = {
 CITY_KEYS = list(CITY_STATE_MAP.keys())
 
 HARD_FOREIGN_MARKERS = {
-    "us", "usa", "u.s.", "u.s.a.", "united states", "america",
+    "pk", "jp", "us", "usa", "u.s.", "u.s.a.", "united states", "america",
     "canada", "ontario", "quebec", "british columbia", "alberta", "manitoba",
     "saskatchewan", "nova scotia", "new brunswick", "ottawa",
     "uk", "united kingdom", "england", "scotland", "wales", "ireland",
@@ -471,6 +471,9 @@ def offline_india_check(raw_location: str) -> bool | None:
 
     fragments = _expand_hyphenated_fragments(split_fragments(re.sub(r"[()]", ", ", low)))
     norm_frags = [f.strip().lower() for f in fragments]
+    # Explicit foreign country codes on city/state pairs override homonyms.
+    if norm_frags and norm_frags[-1] in {"pk", "jp"}:
+        return False
     has_unambiguous_india = any(
         (f in INDIAN_STATES or f in CITY_STATE_MAP) and f not in _AMBIGUOUS_INDIAN_CITIES
         for f in norm_frags

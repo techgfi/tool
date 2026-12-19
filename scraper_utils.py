@@ -521,6 +521,26 @@ def parse_experience_range(text) -> tuple[int | None, int | None]:
     return None, None
 
 
+def smart_location(loc, previous=None):
+    """A partial SmartRecruiters detail must not erase the listing's country."""
+    if not isinstance(loc, dict):
+        return previous
+    country = str(loc.get("country") or "").strip()
+    if not country and previous and previous.lower() != "remote":
+        if loc.get("remote") and not previous.lower().startswith("remote"):
+            return f"Remote, {previous}"
+        return previous
+    if country.lower() in {"in", "ind", "india"}:
+        country = "India"
+    elif len(country) == 2:
+        country = country.upper()
+    parts = [loc.get("city"), loc.get("region"), country]
+    text = ", ".join(str(p).strip() for p in parts if p and str(p).strip())
+    if loc.get("remote") or (previous or "").lower() == "remote":
+        return f"Remote, {text}" if text else "Remote"
+    return text or previous
+
+
 def normalize_job_type(job_type, default=None):
     if not job_type or not isinstance(job_type, str):
         return default

@@ -16,14 +16,13 @@ import requests
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation
+from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs
 from scraper_utils import (
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
     clean_text,
     create_supabase_from_env,
-    dedupe_by_url,
     extract_jsonld_jobposting,
     fetch_all_rows,
     html_to_text,
@@ -31,6 +30,7 @@ from scraper_utils import (
     parse_posted_date,
     retry_call,
     safe_url,
+    smart_location,
 )
 
 load_dotenv()
@@ -88,21 +88,6 @@ def _get_json(url: str, retries: int = 3) -> dict | None:
         if attempt < retries - 1:
             time.sleep(2**attempt)
     return None
-
-
-def _format_api_location(loc: dict | None) -> str | None:
-    if not isinstance(loc, dict):
-        return None
-    country = str(loc.get("country") or "").strip()
-    if country.lower() == "in":
-        country = "India"
-    parts = [loc.get("city"), loc.get("region"), country]
-    text = ", ".join(str(p).strip() for p in parts if p and str(p).strip())
-    if loc.get("remote") and text:
-        return f"Remote, {text}"
-    if loc.get("remote"):
-        return "Remote"
-    return text or None
 
 
 def _format_job_ad(job_ad: dict | None) -> str | None:
@@ -170,7 +155,7 @@ def fetch_via_api(ats_url: str, scrape_uuid: str) -> tuple[list[dict] | None, st
                     "job_type": normalize_job_type(emp_type) or (emp_type or None),
                     "department": dept or None,
                     "industry": industry or None,
-                    "location": _format_api_location(item.get("location")),
+                    "location": smart_location(item.get("location")),
                     "original_description": None,
                 }
             )
@@ -183,7 +168,7 @@ def fetch_via_api(ats_url: str, scrape_uuid: str) -> tuple[list[dict] | None, st
     return jobs, ("success" if jobs else "empty")
 
 
-def fetch_posting_detail_api(slug: str, posting_id: str) -> dict | None:
+def fetch_posting_detail_api(slug: str, posting_id: str, listing_location=None) -> dict | None:
     data = _get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{posting_id}")
     if not data:
         return None
@@ -192,7 +177,7 @@ def fetch_posting_detail_api(slug: str, posting_id: str) -> dict | None:
     return {
         "job_url": posting_url,
         "original_description": _format_job_ad(data.get("jobAd")),
-        "location": _format_api_location(data.get("location")),
+        "location": smart_location(data.get("location"), listing_location),
         "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
         "department": _label(data.get("department")) or None,
         "industry": _label(data.get("industry")) or None,
@@ -272,24 +257,7 @@ def _load_existing_smartrecruiters_keys(supabase) -> tuple[set[str], set[str]]:
 
 
 def _insert_jobs(supabase, jobs: list[dict]) -> int:
-    deduped = dedupe_by_url(jobs)
-    if not deduped:
-        return 0
-    failed = 0
-    for i in range(0, len(deduped), 100):
-        batch = deduped[i : i + 100]
-        try:
-            retry_call(lambda b=batch: supabase.table(JOBS_TABLE).insert(b).execute())
-        except Exception:
-            for row in batch:
-                try:
-                    retry_call(lambda r=row: supabase.table(JOBS_TABLE).insert([r]).execute())
-                except Exception as row_exc:
-                    if str(getattr(row_exc, "code", "")) == "23505":
-                        continue
-                    print(f"::error::Insert failed for {row.get('job_url')}: {row_exc}")
-                    failed += 1
-    return failed
+    return insert_new_jobs(supabase, jobs)
 
 
 def run_discovery(supabase) -> int:
@@ -373,7 +341,7 @@ def run_discovery(supabase) -> int:
         def _enrich_one(item: dict) -> dict:
             slug = item.pop("slug")
             pid = item.pop("posting_id")
-            detail = fetch_posting_detail_api(slug, pid)
+            detail = fetch_posting_detail_api(slug, pid, item.get("location"))
             if detail:
                 if detail.get("job_url"):
                     item["job_url"] = detail["job_url"]
@@ -500,7 +468,7 @@ async def run_enrichment(supabase):
             return None
         raw_id = m.group(2)
         num_m = re.match(r"^(\d+)(?:-|$)", raw_id)
-        return fetch_posting_detail_api(m.group(1), num_m.group(1) if num_m else raw_id)
+        return fetch_posting_detail_api(m.group(1), num_m.group(1) if num_m else raw_id, job.get("location"))
 
     pw_jobs = []
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -543,7 +511,7 @@ async def run_enrichment(supabase):
                             return
                         payload = {
                             "original_description": scraped["original_description"],
-                            "location": scraped.get("location") or job.get("location"),
+                            "location": job.get("location") or scraped.get("location"),
                             "job_type": scraped.get("job_type") or job.get("job_type"),
                             "department": scraped.get("department") or job.get("department"),
                             "industry": scraped.get("industry") or job.get("industry"),

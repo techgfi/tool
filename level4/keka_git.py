@@ -12,14 +12,13 @@ from playwright.sync_api import sync_playwright
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation
+from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs
 from scraper_utils import (
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
     clean_text,
     create_supabase_from_env,
-    dedupe_by_url,
     fetch_all_rows,
     normalize_job_type,
     parse_experience_range,
@@ -33,7 +32,6 @@ load_dotenv()
 SCRAPES_TABLE = "scrapes"
 JOBS_TABLE = "jobs"
 MAX_CONCURRENT_PAGES = 5
-CHECK_BATCH_SIZE = 40
 MAX_PENDING_JOBS = 300
 PENDING_DAYS = 90
 
@@ -55,37 +53,7 @@ def save_to_supabase(supabase, scrapes_data: list[dict], jobs_data: list[dict]) 
     if scrapes_data:
         retry_call(lambda: supabase.table(SCRAPES_TABLE).upsert(scrapes_data).execute())
 
-    deduped = dedupe_by_url(jobs_data)
-    if not deduped:
-        return 0
-
-    existing_urls = set()
-    urls = [j["job_url"] for j in deduped]
-    for i in range(0, len(urls), CHECK_BATCH_SIZE):
-        batch = urls[i : i + CHECK_BATCH_SIZE]
-        res = retry_call(
-            lambda b=batch: supabase.table(JOBS_TABLE).select("job_url").in_("job_url", b).execute()
-        )
-        existing_urls.update(row["job_url"] for row in res.data if row.get("job_url"))
-
-    new_jobs = [j for j in deduped if j["job_url"] not in existing_urls]
-    print(f"Inserting {len(new_jobs)} new jobs ({len(deduped) - len(new_jobs)} skipped).")
-
-    failed = 0
-    for i in range(0, len(new_jobs), 100):
-        batch = new_jobs[i : i + 100]
-        try:
-            retry_call(lambda b=batch: supabase.table(JOBS_TABLE).insert(batch).execute())
-        except Exception:
-            for row in batch:
-                try:
-                    retry_call(lambda r=row: supabase.table(JOBS_TABLE).insert([r]).execute())
-                except Exception as row_exc:
-                    if str(getattr(row_exc, "code", "")) == "23505":
-                        continue
-                    print(f"::error::Insert failed for {row.get('job_url')}: {row_exc}")
-                    failed += 1
-    return failed
+    return insert_new_jobs(supabase, jobs_data)
 
 
 def scrape_keka_jobs(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:

@@ -3,7 +3,7 @@ import sys
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from level4.pipeline import EnrichmentBatch, check_discovery
+from level4.pipeline import EnrichmentBatch, check_discovery, insert_new_jobs
 
 
 class RejectedWrite(Exception):
@@ -101,3 +101,28 @@ class EnrichmentTests(unittest.IsolatedAsyncioTestCase):
         await batch.run_workers([{"id": 1}, {"id": 2}], worker)
         batch.finish()
         self.assertEqual(batch.updated, 1)
+
+    def test_ambiguous_insert_is_not_replayed(self):
+        db = MagicMock()
+        table = db.table.return_value
+        table.select.return_value.in_.return_value.execute.return_value.data = [
+            {"job_url": "old"}
+        ]
+        table.insert.return_value.execute.side_effect = TimeoutError("lost response")
+        with self.assertRaises(TimeoutError):
+            insert_new_jobs(db, [{"job_url": u} for u in ("old", "new", "new")])
+        table.insert.assert_called_once_with([{"job_url": "new"}])
+
+    def test_only_confirmed_rejections_split_batch(self):
+        db = MagicMock()
+        table = db.table.return_value
+        table.select.return_value.in_.return_value.execute.return_value.data = []
+        table.insert.return_value.execute.side_effect = [
+            RejectedWrite(),
+            RejectedWrite(),
+            MagicMock(),
+        ]
+        self.assertEqual(
+            insert_new_jobs(db, [{"job_url": "first"}, {"job_url": "second"}]), 1
+        )
+        self.assertEqual(table.insert.call_count, 3)
