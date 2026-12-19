@@ -13,8 +13,9 @@ import requests
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs
+from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs, open_pending_job
 from scraper_utils import (
+    PageGone,
     USER_AGENT,
     block_non_essential_resources_async,
     clean_text,
@@ -230,12 +231,17 @@ def save_scrapes_and_jobs(supabase, scrapes: list[dict], jobs: list[dict]) -> in
     return insert_new_jobs(supabase, jobs)
 
 
-async def _fetch_html_pw(context, url: str, wait_ms: int = 2000) -> str | None:
+async def _fetch_html_pw(context, url: str, wait_ms: int = 2000, *, job_detail=False) -> str | None:
     page = await context.new_page()
     try:
-        check_navigation(await page.goto(url, timeout=45000, wait_until="domcontentloaded"))
+        if job_detail:
+            await open_pending_job(page, url, timeout=45000)
+        else:
+            check_navigation(await page.goto(url, timeout=45000, wait_until="domcontentloaded"))
         await page.wait_for_timeout(wait_ms)
         return await page.content()
+    except PageGone:
+        raise
     except Exception as exc:
         print(f"Playwright error on {url}: {exc}")
         return None
@@ -341,7 +347,7 @@ async def run_enrichment(supabase):
                     details = _parse_detail_soup(BeautifulSoup(html, "html.parser"))
                 # Fall back to Playwright whenever the description is missing, not just when title is absent.
                 if not details or not details["description"]:
-                    pw_html = await _fetch_html_pw(context, url, wait_ms=1500)
+                    pw_html = await _fetch_html_pw(context, url, wait_ms=1500, job_detail=True)
                     if pw_html:
                         details = _parse_detail_soup(BeautifulSoup(pw_html, "html.parser"))
                 if not details or not details["description"]:

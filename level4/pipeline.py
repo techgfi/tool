@@ -3,7 +3,7 @@
 import asyncio
 from datetime import datetime, timezone
 
-from scraper_utils import dedupe_by_url, retry_call
+from scraper_utils import PageGone, dedupe_by_url, navigate_pending, retry_call
 
 
 def insert_new_jobs(supabase, jobs):
@@ -55,6 +55,11 @@ def check_navigation(response):
         raise RuntimeError(f"Navigation failed ({status})")
 
 
+async def open_pending_job(page, url, timeout):
+    response = await navigate_pending(page, url, timeout=timeout, job_detail=True)
+    check_navigation(response)
+
+
 def check_discovery(scrapes):
     """Distinguish a failed crawl from a board with no current vacancies."""
     failed = sum(row["status"] == "failed" for row in scrapes)
@@ -69,6 +74,7 @@ class EnrichmentBatch:
         self.supabase = supabase
         self.total = total
         self.updated = 0
+        self.closed = 0
         self.write_failures = 0
 
     async def save(self, job_id, payload):
@@ -93,6 +99,32 @@ class EnrichmentBatch:
         else:
             self.updated += 1
 
+    async def retire(self, job):
+        # Do not invalidate a row that another worker has already enriched or corrected.
+        values = {
+            "is_active": False,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            result = await asyncio.to_thread(
+                retry_call,
+                lambda: (
+                    self.supabase.table("jobs")
+                    .update(values)
+                    .eq("id", job["id"])
+                    .eq("job_url", job["job_url"])
+                    .is_("original_description", "null")
+                    .execute()
+                ),
+            )
+            if not result.data:
+                raise RuntimeError("No pending job updated")
+        except Exception as exc:
+            self.write_failures += 1
+            print(f"::error::Job {job['id']} retirement failed ({type(exc).__name__})")
+        else:
+            self.closed += 1
+
     async def run_workers(self, jobs, worker):
         # Allow healthy jobs to finish before the browser closes.
         results = await asyncio.gather(
@@ -101,16 +133,20 @@ class EnrichmentBatch:
         for job, result in zip(jobs, results):
             if isinstance(result, asyncio.CancelledError):
                 raise result
-            if isinstance(result, Exception):
+            if isinstance(result, PageGone):
+                await self.retire(job)
+            elif isinstance(result, Exception):
                 print(
                     f"::warning::Job {job['id']} extraction failed ({type(result).__name__})"
                 )
 
     def finish(self):
         print(
-            f"Stage 2 done (updated={self.updated}/{self.total}, write_failed={self.write_failures})."
+            f"Stage 2 done (updated={self.updated}/{self.total}, closed={self.closed}, write_failed={self.write_failures})."
         )
         if self.write_failures:
             raise RuntimeError(f"{self.write_failures} job updates failed")
-        if self.total and not self.updated:
-            raise RuntimeError(f"No descriptions saved for {self.total} pending jobs")
+        if self.total > self.closed and not self.updated:
+            raise RuntimeError(
+                f"No descriptions saved for {self.total - self.closed} pending jobs"
+            )

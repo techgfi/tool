@@ -253,6 +253,8 @@ class ScraperUtilsTests(unittest.TestCase):
         self.assertEqual(parse_experience_range("Entry level - 2 years"), (0, 2))
 
     def test_normalize_job_type(self):
+        for label in ("Contractual", "Training", "Fixed Term Employment", "fixed-term", "FIXED_TERM_CONTRACT"):
+            self.assertEqual(normalize_job_type(label), "Contractor", label)
         self.assertEqual(normalize_job_type("Partner"), None)
         self.assertEqual(normalize_job_type("Department Head"), None)
         self.assertEqual(normalize_job_type("Training Manager"), None)
@@ -324,6 +326,10 @@ class ScraperUtilsTests(unittest.TestCase):
 
     def test_sustainability_title_precision(self):
         for title in (
+            "Environmental Educator",
+            "Environmental Economist",
+            "Environmental Researcher",
+            "Environmental Attorney",
             "CSRD Reporting Lead",
             "BRSR Manager",
             "Scope 3 Analyst",

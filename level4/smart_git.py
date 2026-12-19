@@ -16,7 +16,7 @@ import requests
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs
+from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs, open_pending_job
 from scraper_utils import (
     USER_AGENT,
     block_non_essential_resources,
@@ -506,7 +506,7 @@ async def run_enrichment(supabase):
                 async with sem:
                     page = await context.new_page()
                     try:
-                        check_navigation(await page.goto(job["job_url"], timeout=45000, wait_until="domcontentloaded"))
+                        await open_pending_job(page, job["job_url"], timeout=45000)
                         scraped = await _extract_details_playwright(page)
                         if not scraped["original_description"]:
                             return

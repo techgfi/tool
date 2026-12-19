@@ -186,7 +186,7 @@ _SUSTAINABILITY_TERMS = (
     r"environment(?:al)?[\s,&/]+health[\s,&/]+(?:and\s+)?safety",
     r"health[\s,&/]+safety[\s,&/]+(?:and\s+)?environment(?:al)?",
     r"environmental[\s,&/]+(?:and\s+)?social",
-    r"environmental\s+(?:director|vp|technician|associate|advis[eo]r|intern|counsel|affairs|health|management|engineer\w*|scientist|consultant|impact|compliance|planner|specialist|analyst|manager|officer|auditor|coordinator|lead|executive|head|permitting|protection)",
+    r"environmental\s+(?:educator|economist|researcher|attorney|director|vp|technician|associate|advis[eo]r|intern|counsel|affairs|health|management|engineer\w*|scientist|consultant|impact|compliance|planner|specialist|analyst|manager|officer|auditor|coordinator|lead|executive|head|permitting|protection)",
     r"\beia\b",
     r"biodiversity",
     r"ecolog\w*",
@@ -575,11 +575,42 @@ def normalize_job_type(job_type, default=None):
         return default
     if re.search(r"\b(?:intern(?:ship)?|trainee|apprentice)\b", jt):
         return "Internship"
-    if re.search(r"\b(?:freelance|contract(?:or)?|part[\s-]?time|temporary|temp|fractional|consultant)\b", jt):
+    if jt == "training":
+        return "Contractor"
+    if re.search(r"\b(?:freelance|contract(?:or|ual)?|fixed[\s-]+term|part[\s-]?time|temporary|temp|fractional|consultant)\b", jt):
         return "Contractor"
     if re.search(r"\b(?:full[\s-]?time|permanent|regular)\b", jt):
         return "Full Time"
     return default
+
+
+class PageGone(Exception):
+    """The pending URL repeatedly returned an explicit removal signal."""
+
+
+_CLOSED_HEADING = re.compile(
+    r"(?:this )?(?:job(?: posting)?|position|vacancy|listing|opening) "
+    r"(?:(?:is )?no longer (?:available|open|accepting applications)|"
+    r"(?:(?:has been|is|has) )?(?:closed|filled|expired|removed))[.!]?",
+    re.I,
+)
+
+
+async def navigate_pending(page, url, *, timeout, job_detail=False):
+    """Confirm removal three times. Transport errors and blank pages never prove closure."""
+    for attempt in range(3):
+        if attempt:
+            await asyncio.sleep(2 ** (attempt - 1))
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        if response is None:
+            return None
+        missing = response.status in (404, 410)
+        if job_detail and response.status == 200:
+            headings = await page.locator("h1:visible, h2:visible, [role=alert]:visible").all_inner_texts()
+            missing = any(_CLOSED_HEADING.fullmatch(clean_text(text)) for text in headings)
+        if not missing:
+            return response
+    raise PageGone(url)
 
 
 def block_non_essential_resources(route):

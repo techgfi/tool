@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scraper_utils import (
+    PageGone,
+    navigate_pending,
     block_non_essential_resources_async,
     create_supabase_from_env,
     fetch_all_rows,
@@ -305,7 +307,7 @@ async def scrape_page(page: Page, url: str) -> Tuple[str, Optional[str]]:
 
     page.on("request", on_request)
     try:
-        response = await page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
+        response = await navigate_pending(page, url, timeout=NAV_TIMEOUT)
         # Playwright resolves goto even for HTTP error pages.
         if response is None or response.status >= 400:
             logger.warning("Could not scan %s (HTTP %s)", url, response.status if response else "no response")
@@ -326,6 +328,8 @@ async def scrape_page(page: Page, url: str) -> Tuple[str, Optional[str]]:
             if ats:
                 return ats, clean
         return "Unknown", None
+    except PageGone:
+        return "Gone", None
     except Exception as exc:
         logger.debug("Error loading %s: %s", url, exc)
         return "Error", None
@@ -396,13 +400,16 @@ async def run() -> None:
             .execute()
         )
 
-    def mark_not_found(company_id: str):
-        retry_call(
+    def mark_not_found(company_id: str, url: str, status: str):
+        result = retry_call(
             lambda: supabase.table("companies")
-            .update({"status": STATUS_NOT_FOUND})
+            .update({"status": status})
             .eq("id", company_id)
+            .eq("careers_url", url)
             .execute()
         )
+        if not result.data:
+            raise RuntimeError("No matching company updated")
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -434,8 +441,9 @@ async def run() -> None:
                         stats["save_failed"] += 1
                 else:
                     try:
-                        await asyncio.to_thread(mark_not_found, company_id)
-                        stats["not_found"] += 1
+                        status = "careers page gone" if ats == "Gone" else STATUS_NOT_FOUND
+                        await asyncio.to_thread(mark_not_found, company_id, row["careers_url"], status)
+                        stats["gone" if ats == "Gone" else "not_found"] += 1
                     except Exception as exc:
                         logger.error("Failed updating status for %s: %s", company_name, exc)
                         stats["save_failed"] += 1

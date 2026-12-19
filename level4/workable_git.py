@@ -12,7 +12,7 @@ from playwright.sync_api import sync_playwright
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs
+from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs, open_pending_job
 from scraper_utils import (
     USER_AGENT,
     block_non_essential_resources,
@@ -255,7 +255,7 @@ async def run_enrichment(supabase):
             async with sem:
                 page = await context.new_page()
                 try:
-                    check_navigation(await page.goto(url, timeout=45000, wait_until="domcontentloaded"))
+                    await open_pending_job(page, url, timeout=45000)
                     try:
                         await page.wait_for_selector('section[data-ui="job-description"]', timeout=12000)
                     except Exception:
