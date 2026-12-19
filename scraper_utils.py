@@ -521,6 +521,21 @@ def parse_experience_range(text) -> tuple[int | None, int | None]:
     return None, None
 
 
+def smart_browser_location(listing, detail):
+    """Keep geographic restrictions when one source only reports remote work."""
+    listing = clean_text(listing)
+    detail = clean_text(detail)
+    if not listing or not detail:
+        return listing or detail or None
+    if listing.lower() == "remote":
+        return detail if re.search(r"\bremote\b", detail, re.I) else f"Remote, {detail}"
+    if detail.lower() == "remote" and not re.search(r"\bremote\b", listing, re.I):
+        return f"Remote, {listing}"
+    if detail.lower().startswith(listing.lower() + ","):
+        return detail
+    return listing
+
+
 def smart_location(loc, previous=None):
     """A partial SmartRecruiters detail must not erase the listing's country."""
     if not isinstance(loc, dict):

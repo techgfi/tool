@@ -25,6 +25,7 @@ from scraper_utils import (
     normalize_job_type,
     parse_posted_date,
     safe_url,
+    smart_browser_location,
     smart_location,
     upsert_jobs_batched,
 )
@@ -293,7 +294,7 @@ def _scrape_pw_fallback(
                             "company_sustain_id": job["company_sustain_id"],
                             "title": job["title"],
                             "job_url": job["job_url"],
-                            "location": job.get("location") or location,
+                            "location": smart_browser_location(job.get("location"), location),
                             "job_type": normalize_job_type(raw_jt) or raw_jt or job.get("job_type"),
                             "department": (clean_text(dept_meta.get_attribute("content")) if dept_meta.count() else "") or job.get("department"),
                             "published_date": published or job.get("published_date"),

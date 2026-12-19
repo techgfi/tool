@@ -85,6 +85,17 @@ class BoardFallbackTests(unittest.TestCase):
         db.table.return_value.insert.assert_called_once_with(api + browser)
 
     def test_detail_fallback_preserves_listing_metadata(self):
+        self.check_detail_location({"city": "Mumbai"}, "", "Mumbai")
+
+    def test_browser_country_beats_bare_remote_listing(self):
+        from location_utils import is_india_location
+
+        location = self.check_detail_location(
+            {"remote": True}, "Boston, US", "Remote, Boston, US"
+        )
+        self.assertFalse(is_india_location(location))
+
+    def check_detail_location(self, listing_location, browser_location, expected):
         mod = self.smart
         company = {
             "id": 1,
@@ -94,7 +105,7 @@ class BoardFallbackTests(unittest.TestCase):
         listing = {
             "id": "123",
             "name": "Wind Analyst",
-            "location": {"city": "Mumbai"},
+            "location": listing_location,
             "releasedDate": "2026-12-01",
             "department": {"label": "Energy"},
         }
@@ -103,7 +114,16 @@ class BoardFallbackTests(unittest.TestCase):
         page = browser.new_context.return_value.new_page.return_value
         page.goto.return_value.status = 200
         page.content.return_value = '<script type="application/ld+json">{"@type":"JobPosting","description":"Recovered role"}</script>'
-        page.locator.return_value.first.count.return_value = 0
+
+        def locator(selector):
+            element = MagicMock()
+            element.first.count.return_value = int(
+                bool(browser_location) and selector == ".c-spl-job-location__place"
+            )
+            element.first.inner_text.return_value = browser_location
+            return element
+
+        page.locator.side_effect = locator
         with (
             patch.object(mod, "create_supabase_from_env"),
             patch.object(mod, "fetch_all_rows", return_value=[company]),
@@ -119,11 +139,12 @@ class BoardFallbackTests(unittest.TestCase):
             mod.run()
         row = write.call_args.args[2][0]
         self.assertEqual(row["original_description"], "Recovered role")
-        self.assertEqual(row["location"], "Mumbai")
+        self.assertEqual(row["location"], expected)
         self.assertEqual(row["department"], "Energy")
         self.assertEqual(row["published_date"], "2026-12-01")
         page.goto.assert_called_once()
         browser.close.assert_called_once()
+        return row["location"]
 
     def test_smart_foreign_listing_cannot_become_indian(self):
         from location_utils import is_india_location, standardize_location

@@ -30,6 +30,7 @@ from scraper_utils import (
     parse_posted_date,
     retry_call,
     safe_url,
+    smart_browser_location,
     smart_location,
 )
 
@@ -511,7 +512,7 @@ async def run_enrichment(supabase):
                             return
                         payload = {
                             "original_description": scraped["original_description"],
-                            "location": job.get("location") or scraped.get("location"),
+                            "location": smart_browser_location(job.get("location"), scraped.get("location")),
                             "job_type": scraped.get("job_type") or job.get("job_type"),
                             "department": scraped.get("department") or job.get("department"),
                             "industry": scraped.get("industry") or job.get("industry"),
