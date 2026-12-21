@@ -1,551 +1,403 @@
-import time
-import re
-import uuid
 import asyncio
-import pandas as pd
-from datetime import datetime, timezone
-from urllib.parse import urljoin
-
-from playwright.sync_api import sync_playwright
-from playwright.async_api import async_playwright
-from bs4 import BeautifulSoup
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+import time
+from urllib.parse import urlparse
+import uuid
 
 from dotenv import load_dotenv
-from supabase import create_client, Client
+from playwright.async_api import async_playwright
+from playwright.sync_api import sync_playwright
+import requests
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs, open_pending_job
+from scraper_utils import (
+    USER_AGENT,
+    block_non_essential_resources,
+    block_non_essential_resources_async,
+    clean_text,
+    create_supabase_from_env,
+    extract_jsonld_jobposting,
+    fetch_all_rows,
+    html_to_text,
+    normalize_job_type,
+    parse_posted_date,
+    retry_call,
+    safe_url,
+)
 
 load_dotenv()
 
-import os
-
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY")
-
 SCRAPES_TABLE = "scrapes"
 JOBS_TABLE = "jobs"
-
-OUTPUT_JOBS_FILE = "lever_jobs.csv"
-OUTPUT_SCRAPES_FILE = "lever_scrapes.csv"
-FINAL_BACKUP_FILE = "lever_jobs_backup.csv"
-
-INSERT_BATCH_SIZE = 100
-CHECK_BATCH_SIZE = 100
+STAGE2_CONCURRENCY = 8
+API_LIMIT = 100
+MAX_API_PAGES = 50
+MAX_PENDING_JOBS = 300
+PENDING_DAYS = 90
 
 
-class ScraperUtils:
-    @staticmethod
-    def clean_text(text: str) -> str:
-        if not text:
-            return ""
-        text = text.replace("\u200b", "")
-        return re.sub(r"\s+", " ", text).strip()
-
-    @staticmethod
-    def safe_text(locator) -> str:
-        try:
-            return locator.first.inner_text().strip() if locator.count() > 0 else "NA"
-        except:
-            return "NA"
-
-    @staticmethod
-    def safe_attr(locator, attr) -> str:
-        try:
-            val = locator.first.get_attribute(attr) if locator.count() > 0 else None
-            return val.strip() if val else "NA"
-        except:
-            return "NA"
-
-    @staticmethod
-    def normalize_job_type(text: str):
-        if not text:
-            return None
-
-        t = ScraperUtils.clean_text(text)
-        t = t.replace("/", "").strip()
-        t_low = t.lower()
-
-        mapping = {
-            "full time": "Full time",
-            "full-time": "Full time",
-            "part time": "Part time",
-            "part-time": "Part time",
-            "contract": "Contract",
-            "internship": "Internship",
-            "temporary": "Temporary",
-            "freelance": "Freelance",
-        }
-
-        return mapping.get(t_low, t)
-
-    @staticmethod
-    def format_date_iso(date_str: str):
-        if not date_str:
-            return None
-
-        clean_str = ScraperUtils.clean_text(date_str)
-
-        formats = [
-            "%B %d, %Y",
-            "%b %d, %Y",
-            "%Y-%m-%d",
-            "%d-%m-%Y",
-            "%d/%m/%Y",
-            "%m/%d/%Y",
-        ]
-
-        for fmt in formats:
-            try:
-                dt = datetime.strptime(clean_str, fmt).replace(tzinfo=timezone.utc)
-                return dt.isoformat()
-            except:
-                continue
-
+def _parse_lever_board(ats_url: str) -> tuple[str, str] | None:
+    parsed = urlparse((ats_url or "").strip())
+    host = parsed.netloc.lower()
+    if "lever.co" not in host:
         return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if not parts:
+        return None
+    api_host = "api.eu.lever.co" if (".eu." in host or host.startswith("eu.")) else "api.lever.co"
+    return api_host, parts[0]
 
 
-class SupabaseManager:
-    def __init__(self, url=SUPABASE_URL, key=SUPABASE_KEY):
-        self.client: Client = create_client(url, key)
+def _format_lever_description(posting: dict) -> str | None:
+    sections = []
+    main = clean_text(posting.get("descriptionPlain") or html_to_text(posting.get("description")))
+    if main:
+        sections.append(main)
+    for lst in posting.get("lists") or []:
+        if not isinstance(lst, dict):
+            continue
+        heading = clean_text(lst.get("text"))
+        body = html_to_text(lst.get("content"))
+        if body:
+            sections.append(f"{heading}\n{body}" if heading else body)
+    extra = clean_text(posting.get("additionalPlain") or html_to_text(posting.get("additional")))
+    if extra:
+        sections.append(extra)
+    return "\n\n".join(sections) or None
 
-    def fetch_companies(self, ats_name="lever") -> pd.DataFrame:
+
+def _get_json_list(session: requests.Session, url: str, params: dict, retries: int = 3):
+    for attempt in range(retries):
         try:
-            res = self.client.table("ats_website").select("*").execute()
-            df = pd.DataFrame(res.data)
-            if not df.empty and "ats_name" in df.columns:
-                return df[df["ats_name"].astype(str).str.lower().str.strip() == ats_name]
-            return pd.DataFrame()
-        except Exception as e:
-            print(f"Error fetching companies: {e}")
-            return pd.DataFrame()
+            resp = session.get(url, params=params, timeout=25)
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, list) else None
+            if resp.status_code not in (429, 500, 502, 503, 504):
+                return None
+        except Exception:
+            pass
+        if attempt < retries - 1:
+            time.sleep(2**attempt)
+    return None
 
-    def fetch_pending_jobs(self, ats_filter="Lever"):
-        try:
-            print(f"Fetching pending {ats_filter} jobs...")
-            res = (
-                self.client.table(JOBS_TABLE)
-                .select("id, job_url, location, job_type, department, scrapes(ats_website(ats_name))")
-                .is_("original_description", "null")
-                .execute()
+
+def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str) -> tuple[list[dict] | None, str]:
+    board = _parse_lever_board(ats_url)
+    if not board:
+        return None, "fallback"
+    api_host, slug = board
+    hosts = [api_host, "api.lever.co" if "eu" in api_host else "api.eu.lever.co"]
+    postings = []
+    chosen_host = None
+
+    for candidate in hosts:
+        first = _get_json_list(
+            session, f"https://{candidate}/v0/postings/{slug}", {"mode": "json", "limit": API_LIMIT, "skip": 0}
+        )
+        if first is not None:
+            chosen_host = candidate
+            postings.extend(first)
+            break
+    if chosen_host is None:
+        return None, "fallback"
+
+    truncated = False
+    skip = len(postings)
+    if len(postings) == API_LIMIT:
+        for _ in range(MAX_API_PAGES - 1):
+            page = _get_json_list(
+                session,
+                f"https://{chosen_host}/v0/postings/{slug}",
+                {"mode": "json", "limit": API_LIMIT, "skip": skip},
             )
+            if page is None:
+                print(f"::warning::Lever API truncated for {slug} at skip {skip}")
+                truncated = True
+                break
+            if not page:
+                break
+            postings.extend(page)
+            if len(page) < API_LIMIT:
+                break
+            skip += len(page)
 
-            all_data = res.data or []
-            return [
-                j
-                for j in all_data
-                if j.get("scrapes")
-                and ats_filter.lower() in j["scrapes"]["ats_website"]["ats_name"].lower()
-            ]
-        except Exception as e:
-            print(f"Error fetching pending jobs: {e}")
-            return []
+    now_iso = datetime.now(timezone.utc).isoformat()
+    jobs = []
+    for post in postings:
+        if not isinstance(post, dict):
+            continue
+        title = clean_text(post.get("text"))
+        job_url = (post.get("hostedUrl") or "").strip()
+        if not title or not job_url.startswith("http"):
+            continue
+        cats = post.get("categories") if isinstance(post.get("categories"), dict) else {}
+        created_ms = post.get("createdAt")
+        published_date = None
+        if isinstance(created_ms, (int, float)):
+            published_date = datetime.fromtimestamp(created_ms / 1000, tz=timezone.utc).date().isoformat()
 
-    def save_scrapes(self, scrapes_data):
-        if not scrapes_data:
-            return
+        location = cats.get("location")
+        if not location and isinstance(cats.get("allLocations"), list):
+            location = ", ".join(str(x) for x in cats["allLocations"] if x)
+        workplace = clean_text(post.get("workplaceType"))
+        if workplace.lower() == "remote" and location and "remote" not in str(location).lower():
+            location = f"Remote, {location}"
+        elif workplace.lower() == "remote" and not location:
+            location = "Remote"
+
+        raw_jt = clean_text(cats.get("commitment"))
+        jobs.append(
+            {
+                "created_at": now_iso,
+                "updated_at": now_iso,
+                "scrape_id": scrape_uuid,
+                "title": title,
+                "job_url": job_url,
+                "is_active": True,
+                "published_date": published_date,
+                "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
+                "department": clean_text(cats.get("department") or cats.get("team")) or None,
+                "location": clean_text(location) or None,
+                "original_description": _format_lever_description(post),
+            }
+        )
+    return jobs, ("partial" if truncated else ("success" if jobs else "empty"))
+
+
+def _scrape_site_playwright(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
+    try:
+        check_navigation(page.goto(url, timeout=45000, wait_until="domcontentloaded"))
         try:
-            print(f"Uploading {len(scrapes_data)} scrape records...")
-            self.client.table(SCRAPES_TABLE).upsert(scrapes_data).execute()
-            print("Scrape records uploaded.")
-        except Exception as e:
-            print(f"Error uploading scrapes: {e}")
-
-    def save_jobs_deduplicated(self, jobs_data):
-        if not jobs_data:
-            print("No jobs to process.")
-            return
-
-        unique_map = {j["job_url"]: j for j in jobs_data if j.get("job_url") and j["job_url"] != "NA"}
-        unique_jobs_list = list(unique_map.values())
-        all_urls = list(unique_map.keys())
-
-        print(f"Checking {len(all_urls)} jobs against database...")
-        existing_urls = set()
-
-        for i in range(0, len(all_urls), CHECK_BATCH_SIZE):
-            batch = all_urls[i : i + CHECK_BATCH_SIZE]
-            try:
-                res = self.client.table(JOBS_TABLE).select("job_url").in_("job_url", batch).execute()
-                for row in res.data:
-                    existing_urls.add(row["job_url"])
-            except Exception as e:
-                print(f"Duplicate check error: {e}")
-
-        new_jobs = [j for j in unique_jobs_list if j["job_url"] not in existing_urls]
-        print(f"Inserting {len(new_jobs)} new jobs ({len(unique_jobs_list) - len(new_jobs)} skipped).")
-
-        for i in range(0, len(new_jobs), INSERT_BATCH_SIZE):
-            batch = new_jobs[i : i + INSERT_BATCH_SIZE]
-            try:
-                self.client.table(JOBS_TABLE).insert(batch).execute()
-                print(f"Uploaded batch {i}-{i+len(batch)}")
-            except Exception as e:
-                print(f"Error inserting batch: {e}")
-
-    def bulk_update_jobs(self, updates, batch_size=50):
-        if not updates:
-            return
-
-        try:
-            for i in range(0, len(updates), batch_size):
-                batch = updates[i : i + batch_size]
-                self.client.table(JOBS_TABLE).upsert(batch).execute()
-                print(f"Bulk updated batch {i}-{i+len(batch)}")
-        except Exception as e:
-            print(f"Bulk update failed: {e}")
-
-
-class LeverDiscovery:
-    def __init__(self, db_manager: SupabaseManager):
-        self.db = db_manager
-
-    def scrape_site(self, page, url, scrape_uuid):
-        jobs_collected = []
-        print(f"Scanning: {url}")
-
-        try:
-            page.goto(url, timeout=60000, wait_until="domcontentloaded")
-
-            try:
-                page.wait_for_selector('xpath=//div[contains(@class,"posting")]', timeout=15000)
-            except:
-                print("No job list found or structure changed.")
-                return []
-
-            jobs = page.locator('xpath=//div[contains(@class,"posting")]')
-            count = jobs.count()
-            print(f"Found {count} jobs")
-
-            for i in range(count):
-                job = jobs.nth(i)
-
-                title_el = job.locator(
-                    'xpath=./a[contains(@class,"posting-title")]//h5[@data-qa="posting-name"]'
-                )
-                link_el = job.locator('xpath=./a[contains(@class,"posting-title")]')
-                type_el = job.locator('xpath=.//span[contains(@class,"commitment")]')
-                loc_el = job.locator('xpath=.//span[contains(@class,"location")]')
-
-                title = ScraperUtils.safe_text(title_el)
-                raw_href = ScraperUtils.safe_attr(link_el, "href")
-                job_type = ScraperUtils.safe_text(type_el)
-                location = ScraperUtils.safe_text(loc_el)
-
-                if title == "NA" or raw_href == "NA":
-                    continue
-
-                job_url = urljoin(url, raw_href)
-                now_iso = datetime.now(timezone.utc).isoformat()
-
-                jobs_collected.append(
-                    {
-                        "created_at": now_iso,
-                        "updated_at": now_iso,
-                        "scrape_id": scrape_uuid,
-                        "title": title,
-                        "job_url": job_url,
-                        "is_active": True,
-                        "published_date": None,
-                        "job_type": ScraperUtils.normalize_job_type(job_type) if job_type != "NA" else None,
-                        "department": None,
-                        "location": location if location != "NA" else None,
-                        "original_description": None,
-                    }
-                )
-
-        except Exception as e:
-            print(f"Error during scraping: {e}")
-            return []
-
-        return jobs_collected
-
-    def run(self):
-        print("\n--- STAGE 1: DISCOVERY (LEVER) ---")
-        start_time = time.time()
-
-        companies = self.db.fetch_companies(ats_name="lever")
-        print(f"Found {len(companies)} Lever companies.")
-
-        all_jobs = []
-        all_scrapes = []
-
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
-
-            for _, row in companies.iterrows():
-                scrape_uuid = str(uuid.uuid4())
-                now_iso = datetime.now(timezone.utc).isoformat()
-
-                scrape_record = {
-                    "id": scrape_uuid,
-                    "ats_website_id": row["id"],
-                    "status": "pending",
+            page.wait_for_selector("div.posting a.posting-title", timeout=15000)
+        except Exception:
+            return [], "empty"
+        jobs = []
+        now_iso = datetime.now(timezone.utc).isoformat()
+        items = page.locator("div.posting")
+        for i in range(items.count()):
+            job = items.nth(i)
+            link_el = job.locator("a.posting-title").first
+            if link_el.count() == 0:
+                continue
+            title_el = link_el.locator('h5[data-qa="posting-name"]').first
+            job_url = safe_url(page.url, link_el.get_attribute("href"))
+            title = clean_text(title_el.inner_text()) if title_el.count() > 0 else ""
+            if not title or not job_url:
+                continue
+            type_el = job.locator("span.commitment").first
+            loc_el = job.locator("span.location").first
+            raw_jt = clean_text(type_el.inner_text()) if type_el.count() > 0 else ""
+            jobs.append(
+                {
                     "created_at": now_iso,
                     "updated_at": now_iso,
-                    "finished_at": None,
+                    "scrape_id": scrape_uuid,
+                    "title": title,
+                    "job_url": job_url,
+                    "is_active": True,
+                    "published_date": None,
+                    "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
+                    "department": None,
+                    "location": clean_text(loc_el.inner_text()) if loc_el.count() > 0 else None,
+                    "original_description": None,
                 }
-
-                try:
-                    jobs = self.scrape_site(page, row["ats_url"], scrape_uuid)
-                    scrape_record["status"] = "success" if jobs else "failed"
-                    scrape_record["finished_at"] = datetime.now(timezone.utc).isoformat()
-                    if jobs:
-                        all_jobs.extend(jobs)
-                except Exception as e:
-                    print(f"Failed: {e}")
-                    scrape_record["status"] = "failed"
-                    scrape_record["finished_at"] = datetime.now(timezone.utc).isoformat()
-
-                all_scrapes.append(scrape_record)
-
-            browser.close()
-
-        if all_scrapes:
-            pd.DataFrame(all_scrapes).to_csv(OUTPUT_SCRAPES_FILE, index=False)
-            print(f"Stage-1 scrapes snapshot saved: {OUTPUT_SCRAPES_FILE}")
-
-        if all_jobs:
-            pd.DataFrame(all_jobs).to_csv(OUTPUT_JOBS_FILE, index=False)
-            print(f"Stage-1 jobs snapshot saved: {OUTPUT_JOBS_FILE}")
-
-        clean_jobs = [j for j in all_jobs if j.get("job_url") and j["job_url"] != "NA"]
-        self.db.save_scrapes(all_scrapes)
-        self.db.save_jobs_deduplicated(clean_jobs)
-
-        print(f"Stage 1 Runtime: {time.time() - start_time:.2f}s")
-        print("--- STAGE 1 COMPLETE ---")
-
-
-class LeverEnrichment:
-    def __init__(self, db_manager: SupabaseManager, concurrency=8):
-        self.db = db_manager
-        self.concurrency = concurrency
-
-    async def _extract_details(self, page):
-        data = {
-            "original_description": None,
-            "location": None,
-            "team": None,
-            "employment_type": None,
-            "workplace_type": None,
-            "experience": "",
-            "date_opened": "",
-        }
-
-        try:
-            desc_el = page.locator('div.section.page-centered[data-qa="job-description"]')
-            if await desc_el.count() > 0:
-                data["original_description"] = ScraperUtils.clean_text(await desc_el.inner_text())
-        except:
-            pass
-
-        try:
-            loc_el = page.locator("div.posting-headline div.posting-category.location")
-            if await loc_el.count() > 0:
-                data["location"] = ScraperUtils.clean_text(await loc_el.first.inner_text())
-
-            dept_el = page.locator("div.posting-headline div.posting-category.department")
-            if await dept_el.count() > 0:
-                data["team"] = ScraperUtils.clean_text(await dept_el.first.inner_text()).replace("/", "").strip()
-
-            type_el = page.locator("div.posting-headline div.posting-category.commitment")
-            if await type_el.count() > 0:
-                raw = ScraperUtils.clean_text(await type_el.first.inner_text())
-                data["employment_type"] = raw.replace("/", "").strip()
-
-            work_el = page.locator("div.posting-headline div.posting-category.workplaceTypes")
-            if await work_el.count() > 0:
-                data["workplace_type"] = ScraperUtils.clean_text(await work_el.first.inner_text())
-
-        except:
-            pass
-
-        try:
-            info_items = page.locator('ul.posting-requirements li, [data-qa="job-info"] li')
-            count = await info_items.count()
-
-            for i in range(count):
-                try:
-                    item = info_items.nth(i)
-
-                    label_loc = item.locator("h5, .posting-category-title")
-                    value_loc = item.locator("span, .posting-category-value")
-
-                    if await label_loc.count() == 0 or await value_loc.count() == 0:
-                        continue
-
-                    label = (await label_loc.first.inner_text()).strip().lower()
-                    value = (await value_loc.first.inner_text()).strip()
-
-                    if "location" in label and not data["location"]:
-                        data["location"] = value
-                    elif ("team" in label or "department" in label) and not data["team"]:
-                        data["team"] = value
-                    elif (
-                        "employment" in label or "type" in label or "commitment" in label
-                    ) and not data["employment_type"]:
-                        data["employment_type"] = value
-                    elif "experience" in label and not data["experience"]:
-                        data["experience"] = value
-                    elif ("date" in label or "opened" in label) and not data["date_opened"]:
-                        data["date_opened"] = value
-
-                except:
-                    continue
-        except:
-            pass
-
-        return data
-
-    async def _process_job_with_page(self, page, job):
-        url = job.get("job_url")
-        job_id = job.get("id")
-        if not url or not job_id:
-            return None
-
-        try:
-            await page.goto(url, timeout=45000, wait_until="domcontentloaded")
-
-            try:
-                await page.wait_for_selector('div.section.page-centered[data-qa="job-description"]', timeout=8000)
-            except:
-                pass
-
-            scraped = await self._extract_details(page)
-
-            final_job_type = ScraperUtils.normalize_job_type(scraped.get("employment_type") or job.get("job_type"))
-            final_location = scraped.get("location") or job.get("location") or None
-            final_department = scraped.get("team") or job.get("department") or None
-
-            payload = {
-                "id": job_id,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-                "original_description": scraped.get("original_description"),
-                "location": final_location,
-                "job_type": final_job_type,
-                "department": final_department,
-            }
-
-            if payload["original_description"]:
-                return payload
-
-            print(f"No description found ID {job_id}")
-            return None
-
-        except Exception as e:
-            print(f"Failed ID {job_id}: {str(e)[:80]}")
-            return None
-
-    async def _worker(self, context, queue: asyncio.Queue, results: list):
-        page = await context.new_page()
-        try:
-            while True:
-                job = await queue.get()
-                if job is None:
-                    queue.task_done()
-                    break
-
-                payload = await self._process_job_with_page(page, job)
-                if payload:
-                    results.append(payload)
-
-                queue.task_done()
-        finally:
-            await page.close()
-
-    async def run_async(self):
-        print("\n--- STAGE 2: ENRICHMENT (LEVER) ---")
-        start_time = time.time()
-
-        jobs = self.db.fetch_pending_jobs(ats_filter="Lever")
-        if not jobs:
-            print("No jobs pending enrichment.")
-            return
-
-        print(f"Enriching {len(jobs)} jobs with concurrency={self.concurrency} ...")
-
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
-            context = await browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/120.0.0.0 Safari/537.36"
-                )
             )
-
-            async def block_resources(route):
-                if route.request.resource_type in ["image", "media", "font"]:
-                    await route.abort()
-                else:
-                    await route.continue_()
-
-            await context.route("**/*", block_resources)
-
-            queue = asyncio.Queue()
-            for job in jobs:
-                queue.put_nowait(job)
-
-            for _ in range(self.concurrency):
-                queue.put_nowait(None)
-
-            results = []
-            workers = [asyncio.create_task(self._worker(context, queue, results)) for _ in range(self.concurrency)]
-
-            await queue.join()
-            await asyncio.gather(*workers)
-            await browser.close()
-
-        print(f"\nUploading {len(results)} enriched jobs in bulk...")
-        self.db.bulk_update_jobs(results, batch_size=50)
-
-        print(f"Stage 2 Runtime: {time.time() - start_time:.2f}s")
-        print("Enrichment completed.")
-        print("--- STAGE 2 COMPLETE ---")
-
-    def run(self):
-        asyncio.run(self.run_async())
+        return jobs, ("success" if jobs else "empty")
+    except Exception as exc:
+        print(f"Playwright error on {url}: {exc}")
+        return [], "failed"
 
 
-def export_lever_jobs_backup_from_db(db: SupabaseManager):
-    print("\nExporting FINAL Lever jobs backup (Stage 1 + Stage 2 combined) to CSV...")
+def save_scrapes_and_jobs(supabase, scrapes: list[dict], jobs: list[dict]) -> int:
+    if scrapes:
+        retry_call(lambda: supabase.table(SCRAPES_TABLE).upsert(scrapes).execute())
+    return insert_new_jobs(supabase, jobs)
 
-    try:
-        res = db.client.table(JOBS_TABLE).select("* , scrapes(ats_website(ats_name))").execute()
-    except Exception as e:
-        print(f"Error exporting jobs: {e}")
-        return
 
-    if not res.data:
-        print("No jobs found to export.")
-        return
+def run_discovery(supabase) -> int:
+    start = time.time()
+    companies = fetch_all_rows(
+        lambda: supabase.table("ats_website").select("id, ats_name, ats_url").order("id")
+    )
+    lever_companies = [c for c in companies if str(c.get("ats_name") or "").strip().lower() == "lever"]
+    print(f"Found {len(lever_companies)} Lever companies.")
 
-    df = pd.DataFrame(res.data)
+    session = requests.Session()
+    session.headers.update({"User-Agent": USER_AGENT})
+    all_scrapes = []
+    all_jobs = []
+    pw_pending = []
 
-    if "scrapes" in df.columns:
-        df["ats_name"] = df["scrapes"].apply(
-            lambda x: x["ats_website"]["ats_name"] if x and x.get("ats_website") else None
+    for row in lever_companies:
+        ats_url = row.get("ats_url")
+        if not ats_url:
+            continue
+        scrape_uuid = str(uuid.uuid4())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        jobs, status = fetch_lever_api(session, ats_url, scrape_uuid)
+        if jobs is None:
+            pw_pending.append((row, scrape_uuid, now_iso))
+            continue
+        all_scrapes.append(
+            {
+                "id": scrape_uuid,
+                "ats_website_id": row["id"],
+                "status": status,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+                "finished_at": now_iso,
+            }
         )
+        all_jobs.extend(jobs)
 
-    df = df[df["ats_name"].astype(str).str.lower().str.contains("lever", na=False)].copy()
+    if pw_pending:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(user_agent=USER_AGENT)
+            context.route("**/*", block_non_essential_resources)
+            page = context.new_page()
+            try:
+                for row, scrape_uuid, now_iso in pw_pending:
+                    jobs, status = _scrape_site_playwright(page, row["ats_url"], scrape_uuid)
+                    finish_iso = datetime.now(timezone.utc).isoformat()
+                    all_scrapes.append(
+                        {
+                            "id": scrape_uuid,
+                            "ats_website_id": row["id"],
+                            "status": status,
+                            "created_at": now_iso,
+                            "updated_at": finish_iso,
+                            "finished_at": finish_iso,
+                        }
+                    )
+                    all_jobs.extend(jobs)
+            finally:
+                browser.close()
 
-    if "scrapes" in df.columns:
-        df.drop(columns=["scrapes"], inplace=True)
+    failed = save_scrapes_and_jobs(supabase, all_scrapes, all_jobs)
+    check_discovery(all_scrapes)
+    print(f"Stage 1 done in {time.time() - start:.1f}s (discovered={len(all_jobs)}, insert_failed={failed})")
+    return failed
 
-    df.to_csv(FINAL_BACKUP_FILE, index=False)
-    print(f"Final backup saved: {FINAL_BACKUP_FILE} ({len(df)} rows)")
+
+async def _extract_details_playwright(page) -> dict:
+    data = {
+        "original_description": None,
+        "location": None,
+        "department": None,
+        "job_type": None,
+        "published_date": None,
+    }
+    posting = extract_jsonld_jobposting(await page.content())
+    if posting:
+        data["published_date"] = parse_posted_date(posting.get("datePosted"))
+        if posting.get("description"):
+            data["original_description"] = html_to_text(posting["description"])
+
+    if not data["original_description"]:
+        desc_el = page.locator('div.section.page-centered[data-qa="job-description"]').first
+        if await desc_el.count() > 0:
+            data["original_description"] = clean_text(await desc_el.inner_text())
+
+    for field, sel in (
+        ("location", "div.posting-headline div.posting-category.location"),
+        ("department", "div.posting-headline div.posting-category.department"),
+        ("job_type", "div.posting-headline div.posting-category.commitment"),
+    ):
+        el = page.locator(sel).first
+        if await el.count() > 0:
+            data[field] = clean_text(await el.inner_text()).replace("/", " ").strip() or None
+
+    info_items = page.locator('ul.posting-requirements li, [data-qa="job-info"] li')
+    for i in range(await info_items.count()):
+        item = info_items.nth(i)
+        lbl = item.locator("h5, .posting-category-title").first
+        val = item.locator("span, .posting-category-value").first
+        if await lbl.count() == 0 or await val.count() == 0:
+            continue
+        label = clean_text(await lbl.inner_text()).lower()
+        value = clean_text(await val.inner_text())
+        if ("date" in label or "opened" in label) and not data["published_date"]:
+            data["published_date"] = parse_posted_date(value)
+        elif ("team" in label or "department" in label) and not data["department"]:
+            data["department"] = value or None
+        elif "location" in label and not data["location"]:
+            data["location"] = value or None
+        elif ("employment" in label or "commitment" in label) and not data["job_type"]:
+            data["job_type"] = value or None
+    return data
+
+
+async def backfill_pending(supabase):
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=PENDING_DAYS)).isoformat()
+    res = retry_call(
+        lambda: supabase.table(JOBS_TABLE)
+        .select(
+            "id, job_url, location, job_type, department, published_date, "
+            "scrapes!inner(ats_website!inner(ats_name))"
+        )
+        .eq("is_active", True)
+        .is_("original_description", "null")
+        .gte("created_at", cutoff)
+        .ilike("scrapes.ats_website.ats_name", "%lever%")
+        .order("id", desc=True)
+        .limit(MAX_PENDING_JOBS)
+        .execute()
+    )
+    jobs = res.data or []
+    if not jobs:
+        print("No legacy Lever jobs pending enrichment.")
+        return
+    print(f"Backfilling {len(jobs)} pending Lever jobs...")
+    batch = EnrichmentBatch(supabase, len(jobs))
+    sem = asyncio.Semaphore(STAGE2_CONCURRENCY)
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        context = await browser.new_context(user_agent=USER_AGENT)
+        await context.route("**/*", block_non_essential_resources_async)
+
+        async def worker(job):
+            async with sem:
+                page = await context.new_page()
+                try:
+                    await open_pending_job(page, job["job_url"], timeout=45000)
+                    try:
+                        await page.wait_for_selector(
+                            'div.section.page-centered[data-qa="job-description"]', timeout=8000
+                        )
+                    except Exception:
+                        pass
+                    scraped = await _extract_details_playwright(page)
+                    if not scraped["original_description"]:
+                        return
+                    payload = {
+                        "original_description": scraped["original_description"],
+                        "location": scraped.get("location") or job.get("location"),
+                        "job_type": normalize_job_type(scraped.get("job_type")) or job.get("job_type"),
+                        "department": scraped.get("department") or job.get("department"),
+                        "published_date": scraped.get("published_date") or job.get("published_date"),
+                    }
+                    # Use UPDATE (not partial upsert) so NOT NULL columns aren't violated.
+                    await batch.save(job["id"], payload)
+                finally:
+                    await page.close()
+
+        try:
+            await batch.run_workers(jobs, worker)
+        finally:
+            await browser.close()
+    batch.finish()
 
 
 if __name__ == "__main__":
-    start = time.time()
-
-    db_manager = SupabaseManager()
-
-    discovery = LeverDiscovery(db_manager)
-    discovery.run()
-
-    enrichment = LeverEnrichment(db_manager, concurrency=8)
-    enrichment.run()
-
-    export_lever_jobs_backup_from_db(db_manager)
-
-    print(f"\nTotal Runtime: {time.time() - start:.2f}s")
+    client = create_supabase_from_env()
+    failures = run_discovery(client)
+    asyncio.run(backfill_pending(client))
+    if failures:
+        raise RuntimeError(f"{failures} Lever inserts failed")

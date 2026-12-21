@@ -1,0 +1,37 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+jobs:
+  python:
+    # Playwright 1.57 has no Chromium build for Ubuntu 26.04.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: pip install -r requirements-scraper.txt groq==1.0.0 httpx==0.28.1 RapidFuzz==3.14.3
+      - run: pip install --dry-run -r requirements.txt
+      - run: python -m unittest discover -s tests
+      - run: python -m playwright install --with-deps --only-shell chromium
+      - run: python tests/browser_smoke.py
+
+  scheduler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: github-actions-scheduler
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm test

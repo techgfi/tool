@@ -1,392 +1,538 @@
-import time
-import re
-import uuid
 import asyncio
-import pandas as pd
-from datetime import datetime, timezone
-from urllib.parse import urljoin
-
-from playwright.sync_api import sync_playwright
-from playwright.async_api import async_playwright
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import re
+import sys
+import threading
+import time
+from urllib.parse import urlparse
+import uuid
 
 from dotenv import load_dotenv
-from supabase import create_client, Client
+from playwright.async_api import async_playwright
+from playwright.sync_api import sync_playwright
+import requests
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs, open_pending_job
+from scraper_utils import (
+    USER_AGENT,
+    block_non_essential_resources,
+    block_non_essential_resources_async,
+    clean_text,
+    create_supabase_from_env,
+    extract_jsonld_jobposting,
+    fetch_all_rows,
+    html_to_text,
+    normalize_job_type,
+    parse_posted_date,
+    retry_call,
+    safe_url,
+    smart_browser_location,
+    smart_location,
+)
 
 load_dotenv()
-import os
-
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
 JOBS_TABLE = "jobs"
 SCRAPES_TABLE = "scrapes"
-FINAL_BACKUP_FILE = "smartrecruiters_jobs_backup.csv"
+MAX_LOAD_MORE = 50
+MAX_API_PAGES = 50
+API_LIMIT = 100
+STAGE2_CONCURRENCY = 10
+MAX_PENDING_JOBS = 300
+PENDING_DAYS = 90
+_POSTING_ID_RE = re.compile(r"smartrecruiters\.com/[^/?#]+/(\d+)", re.IGNORECASE)
+_THREAD_LOCAL = threading.local()
 
 
-class ScraperUtils:
-    @staticmethod
-    def clean_text(text: str) -> str:
-        if not text:
-            return ""
-        text = text.replace("\u200b", "")
-        return re.sub(r"\s+", " ", text).strip()
+def _label(obj) -> str:
+    return clean_text(obj.get("label")) if isinstance(obj, dict) else ""
 
-    @staticmethod
-    def safe_text(locator) -> str:
+
+def _extract_company_slug(ats_url: str) -> str | None:
+    parsed = urlparse((ats_url or "").strip())
+    if "smartrecruiters.com" not in parsed.netloc.lower():
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    return parts[0] if parts else None
+
+
+def _extract_posting_id(job_url: str) -> str | None:
+    m = _POSTING_ID_RE.search(job_url or "")
+    return m.group(1) if m else None
+
+
+def _thread_session() -> requests.Session:
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        session.headers.update({"User-Agent": USER_AGENT})
+        _THREAD_LOCAL.session = session
+    return session
+
+
+def _get_json(url: str, retries: int = 3) -> dict | None:
+    session = _thread_session()
+    for attempt in range(retries):
         try:
-            return locator.first.inner_text().strip() if locator.count() > 0 else "NA"
-        except:
-            return "NA"
-
-    @staticmethod
-    def safe_attr(locator, attr) -> str:
-        try:
-            val = locator.first.get_attribute(attr) if locator.count() > 0 else None
-            return val.strip() if val else "NA"
-        except:
-            return "NA"
-
-
-class SupabaseManager:
-    def __init__(self, url=SUPABASE_URL, key=SUPABASE_KEY):
-        self.client: Client = create_client(url, key)
-
-    def fetch_companies(self, ats_name="smartrecruiters") -> pd.DataFrame:
-        try:
-            res = self.client.table("ats_website").select("*").execute()
-            df = pd.DataFrame(res.data)
-            if not df.empty and "ats_name" in df.columns:
-                return df[df["ats_name"].astype(str).str.lower().str.strip() == ats_name]
-            return pd.DataFrame()
-        except Exception as e:
-            print(f"Error fetching companies: {e}")
-            return pd.DataFrame()
-
-    def fetch_pending_jobs(self, ats_filter="SmartRecruiters"):
-        try:
-            print("Fetching pending SmartRecruiters jobs...")
-            res = (
-                self.client.table(JOBS_TABLE)
-                .select("id, job_url, location, job_type, department, scrapes(ats_website(ats_name))")
-                .is_("original_description", "null")
-                .execute()
-            )
-            return [
-                j
-                for j in res.data
-                if j.get("scrapes") and ats_filter in j["scrapes"]["ats_website"]["ats_name"]
-            ]
-        except Exception as e:
-            print(f"Error fetching pending jobs: {e}")
-            return []
-
-    def save_scrapes(self, scrapes_data):
-        if not scrapes_data:
-            return
-        try:
-            print(f"Uploading {len(scrapes_data)} scrape records...")
-            self.client.table(SCRAPES_TABLE).upsert(scrapes_data).execute()
-            print("Scrape records uploaded.")
-        except Exception as e:
-            print(f"Error uploading scrapes: {e}")
-
-    def save_jobs_deduplicated(self, jobs_data):
-        if not jobs_data:
-            print("No jobs to process.")
-            return
-
-        unique_map = {j["job_url"]: j for j in jobs_data if j["job_url"] and j["job_url"] != "NA"}
-        unique_jobs_list = list(unique_map.values())
-        all_urls = list(unique_map.keys())
-
-        print(f"Checking {len(all_urls)} jobs against database...")
-        existing_urls = set()
-        batch_size = 100
-
-        for i in range(0, len(all_urls), batch_size):
-            batch = all_urls[i : i + batch_size]
-            try:
-                res = self.client.table(JOBS_TABLE).select("job_url").in_("job_url", batch).execute()
-                for row in res.data:
-                    existing_urls.add(row["job_url"])
-            except Exception as e:
-                print(f"Duplicate check error: {e}")
-
-        new_jobs = [j for j in unique_jobs_list if j["job_url"] not in existing_urls]
-        print(f"Inserting {len(new_jobs)} new jobs ({len(unique_jobs_list) - len(new_jobs)} skipped).")
-
-        for i in range(0, len(new_jobs), batch_size):
-            batch = new_jobs[i : i + batch_size]
-            try:
-                self.client.table(JOBS_TABLE).insert(batch).execute()
-                print(f"Uploaded batch {i}-{i+len(batch)}")
-            except Exception as e:
-                print(f"Error inserting batch: {e}")
-
-    def update_job(self, job_id, payload):
-        try:
-            clean_payload = {k: v for k, v in payload.items() if v}
-            if clean_payload:
-                clean_payload["updated_at"] = datetime.utcnow().isoformat()
-                self.client.table(JOBS_TABLE).update(clean_payload).eq("id", job_id).execute()
-                print(f"Updated ID {job_id}")
-        except Exception as e:
-            print(f"Update Failed ID {job_id}: {e}")
+            resp = session.get(url, timeout=20)
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, dict) else None
+            if resp.status_code not in (429, 500, 502, 503, 504):
+                return None
+        except Exception:
+            pass
+        if attempt < retries - 1:
+            time.sleep(2**attempt)
+    return None
 
 
-def export_smartrecruiters_jobs_backup_from_db(db: SupabaseManager):
-    print("\nExporting SmartRecruiters backup CSV...")
+def _format_job_ad(job_ad: dict | None) -> str | None:
+    if not isinstance(job_ad, dict):
+        return None
+    sections = job_ad.get("sections") if isinstance(job_ad.get("sections"), dict) else job_ad
+    parts = []
+    for key, heading in (
+        ("companyDescription", "### Company Description"),
+        ("jobDescription", "### Job Description"),
+        ("qualifications", "### Qualifications"),
+        ("additionalInformation", "### Additional Info"),
+    ):
+        sec = sections.get(key)
+        raw_html = sec.get("text") if isinstance(sec, dict) else sec
+        text = html_to_text(raw_html)
+        if text:
+            parts.append(f"{heading}\n{text}")
+    return "\n\n".join(parts) or None
 
-    try:
-        res = db.client.table(JOBS_TABLE).select("* , scrapes(ats_website(ats_name))").execute()
-    except Exception as e:
-        print(f"Export failed: {e}")
-        return
 
-    if not res.data:
-        print("No jobs found in DB to export.")
-        return
-
-    df = pd.DataFrame(res.data)
-
-    if "scrapes" in df.columns:
-        df["ats_name"] = df["scrapes"].apply(
-            lambda x: x["ats_website"]["ats_name"] if x and x.get("ats_website") else None
+def fetch_via_api(ats_url: str, scrape_uuid: str) -> tuple[list[dict] | None, str]:
+    slug = _extract_company_slug(ats_url)
+    if not slug:
+        return None, "fallback"
+    jobs = []
+    seen_ids = set()
+    offset = 0
+    for _ in range(MAX_API_PAGES):
+        payload = _get_json(
+            f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit={API_LIMIT}&offset={offset}"
         )
+        if payload is None or not isinstance(payload.get("content"), list):
+            if offset == 0:
+                return None, "fallback"
+            print(f"::warning::SmartRecruiters API truncated for {slug} at offset {offset}")
+            return jobs, "partial"
+        content = payload["content"]
+        if not content:
+            break
 
-    df = df[df["ats_name"].astype(str).str.lower().str.contains("smartrecruiters", na=False)].copy()
+        added = 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for item in content:
+            posting_id = str(item.get("id") or "").strip()
+            title = clean_text(item.get("name"))
+            if not posting_id or not title or posting_id in seen_ids:
+                continue
+            seen_ids.add(posting_id)
+            added += 1
+            emp_type = _label(item.get("typeOfEmployment"))
+            dept = _label(item.get("department"))
+            industry = _label(item.get("industry"))
+            jobs.append(
+                {
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                    "scrape_id": scrape_uuid,
+                    "title": title,
+                    "posting_id": posting_id,
+                    "slug": slug,
+                    "job_url": f"https://jobs.smartrecruiters.com/{slug}/{posting_id}",
+                    "is_active": True,
+                    "published_date": parse_posted_date(item.get("releasedDate")),
+                    "job_type": normalize_job_type(emp_type) or (emp_type or None),
+                    "department": dept or None,
+                    "industry": industry or None,
+                    "location": smart_location(item.get("location")),
+                    "original_description": None,
+                }
+            )
+        if added == 0:
+            break
+        offset += len(content)
+        total = payload.get("totalFound")
+        if isinstance(total, int) and offset >= total:
+            break
+    return jobs, ("success" if jobs else "empty")
 
-    if "scrapes" in df.columns:
-        df.drop(columns=["scrapes"], inplace=True)
 
-    df.to_csv(FINAL_BACKUP_FILE, index=False)
-    print(f"Backup saved: {FINAL_BACKUP_FILE} | Rows: {len(df)}")
+def fetch_posting_detail_api(slug: str, posting_id: str, listing_location=None) -> dict | None:
+    data = _get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{posting_id}")
+    if not data:
+        return None
+    raw_jt = _label(data.get("typeOfEmployment"))
+    posting_url = safe_url("", data.get("postingUrl"))
+    return {
+        "job_url": posting_url,
+        "original_description": _format_job_ad(data.get("jobAd")),
+        "location": smart_location(data.get("location"), listing_location),
+        "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
+        "department": _label(data.get("department")) or None,
+        "industry": _label(data.get("industry")) or None,
+        "published_date": parse_posted_date(data.get("releasedDate")),
+    }
 
 
-class SmartRecruitersDiscovery:
-    def __init__(self, db_manager: SupabaseManager):
-        self.db = db_manager
-
-    def scrape_site(self, page, url, scrape_uuid):
-        jobs_collected = []
-        print(f"Scanning: {url}")
-
+def _scrape_site_playwright(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
+    try:
+        check_navigation(page.goto(url, timeout=45000, wait_until="domcontentloaded"))
         try:
-            page.goto(url, timeout=60000)
+            page.wait_for_selector("div.openings-body", timeout=15000)
+        except Exception:
+            return [], "empty"
 
+        for _ in range(MAX_LOAD_MORE):
+            more = page.locator("a.js-more, button.js-more, button:has-text('Show more')").first
+            if more.count() == 0 or not more.is_visible() or not more.is_enabled():
+                break
+            before = page.locator("li.opening-job").count()
             try:
-                page.wait_for_selector('xpath=//div[contains(@class,"openings-body")]', timeout=15000)
-            except:
-                print("No job list found.")
-                return []
+                more.click(timeout=5000)
+                page.wait_for_timeout(1500)
+            except Exception:
+                break
+            if page.locator("li.opening-job").count() <= before:
+                break
 
-            sections = page.locator('xpath=//section[contains(@class,"openings-section")]')
-            if sections.count() == 0:
-                print("No sections found")
-                return []
+        jobs_collected = []
+        items = page.locator("li.opening-job")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for i in range(items.count()):
+            job = items.nth(i)
+            title_el = job.locator("h4.job-title").first
+            link_el = job.locator("a.details").first
+            type_el = job.locator("p.job-desc span").first
+            if title_el.count() == 0 or link_el.count() == 0:
+                continue
+            title = clean_text(title_el.inner_text())
+            job_url = safe_url(page.url, link_el.get_attribute("href"))
+            if not title or not job_url:
+                continue
+            jtype = clean_text(type_el.inner_text()) if type_el.count() > 0 else ""
+            jobs_collected.append(
+                {
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                    "scrape_id": scrape_uuid,
+                    "title": title,
+                    "job_url": job_url,
+                    "is_active": True,
+                    "published_date": None,
+                    "job_type": normalize_job_type(jtype) or (jtype or None),
+                    "department": None,
+                    "industry": None,
+                    "location": None,
+                    "original_description": None,
+                }
+            )
+        return jobs_collected, ("success" if jobs_collected else "empty")
+    except Exception as exc:
+        print(f"Playwright error on {url}: {exc}")
+        return [], "failed"
 
-            for i in range(sections.count()):
-                section = sections.nth(i)
-                job_items = section.locator('xpath=.//li[contains(@class,"opening-job")]')
 
-                for j in range(job_items.count()):
-                    job = job_items.nth(j)
+def _load_existing_smartrecruiters_keys(supabase) -> tuple[set[str], set[str]]:
+    """Return (existing_urls, existing_numeric_posting_ids) to match slugged & bare URLs."""
+    rows = fetch_all_rows(
+        lambda: supabase.table(JOBS_TABLE)
+        .select("job_url, scrapes!inner(ats_website!inner(ats_name))")
+        .ilike("scrapes.ats_website.ats_name", "%smartrecruiters%")
+        .order("id")
+    )
+    urls = {r["job_url"] for r in rows if r.get("job_url")}
+    ids = {pid for u in urls if (pid := _extract_posting_id(u))}
+    return urls, ids
 
-                    title = ScraperUtils.safe_text(job.locator('xpath=.//h4[contains(@class,"job-title")]'))
-                    link = ScraperUtils.safe_attr(job.locator('xpath=.//a[contains(@class,"details")]'), "href")
-                    jtype = ScraperUtils.safe_text(job.locator('xpath=.//p[contains(@class,"job-desc")]//span'))
 
-                    if title == "NA" or link == "NA":
-                        continue
+def _insert_jobs(supabase, jobs: list[dict]) -> int:
+    return insert_new_jobs(supabase, jobs)
 
-                    jobs_collected.append(
-                        {
-                            "created_at": datetime.now(timezone.utc).isoformat(),
-                            "updated_at": datetime.now(timezone.utc).isoformat(),
-                            "scrape_id": scrape_uuid,
-                            "title": title,
-                            "job_url": link,
-                            "is_active": True,
-                            "published_date": None,
-                            "job_type": jtype if jtype != "NA" else None,
-                            "department": None,
-                            "original_description": None,
-                        }
-                    )
 
-        except Exception as e:
-            print(f"Error during scraping: {e}")
-            return []
+def run_discovery(supabase) -> int:
+    start = time.time()
+    companies = fetch_all_rows(
+        lambda: supabase.table("ats_website").select("id, ats_name, ats_url").order("id")
+    )
+    sr_companies = [c for c in companies if str(c.get("ats_name") or "").strip().lower() == "smartrecruiters"]
+    print(f"Found {len(sr_companies)} SmartRecruiters companies.")
 
-        return jobs_collected
+    existing_urls, existing_ids = _load_existing_smartrecruiters_keys(supabase)
+    all_scrapes = []
+    api_new = []
+    pw_jobs = []
+    pw_pending = []
+    seen_ids = set()
 
-    def run(self):
-        print("\n--- STAGE 1: DISCOVERY (SYNC) ---")
-        start_time = time.time()
-        companies = self.db.fetch_companies(ats_name="smartrecruiters")
-        print(f"Found {len(companies)} SmartRecruiters companies.")
-
-        all_jobs = []
-        all_scrapes = []
-
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
-
-            for _, row in companies.iterrows():
-                scrape_uuid = str(uuid.uuid4())
-                scrape_record = {
+    for row in sr_companies:
+        ats_url = row.get("ats_url")
+        if not ats_url:
+            continue
+        scrape_uuid = str(uuid.uuid4())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        api_jobs, status = fetch_via_api(ats_url, scrape_uuid)
+        if api_jobs is not None:
+            all_scrapes.append(
+                {
                     "id": scrape_uuid,
                     "ats_website_id": row["id"],
-                    "status": "pending",
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "status": status,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                    "finished_at": now_iso,
                 }
+            )
+            for j in api_jobs:
+                pid = j["posting_id"]
+                if pid in existing_ids or pid in seen_ids:
+                    continue
+                seen_ids.add(pid)
+                api_new.append(j)
+        else:
+            pw_pending.append((row, scrape_uuid, now_iso))
 
-                try:
-                    jobs = self.scrape_site(page, row["ats_url"], scrape_uuid)
-                    scrape_record["status"] = "success"
-                    scrape_record["finished_at"] = datetime.now(timezone.utc).isoformat()
-                    if jobs:
-                        all_jobs.extend(jobs)
-                except Exception as e:
-                    print(f"Failed: {e}")
-                    scrape_record["status"] = "failed"
-                    scrape_record["finished_at"] = datetime.now(timezone.utc).isoformat()
-
-                all_scrapes.append(scrape_record)
-
-            browser.close()
-
-        clean_jobs = [j for j in all_jobs if j["job_url"] and j["job_url"] != "NA"]
-        self.db.save_scrapes(all_scrapes)
-        self.db.save_jobs_deduplicated(clean_jobs)
-        print(f"Stage 1 Runtime: {time.time() - start_time:.2f}s")
-
-
-class SmartRecruitersEnrichment:
-    def __init__(self, db_manager: SupabaseManager, concurrency=10):
-        self.db = db_manager
-        self.concurrency = concurrency
-
-    async def _extract_details(self, page):
-        data = {"original_description": None, "location": None, "job_type": None, "department": None}
-
-        try:
-            await page.wait_for_selector(".c-spl-job-location__place", state="attached", timeout=4000)
-            loc_el = page.locator(".c-spl-job-location__place").first
-            if await loc_el.count() > 0:
-                data["location"] = ScraperUtils.clean_text(await loc_el.inner_text())
-        except:
+    if pw_pending:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(user_agent=USER_AGENT)
+            context.route("**/*", block_non_essential_resources)
+            page = context.new_page()
             try:
-                meta_loc = page.locator('li[itemprop="jobLocation"]').first
-                if await meta_loc.count() > 0:
-                    raw = await meta_loc.inner_text()
-                    data["location"] = ScraperUtils.clean_text(raw.replace("Location", ""))
-            except:
-                pass
-
-        try:
-            desc_parts = []
-
-            for sec_id, title in [
-                ("#st-companyDescription .wysiwyg", "### Company Description"),
-                ("#st-jobDescription .wysiwyg", "### Job Description"),
-                ("#st-qualifications .wysiwyg", "### Qualifications"),
-                ("#st-additionalInformation .wysiwyg", "### Additional Info"),
-            ]:
-                el = page.locator(sec_id)
-                if await el.count() > 0:
-                    text = ScraperUtils.clean_text(await el.inner_text())
-                    if text:
-                        desc_parts.append(f"{title}\n{text}")
-
-            if desc_parts:
-                data["original_description"] = "\n\n".join(desc_parts)
-            else:
-                el_gen = page.locator('[itemprop="description"]')
-                if await el_gen.count() > 0:
-                    data["original_description"] = ScraperUtils.clean_text(await el_gen.inner_text())
-        except:
-            pass
-
-        try:
-            dept_meta = page.locator('meta[itemprop="industry"]').first
-            if await dept_meta.count() > 0:
-                data["department"] = await dept_meta.get_attribute("content")
-
-            type_el = page.locator('[itemprop="employmentType"]').first
-            if await type_el.count() > 0:
-                data["job_type"] = ScraperUtils.clean_text(await type_el.inner_text())
-        except:
-            pass
-
-        return data
-
-    async def _process_job(self, sem, context, job):
-        async with sem:
-            url = job.get("job_url")
-            job_id = job.get("id")
-            if not url:
-                return
-
-            page = await context.new_page()
-            try:
-                await page.goto(url, timeout=45000, wait_until="domcontentloaded")
-
-                scraped = await self._extract_details(page)
-
-                payload = {
-                    "original_description": scraped["original_description"],
-                    "location": scraped["location"] or job.get("location"),
-                    "job_type": scraped["job_type"] or job.get("job_type"),
-                    "department": scraped["department"] or job.get("department"),
-                }
-
-                if payload["original_description"]:
-                    await asyncio.to_thread(self.db.update_job, job_id, payload)
-                else:
-                    print(f"No description found ID {job_id}")
-
-            except Exception as e:
-                print(f"Failed ID {job_id}: {str(e)[:50]}")
+                for row, scrape_uuid, now_iso in pw_pending:
+                    jobs, status = _scrape_site_playwright(page, row["ats_url"], scrape_uuid)
+                    finish_iso = datetime.now(timezone.utc).isoformat()
+                    all_scrapes.append(
+                        {
+                            "id": scrape_uuid,
+                            "ats_website_id": row["id"],
+                            "status": status,
+                            "created_at": now_iso,
+                            "updated_at": finish_iso,
+                            "finished_at": finish_iso,
+                        }
+                    )
+                    for j in jobs:
+                        pid = _extract_posting_id(j["job_url"])
+                        if j["job_url"] in existing_urls or (pid and (pid in existing_ids or pid in seen_ids)):
+                            continue
+                        if pid:
+                            seen_ids.add(pid)
+                        pw_jobs.append(j)
             finally:
-                await page.close()
+                browser.close()
 
-    async def run_async(self):
-        print("\n--- STAGE 2: ENRICHMENT (ASYNC) ---")
-        jobs = self.db.fetch_pending_jobs(ats_filter="SmartRecruiters")
-        if not jobs:
-            print("No jobs pending enrichment.")
-            return
+    if all_scrapes:
+        retry_call(lambda: supabase.table(SCRAPES_TABLE).upsert(all_scrapes).execute())
 
-        print(f"Enriching {len(jobs)} jobs with concurrency {self.concurrency}...")
-        sem = asyncio.Semaphore(self.concurrency)
+    # Enrich new API postings in parallel first so canonical postingUrl and descriptions land in one pass.
+    enriched_api = []
+    if api_new:
+        def _enrich_one(item: dict) -> dict:
+            slug = item.pop("slug")
+            pid = item.pop("posting_id")
+            detail = fetch_posting_detail_api(slug, pid, item.get("location"))
+            if detail:
+                if detail.get("job_url"):
+                    item["job_url"] = detail["job_url"]
+                for key in ("original_description", "location", "job_type", "department", "industry", "published_date"):
+                    if detail.get(key):
+                        item[key] = detail[key]
+            return item
 
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            future_map = {pool.submit(_enrich_one, j): j for j in api_new}
+            for f in as_completed(future_map):
+                orig = future_map[f]
+                try:
+                    rec = f.result()
+                except Exception as exc:
+                    print(f"::warning::SmartRecruiters detail enrich failed for {orig.get('job_url')}: {exc}")
+                    rec = orig
+                    rec.pop("slug", None)
+                    rec.pop("posting_id", None)
+                if rec["job_url"] not in existing_urls:
+                    enriched_api.append(rec)
+
+    new_jobs = enriched_api + pw_jobs
+    print(f"Inserting {len(new_jobs)} new SmartRecruiters jobs.")
+    failed = _insert_jobs(supabase, new_jobs)
+    check_discovery(all_scrapes)
+    print(f"Stage 1 done in {time.time() - start:.1f}s (inserted={len(new_jobs) - failed}, failed={failed})")
+    return failed
+
+
+def fetch_pending_jobs(supabase) -> list[dict]:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=PENDING_DAYS)).isoformat()
+    res = retry_call(
+        lambda: supabase.table(JOBS_TABLE)
+        .select(
+            "id, job_url, location, job_type, department, industry, published_date, "
+            "scrapes!inner(ats_website!inner(ats_name))"
+        )
+        .eq("is_active", True)
+        .is_("original_description", "null")
+        .gte("created_at", cutoff)
+        .ilike("scrapes.ats_website.ats_name", "%smartrecruiters%")
+        .order("id", desc=True)
+        .limit(MAX_PENDING_JOBS)
+        .execute()
+    )
+    return res.data or []
+
+
+async def _extract_details_playwright(page) -> dict:
+    data = {
+        "original_description": None,
+        "location": None,
+        "job_type": None,
+        "department": None,
+        "industry": None,
+        "published_date": None,
+    }
+    posting = extract_jsonld_jobposting(await page.content())
+    if posting:
+        data["published_date"] = parse_posted_date(posting.get("datePosted"))
+        if posting.get("description"):
+            data["original_description"] = html_to_text(posting["description"])
+        emp = posting.get("employmentType")
+        if isinstance(emp, list):
+            emp = emp[0] if emp else None
+        if emp:
+            raw_emp = str(emp)
+            data["job_type"] = normalize_job_type(raw_emp) or raw_emp
+
+    if not data["original_description"]:
+        parts = []
+        for sec_id, heading in (
+            ("#st-companyDescription .wysiwyg", "### Company Description"),
+            ("#st-jobDescription .wysiwyg", "### Job Description"),
+            ("#st-qualifications .wysiwyg", "### Qualifications"),
+            ("#st-additionalInformation .wysiwyg", "### Additional Info"),
+        ):
+            el = page.locator(sec_id).first
+            if await el.count() > 0:
+                text = clean_text(await el.inner_text())
+                if text:
+                    parts.append(f"{heading}\n{text}")
+        if parts:
+            data["original_description"] = "\n\n".join(parts)
+        else:
+            el_gen = page.locator('[itemprop="description"]').first
+            if await el_gen.count() > 0:
+                data["original_description"] = clean_text(await el_gen.inner_text())
+
+    loc_el = page.locator(".c-spl-job-location__place").first
+    if await loc_el.count() > 0:
+        data["location"] = clean_text(await loc_el.inner_text())
+    else:
+        meta_loc = page.locator('li[itemprop="jobLocation"]').first
+        if await meta_loc.count() > 0:
+            data["location"] = clean_text((await meta_loc.inner_text()).replace("Location", ""))
+    if not data["job_type"]:
+        type_el = page.locator('[itemprop="employmentType"]').first
+        if await type_el.count() > 0:
+            raw_jt = clean_text(await type_el.inner_text())
+            data["job_type"] = normalize_job_type(raw_jt) or (raw_jt or None)
+    ind_meta = page.locator('meta[itemprop="industry"]').first
+    if await ind_meta.count() > 0:
+        data["industry"] = clean_text(await ind_meta.get_attribute("content")) or None
+    if not data["published_date"]:
+        date_meta = page.locator('meta[itemprop="datePosted"]').first
+        if await date_meta.count() > 0:
+            data["published_date"] = parse_posted_date(await date_meta.get_attribute("content"))
+    return data
+
+
+async def run_enrichment(supabase):
+    jobs = fetch_pending_jobs(supabase)
+    if not jobs:
+        print("No SmartRecruiters jobs pending enrichment.")
+        return
+    print(f"Enriching {len(jobs)} pending SmartRecruiters jobs...")
+    batch = EnrichmentBatch(supabase, len(jobs))
+
+    def _try_api(job: dict):
+        m = re.search(r"smartrecruiters\.com/([^/?#]+)/([^/?#]+)", job["job_url"], re.IGNORECASE)
+        if not m:
+            return None
+        raw_id = m.group(2)
+        num_m = re.match(r"^(\d+)(?:-|$)", raw_id)
+        return fetch_posting_detail_api(m.group(1), num_m.group(1) if num_m else raw_id, job.get("location"))
+
+    pw_jobs = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        future_map = {pool.submit(_try_api, j): j for j in jobs}
+        for f in as_completed(future_map):
+            job = future_map[f]
+            try:
+                detail = f.result()
+            except Exception as exc:
+                print(f"::warning::SmartRecruiters API detail failed for {job['job_url']}: {exc}")
+                pw_jobs.append(job)
+                continue
+            if detail and detail.get("original_description"):
+                payload = {
+                    "original_description": detail["original_description"],
+                    "location": detail.get("location") or job.get("location"),
+                    "job_type": detail.get("job_type") or job.get("job_type"),
+                    "department": detail.get("department") or job.get("department"),
+                    "industry": detail.get("industry") or job.get("industry"),
+                    "published_date": detail.get("published_date") or job.get("published_date"),
+                }
+                await batch.save(job["id"], payload)
+            else:
+                pw_jobs.append(job)
+
+    if pw_jobs:
+        sem = asyncio.Semaphore(STAGE2_CONCURRENCY)
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
-            context = await browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            )
+            context = await browser.new_context(user_agent=USER_AGENT)
+            await context.route("**/*", block_non_essential_resources_async)
 
-            tasks = [self._process_job(sem, context, job) for job in jobs]
-            await asyncio.gather(*tasks)
+            async def worker(job):
+                async with sem:
+                    page = await context.new_page()
+                    try:
+                        await open_pending_job(page, job["job_url"], timeout=45000)
+                        scraped = await _extract_details_playwright(page)
+                        if not scraped["original_description"]:
+                            return
+                        payload = {
+                            "original_description": scraped["original_description"],
+                            "location": smart_browser_location(job.get("location"), scraped.get("location")),
+                            "job_type": scraped.get("job_type") or job.get("job_type"),
+                            "department": scraped.get("department") or job.get("department"),
+                            "industry": scraped.get("industry") or job.get("industry"),
+                            "published_date": scraped.get("published_date") or job.get("published_date"),
+                        }
+                        await batch.save(job["id"], payload)
+                    finally:
+                        await page.close()
 
-            await browser.close()
+            try:
+                await batch.run_workers(pw_jobs, worker)
+            finally:
+                await browser.close()
 
-        print("Enrichment completed.")
-
-    def run(self):
-        asyncio.run(self.run_async())
+    batch.finish()
 
 
 if __name__ == "__main__":
-    db_manager = SupabaseManager()
-
-    discovery = SmartRecruitersDiscovery(db_manager)
-    discovery.run()
-
-    enrichment = SmartRecruitersEnrichment(db_manager, concurrency=10)
-    enrichment.run()
-
-    export_smartrecruiters_jobs_backup_from_db(db_manager)
+    client = create_supabase_from_env()
+    failures = run_discovery(client)
+    asyncio.run(run_enrichment(client))
+    if failures:
+        raise RuntimeError(f"{failures} SmartRecruiters inserts failed")

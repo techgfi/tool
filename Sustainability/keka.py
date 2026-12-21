@@ -1,359 +1,219 @@
-from playwright.sync_api import sync_playwright, TimeoutError as SyncTimeoutError
+import asyncio
+from pathlib import Path
 import re
-import os
-import time
-from urllib.parse import urljoin, urlparse
-from datetime import datetime, timedelta, timezone
-from supabase import create_client, Client
+import sys
+from urllib.parse import urlparse
+
 from dotenv import load_dotenv
+from playwright.async_api import async_playwright
+from playwright.sync_api import sync_playwright
 
-load_dotenv()
-# --- Supabase Config ---
-SUPABASE_URL = os.environ.get("SUPABASE_URL")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
-
-
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
-
-BATCH_SIZE = 20
-
-JOB_CARD_SELECTOR = (
-    "a.kh-card, "
-    "a.kh-job-card, "
-    "a.card.job-card, "
-    "a[href*='jobdetails']"
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scraper_utils import (
+    USER_AGENT,
+    block_non_essential_resources,
+    block_non_essential_resources_async,
+    clean_text,
+    create_supabase_from_env,
+    fetch_all_rows,
+    is_sustainability_title,
+    load_existing_urls,
+    normalize_job_type,
+    parse_experience_range,
+    parse_posted_date,
+    safe_url,
+    SustainabilityBatch,
 )
 
-SUSTAINABILITY_KEYWORDS = [
-    "Sustainability","Sustainable","ESG","Environmental Social Governance",
-    "CSR","Corporate Social Responsibility","Climate","Climate Change","Carbon",
-    "Decarbonization","Decarbonisation","GHG","Greenhouse","Emissions","Net Zero",
-    "Mitigation","Resilience","Environmental","Environment","Ecology","Ecologist",
-    "Biodiversity","Conservation","Habitat","Restoration","EHS","Environment Health Safety",
-    "HSE","Health Safety Environment","HSSE","Health Safety Security Environment",
-    "Safety","Occupational","Hygiene","Industrial Hygiene","Process Safety",
-    "Water","Wastewater","Stormwater","Hydrology","Hydrogeology","Groundwater",
-    "Renewable","Solar","Wind","Battery","BESS","Battery Energy Storage System",
-    "Energy Transition","Waste","Recycling","Circular","Circular Economy","Reuse","Landfill",
-    "Compliance","Regulatory","Disclosure","Governance","GRI","Global Reporting Initiative",
-    "SASB","Sustainability Accounting Standards Board","TCFD",
-    "Task Force on Climate related Financial Disclosures","CDP","Carbon Disclosure Project",
-    "Remediation","Permitting","Contaminated","Soil","Environmental Impact Assessment",
-    "Due Diligence","Hazard","Hazardous","GIS","Clean Energy","Energy Storage"
-]
+load_dotenv()
 
-_PATTERNS = [re.compile(rf"\b{re.escape(k)}\b", re.IGNORECASE) for k in SUSTAINABILITY_KEYWORDS]
+BATCH_SIZE = 20
+CONCURRENCY = 5
+JOB_CARD_SELECTOR = "a.kh-card, a.kh-job-card, a.card.job-card, a[href*='jobdetails']"
+DESC_SELECTORS = (
+    ".job-description-container",
+    ".job-description",
+    "quill-view-html",
+    "quill-view",
+    ".ql-editor",
+    "div[class*='description']",
+)
 
-def is_sustainability_title(title):
-    return any(p.search(title) for p in _PATTERNS)
 
-def load_existing_job_urls():
-    urls = set()
-    try:
-        response = supabase.table("jobs_sustain").select("job_url").execute()
-        for row in response.data:
-            if row.get("job_url"):
-                urls.add(row["job_url"])
-        print(f"Loaded {len(urls)} existing job URLs from Supabase.")
-    except Exception as e:
-        print(f"Error loading existing jobs: {e}")
-    return urls
+def _looks_like_experience(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return False
+    return bool(
+        re.search(r"\b(?:years?|yrs?|months?|exp|experience|fresher)\b", t, re.IGNORECASE)
+        or re.fullmatch(r"\d+\s*(?:[-–—]|to)\s*\d+\+?", t, re.IGNORECASE)
+        or re.fullmatch(r"\d+\+", t)
+    )
 
-def load_target_urls_from_supabase():
-    targets = []
-    try:
-        response = (
-            supabase.table("companies_sustain")
-            .select("id, company_name, jobs_page_url, ats_detected")
-            .execute()
-        )
-        for row in response.data:
-            ats = row.get("ats_detected", "") or ""
-            if "keka" not in ats.lower():
-                continue
-            url = (row.get("jobs_page_url") or "").strip()
-            company = (row.get("company_name") or "Unknown").strip()
-            company_id = row.get("id")
-            if url:
-                targets.append({"company": company, "url": url, "company_sustain_id": company_id})
-    except Exception as e:
-        print(f"Error loading from Supabase: {e}")
-    return targets
 
-def insert_jobs_to_supabase(jobs: list):
-    if not jobs:
-        return
-    try:
-        supabase.table("jobs_sustain").upsert(jobs, on_conflict="job_url").execute()
-        print(f"  -> Inserted/updated {len(jobs)} jobs into jobs_sustain.")
-    except Exception as e:
-        print(f"  -> Error inserting jobs: {e}")
+async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
+    sem = asyncio.Semaphore(CONCURRENCY)
+    batch = SustainabilityBatch(supabase, BATCH_SIZE)
 
-def clean_text(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip() if text else ""
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        context = await browser.new_context(user_agent=USER_AGENT)
+        await context.route("**/*", block_non_essential_resources_async)
 
-def normalize_posted_date(text: str):
-    if not text:
-        return None
+        async def worker(job: dict):
+            async with sem:
+                page = await context.new_page()
+                try:
+                    await page.goto(job["url"], timeout=30000, wait_until="domcontentloaded")
+                    try:
+                        await page.wait_for_selector(
+                            ".job-description-container, .job-description, quill-view-html", timeout=15000
+                        )
+                    except Exception:
+                        try:
+                            await page.wait_for_selector("span.ki-user-tie, span.ki-location", timeout=5000)
+                            await page.wait_for_timeout(800)
+                        except Exception:
+                            return
 
-    text = text.lower().strip()
-    today = datetime.now(timezone.utc)
+                    async def safe_text(sel: str) -> str:
+                        loc = page.locator(sel).first
+                        return clean_text(await loc.inner_text()) if await loc.count() > 0 else ""
 
-    match = re.search(r"(\d+)\s+day[s]?\s+ago", text)
-    if match:
-        dt = today - timedelta(days=int(match.group(1)))
-        return dt.strftime("%Y-%m-%d")
+                    experience_text = await safe_text("span.ki-user-tie >> xpath=../span[2]")
+                    extracted_location = await safe_text("span.ki-location >> xpath=../span[2]")
+                    enrich_job_type = await safe_text("span.ki-briefcase >> xpath=../span[2]")
+                    department = await safe_text("span.ki-building >> xpath=../span[2]")
 
-    if "yesterday" in text:
-        dt = today - timedelta(days=1)
-        return dt.strftime("%Y-%m-%d")
+                    description = ""
+                    for sel in DESC_SELECTORS:
+                        loc = page.locator(sel).first
+                        if await loc.count() > 0:
+                            # Preserve full prose + bullets instead of keeping only <li> items.
+                            text = clean_text(await loc.inner_text())
+                            if text:
+                                description = text
+                                break
+                    if not description:
+                        return
 
-    if "today" in text or "just now" in text:
-        return today.strftime("%Y-%m-%d")
+                    min_exp, max_exp = parse_experience_range(experience_text)
+                    raw_jt = enrich_job_type or job["job_type"]
+                    await batch.add(
+                        {
+                            "company_sustain_id": job["company_sustain_id"],
+                            "title": job["title"],
+                            "job_url": job["url"],
+                            "location": extracted_location or job["location"] or None,
+                            "department": department or None,
+                            "published_date": job["posted"],
+                            "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
+                            "min_exp": min_exp,
+                            "max_exp": max_exp,
+                            "original_description": description,
+                            "is_active": True,
+                        }
+                    )
+                except Exception as exc:
+                    print(f"  -> Detail failed {job['url']}: {exc}")
+                finally:
+                    await page.close()
 
-    return None
+        try:
+            await asyncio.gather(*(worker(j) for j in discovered))
+        finally:
+            await browser.close()
+    return await batch.finish()
 
-def parse_experience(exp_text: str):
-    if not exp_text:
-        return None, None
-
-    exp_text = exp_text.lower().strip()
-
-    if "fresher" in exp_text or re.fullmatch(r"0\s*(years|yrs)?", exp_text):
-        return 0, 0
-
-    plus_match = re.search(r"(\d+)\s*\+", exp_text)
-    if plus_match:
-        return int(plus_match.group(1)), None
-
-    range_match = re.search(r"(\d+)\s*(?:-|to)\s*(\d+)", exp_text)
-    if range_match:
-        return int(range_match.group(1)), int(range_match.group(2))
-
-    single_match = re.search(r"(\d+)", exp_text)
-    if single_match:
-        val = int(single_match.group(1))
-        return val, val
-
-    return None, None
-
-def wait_for_html_ready_sync(page, timeout=25000):
-    try:
-        page.wait_for_load_state("domcontentloaded", timeout=timeout)
-    except Exception:
-        pass
-    try:
-        page.wait_for_function("() => document.readyState === 'complete'", timeout=timeout)
-    except Exception:
-        pass
-    try:
-        page.wait_for_selector(JOB_CARD_SELECTOR, timeout=timeout)
-    except Exception:
-        pass
-
-def wait_for_html_ready_stage2(page, timeout=25000):
-    try:
-        page.wait_for_load_state("domcontentloaded", timeout=timeout)
-    except Exception:
-        pass
-    try:
-        page.wait_for_function("() => document.readyState === 'complete'", timeout=timeout)
-    except Exception:
-        pass
-    try:
-        page.wait_for_selector(
-            ".job-description-container, .job-description, quill-view-html, span.ki-user-tie, span.ki-location, span.ki-briefcase",
-            timeout=timeout
-        )
-    except Exception:
-        pass
 
 def run():
-    companies_to_scrape = load_target_urls_from_supabase()
-    if not companies_to_scrape:
-        print("No Keka companies found in companies_sustain table.")
+    supabase = create_supabase_from_env()
+    rows = fetch_all_rows(
+        lambda: supabase.table("companies_sustain")
+        .select("id, company_name, jobs_page_url, ats_detected")
+        .order("id")
+    )
+    targets = [
+        {
+            "company": (r.get("company_name") or "Unknown").strip(),
+            "url": (r.get("jobs_page_url") or "").strip(),
+            "company_sustain_id": r["id"],
+        }
+        for r in rows
+        if r.get("jobs_page_url") and "keka" in (r.get("ats_detected") or "").lower()
+    ]
+    if not targets:
+        print("No Keka companies found.")
         return
 
-    print(f"Found {len(companies_to_scrape)} Keka domains to scrape.")
-
-    discovered_jobs = []
+    existing_urls = load_existing_urls(supabase, "jobs_sustain")
     seen_urls = set()
-
-    # NEW: Load already existing job URLs
-    existing_job_urls = load_existing_job_urls()
+    discovered = []
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
-        context = browser.new_context()
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(user_agent=USER_AGENT)
+        context.route("**/*", block_non_essential_resources)
         page = context.new_page()
-
-        print("\n--- PHASE 1: Discovering Jobs ---")
-        for target in companies_to_scrape:
-            company_name = target["company"]
-            base_url = target["url"]
-            company_sustain_id = target["company_sustain_id"]
-            print(f"Scanning {company_name}: {base_url}")
-
-            try:
-                page.goto(base_url, timeout=60000, wait_until="domcontentloaded")
-                wait_for_html_ready_sync(page, timeout=25000)
-            except SyncTimeoutError:
-                print(f"  -> Timeout reaching: {base_url}")
-                continue
-            except Exception as e:
-                print(f"  -> Connection error: {e}")
-                continue
-
-            job_cards = page.query_selector_all(JOB_CARD_SELECTOR)
-            if not job_cards:
-                print(f"  -> No job cards found.")
-                continue
-
-            for card in job_cards:
-                def safe_text(selector):
-                    el = card.query_selector(selector)
-                    return clean_text(el.inner_text()) if el else ""
-
-                raw_url = card.get_attribute("href") or ""
-                if raw_url and not raw_url.startswith("http"):
-                    parsed_base = urlparse(base_url)
-                    domain = f"{parsed_base.scheme}://{parsed_base.netloc}"
-
-                    match = re.search(r"jobdetails/([A-Za-z0-9\-]+)", raw_url)
-                    if match:
-                        job_id = match.group(1)
-                        job_url = f"{domain}/careers/jobdetails/{job_id}"
-                    else:
-                        job_url = urljoin(base_url, raw_url)
-                else:
-                    job_url = raw_url
-
-                if not job_url or job_url in seen_urls or job_url in existing_job_urls:
-                    continue
-
-                title = safe_text("h4.kh-job-title, h3.job-title")
-
-                if not title or not is_sustainability_title(title):
-                    continue
-
-                seen_urls.add(job_url)
-
-                posted_raw = safe_text("small, span.text-secondary")
-                job_type = safe_text(".job-type, .type")
-
-                location = ""
+        try:
+            for target in targets:
                 try:
-                    loc_element = card.query_selector("span.font-large")
-                    if loc_element:
-                        location = clean_text(loc_element.inner_text())
-                except Exception:
-                    pass
-
-                discovered_jobs.append({
-                    "company_name": company_name,
-                    "company_sustain_id": company_sustain_id,
-                    "title": title,
-                    "url": job_url,
-                    "location": location,
-                    "job_type": job_type,
-                    "posted": normalize_posted_date(posted_raw),
-                })
-
-        print(f"\nPhase 1 Complete: Found {len(discovered_jobs)} sustainability jobs.")
-
-        print("\n--- PHASE 2: Fetching Job Details ---")
-        batch = []
-
-        for index, job in enumerate(discovered_jobs):
-            job_url = job["url"]
-            print(f"Scraping [{index + 1}/{len(discovered_jobs)}]: {job['title']} at {job['company_name']}")
-
-            try:
-                page.goto(job_url, timeout=60000, wait_until="domcontentloaded")
-                wait_for_html_ready_stage2(page, timeout=25000)
-                page.wait_for_timeout(800)
-
-                def page_safe_text(selector):
+                    page.goto(target["url"], timeout=30000, wait_until="domcontentloaded")
                     try:
-                        loc = page.locator(selector)
-                        if loc.count() == 0:
-                            return ""
-                        return clean_text(loc.first.inner_text())
+                        page.wait_for_selector(JOB_CARD_SELECTOR, timeout=15000)
                     except Exception:
-                        return ""
+                        continue
+                    for card in page.query_selector_all(JOB_CARD_SELECTOR):
+                        try:
+                            raw_url = card.get_attribute("href")
+                            job_url = safe_url(page.url, raw_url)
+                            if raw_url and not str(raw_url).startswith("http") and job_url:
+                                m = re.search(r"jobdetails/([A-Za-z0-9-]+)", str(raw_url))
+                                if m:
+                                    parsed = urlparse(page.url)
+                                    job_url = f"{parsed.scheme}://{parsed.netloc}/careers/jobdetails/{m.group(1)}"
+                            if not job_url or job_url in seen_urls or job_url in existing_urls:
+                                continue
 
-                experience_text = page_safe_text("span.ki-user-tie >> xpath=../span[2]")
-                extracted_location = page_safe_text("span.ki-location >> xpath=../span[2]")
-                enrich_job_type = page_safe_text("span.ki-briefcase >> xpath=../span[2]")
+                            title_el = card.query_selector("h4.kh-job-title, h3.job-title")
+                            title = clean_text(title_el.inner_text()) if title_el else ""
+                            if not title or not is_sustainability_title(title):
+                                continue
+                            seen_urls.add(job_url)
 
-                description = ""
-                try:
-                    desc_selectors = [
-                        ".job-description-container",
-                        ".job-description",
-                        "quill-view-html",
-                        "quill-view",
-                        ".ql-editor",
-                        "div[class*='description']"
-                    ]
-                    for sel in desc_selectors:
-                        container = page.locator(sel)
-                        if container.count() > 0:
-                            li_texts = container.first.locator("li").all_inner_texts()
-                            if li_texts:
-                                description = " | ".join(clean_text(t) for t in li_texts if t.strip())
-                            else:
-                                description = clean_text(container.first.inner_text())
-                            if description:
-                                break
-                except Exception:
-                    pass
+                            posted_el = card.query_selector("small, span.text-secondary")
+                            type_el = card.query_selector(".job-type, .type")
+                            location = ""
+                            for loc_el in card.query_selector_all("span.font-large"):
+                                raw_loc = clean_text(loc_el.inner_text())
+                                if raw_loc and not _looks_like_experience(raw_loc):
+                                    location = raw_loc
+                                    break
 
-                min_exp, max_exp = parse_experience(experience_text)
+                            discovered.append(
+                                {
+                                    "company_sustain_id": target["company_sustain_id"],
+                                    "title": title,
+                                    "url": job_url,
+                                    "location": location,
+                                    "job_type": clean_text(type_el.inner_text()) if type_el else "",
+                                    "posted": parse_posted_date(clean_text(posted_el.inner_text()) if posted_el else ""),
+                                }
+                            )
+                        except Exception:
+                            continue
+                except Exception as exc:
+                    print(f"  -> Error on {target['company']}: {exc}")
+        finally:
+            browser.close()
 
-                final_location = job["location"] or extracted_location or None
-                final_job_type = job["job_type"] or enrich_job_type or None
+    print(f"Phase 1: discovered {len(discovered)} sustainability jobs.")
+    saved, failed = asyncio.run(_fetch_details(supabase, discovered)) if discovered else (0, 0)
+    print(f"Keka done (saved={saved}, failed={failed}).")
+    if failed:
+        raise RuntimeError(f"{failed} Keka upserts failed")
 
-                batch.append({
-                    "company_sustain_id": job["company_sustain_id"],
-                    "title": job["title"],
-                    "job_url": job_url,
-                    "location": final_location,
-                    "published_date": job["posted"],
-                    "job_type": final_job_type,
-                    "min_exp": min_exp,
-                    "max_exp": max_exp,
-                    "original_description": description or None,
-                    "is_active": True,
-                })
-
-            except Exception as e:
-                print(f"  -> Failed fetching details: {e}")
-                batch.append({
-                    "company_sustain_id": job["company_sustain_id"],
-                    "title": job["title"],
-                    "job_url": job_url,
-                    "location": job["location"] or None,
-                    "published_date": job["posted"],
-                    "job_type": job["job_type"] or None,
-                    "min_exp": None,
-                    "max_exp": None,
-                    "original_description": None,
-                    "is_active": True,
-                })
-
-            if len(batch) >= BATCH_SIZE:
-                insert_jobs_to_supabase(batch)
-                batch = []
-
-        if batch:
-            insert_jobs_to_supabase(batch)
-
-        browser.close()
-
-    print("\nDone! All jobs inserted into jobs_sustain table.")
 
 if __name__ == "__main__":
-    start_time = time.time()
     run()
-    print(f"Total Runtime: {time.time() - start_time:.2f}s")

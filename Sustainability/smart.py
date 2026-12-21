@@ -1,273 +1,399 @@
-from playwright.sync_api import sync_playwright
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 import re
-import os
+import sys
+import threading
 import time
-from urllib.parse import urljoin
-from supabase import create_client, Client
+from urllib.parse import urlparse
+
 from dotenv import load_dotenv
+from playwright.sync_api import sync_playwright
+import requests
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scraper_utils import (
+    USER_AGENT,
+    block_non_essential_resources,
+    clean_text,
+    create_supabase_from_env,
+    extract_jsonld_jobposting,
+    fetch_all_rows,
+    html_to_text,
+    is_sustainability_title,
+    load_existing_urls,
+    normalize_job_type,
+    parse_posted_date,
+    safe_url,
+    smart_browser_location,
+    smart_location,
+    upsert_jobs_batched,
+)
 
 load_dotenv()
-# --- Supabase Config ---
-SUPABASE_URL = os.environ.get("SUPABASE_URL")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
-
-
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 BATCH_SIZE = 20
+API_LIMIT = 100
+MAX_API_PAGES = 50
+MAX_LOAD_MORE = 50
+_POSTING_ID_RE = re.compile(r"smartrecruiters\.com/[^/?#]+/(\d+)", re.IGNORECASE)
+_THREAD_LOCAL = threading.local()
 
-SUSTAINABILITY_KEYWORDS = [
-    "Sustainability","Sustainable","ESG","Environmental Social Governance",
-    "CSR","Corporate Social Responsibility","Climate","Climate Change","Carbon",
-    "Decarbonization","Decarbonisation","GHG","Greenhouse","Emissions","Net Zero",
-    "Mitigation","Resilience","Environmental","Environment","Ecology","Ecologist",
-    "Biodiversity","Conservation","Habitat","Restoration","EHS","Environment Health Safety",
-    "HSE","Health Safety Environment","HSSE","Health Safety Security Environment",
-    "Safety","Occupational","Hygiene","Industrial Hygiene","Process Safety",
-    "Water","Wastewater","Stormwater","Hydrology","Hydrogeology","Groundwater",
-    "Renewable","Solar","Wind","Battery","BESS","Battery Energy Storage System",
-    "Energy Transition","Waste","Recycling","Circular","Circular Economy","Reuse","Landfill",
-    "Compliance","Regulatory","Disclosure","Governance","GRI","Global Reporting Initiative",
-    "SASB","Sustainability Accounting Standards Board","TCFD",
-    "Task Force on Climate related Financial Disclosures","CDP","Carbon Disclosure Project",
-    "Remediation","Permitting","Contaminated","Soil","Environmental Impact Assessment",
-    "Due Diligence","Hazard","Hazardous","GIS","Clean Energy","Energy Storage"
-]
 
-_PATTERNS = [re.compile(rf"\b{re.escape(k)}\b", re.IGNORECASE) for k in SUSTAINABILITY_KEYWORDS]
+def _label(obj) -> str:
+    return clean_text(obj.get("label")) if isinstance(obj, dict) else ""
 
-def is_sustainability_title(title):
-    return any(p.search(title) for p in _PATTERNS)
 
-def load_existing_job_urls():
-    urls = set()
-    try:
-        response = supabase.table("jobs_sustain").select("job_url").execute()
-        for row in response.data:
-            if row.get("job_url"):
-                urls.add(row["job_url"])
-        print(f"Loaded {len(urls)} existing job URLs from Supabase.")
-    except Exception as e:
-        print(f"Error loading existing jobs: {e}")
-    return urls
+def _extract_slug(url: str) -> str | None:
+    parsed = urlparse((url or "").strip())
+    if "smartrecruiters.com" not in parsed.netloc.lower():
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    return parts[0] if parts else None
 
-def load_target_urls_from_supabase():
-    targets = []
-    try:
-        response = (
-            supabase.table("companies_sustain")
-            .select("id, company_name, jobs_page_url, ats_detected")
-            .execute()
+
+def _extract_posting_id(url: str) -> str | None:
+    m = _POSTING_ID_RE.search(url or "")
+    return m.group(1) if m else None
+
+
+def _thread_session() -> requests.Session:
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        session.headers.update({"User-Agent": USER_AGENT})
+        _THREAD_LOCAL.session = session
+    return session
+
+
+def _get_json(url: str, retries: int = 3) -> dict | None:
+    session = _thread_session()
+    for attempt in range(retries):
+        try:
+            resp = session.get(url, timeout=20)
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, dict) else None
+            if resp.status_code not in (429, 500, 502, 503, 504):
+                return None
+        except Exception:
+            pass
+        if attempt < retries - 1:
+            time.sleep(2**attempt)
+    return None
+
+
+def _format_job_ad(job_ad: dict | None) -> str | None:
+    if not isinstance(job_ad, dict):
+        return None
+    sections = job_ad.get("sections") if isinstance(job_ad.get("sections"), dict) else job_ad
+    parts = []
+    for key, heading in (
+        ("companyDescription", "### Company Description"),
+        ("jobDescription", "### Job Description"),
+        ("qualifications", "### Qualifications"),
+        ("additionalInformation", "### Additional Info"),
+    ):
+        sec = sections.get(key)
+        raw_html = sec.get("text") if isinstance(sec, dict) else sec
+        text = html_to_text(raw_html)
+        if text:
+            parts.append(f"{heading}\n{text}")
+    return "\n\n".join(parts) or None
+
+
+def _foreign_location(loc):
+    country = str(loc.get("country") or "").strip().lower() if isinstance(loc, dict) else ""
+    return bool(country and country not in {"in", "ind", "india"})
+
+
+class ForeignPosting(Exception):
+    """Skip this posting even when the browser fallback has no country."""
+
+
+def _discover_api(target: dict, existing_urls: set[str], existing_ids: set[str], seen_ids: set[str]) -> list[dict] | None:
+    slug = _extract_slug(target["url"])
+    if not slug:
+        return None
+    discovered = []
+    page_seen_ids = set()
+    offset = 0
+    for _ in range(MAX_API_PAGES):
+        payload = _get_json(
+            f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit={API_LIMIT}&offset={offset}"
         )
-        for row in response.data:
-            ats = row.get("ats_detected", "") or ""
-            if "smartrecruiters" not in ats.lower():
+        if payload is None or not isinstance(payload.get("content"), list):
+            if offset == 0:
+                return None
+            print(f"::warning::SmartRecruiters API truncated for {slug} at offset {offset}")
+            return discovered
+        content = payload["content"]
+        if not content:
+            break
+
+        added = 0
+        for item in content:
+            posting_id = str(item.get("id") or "").strip()
+            title = clean_text(item.get("name"))
+            if not posting_id or not title or posting_id in page_seen_ids:
                 continue
-            url = (row.get("jobs_page_url") or "").strip()
-            company = (row.get("company_name") or "Unknown").strip()
-            company_id = row.get("id")
-            if url:
-                targets.append({"company": company, "url": url, "company_sustain_id": company_id})
-    except Exception as e:
-        print(f"Error loading from Supabase: {e}")
-    return targets
+            page_seen_ids.add(posting_id)
+            added += 1
+            if _foreign_location(item.get("location")) or not is_sustainability_title(title):
+                continue
+            if posting_id in existing_ids or posting_id in seen_ids:
+                continue
+            seen_ids.add(posting_id)
+            raw_jt = _label(item.get("typeOfEmployment"))
+            discovered.append(
+                {
+                    "company_sustain_id": target["company_sustain_id"],
+                    "title": title,
+                    "job_url": f"https://jobs.smartrecruiters.com/{slug}/{posting_id}",
+                    "slug": slug,
+                    "posting_id": posting_id,
+                    "location": smart_location(item.get("location")),
+                    "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
+                    "department": _label(item.get("department")) or None,
+                    "published_date": parse_posted_date(item.get("releasedDate")),
+                }
+            )
+        if added == 0:
+            break
+        offset += len(content)
+        total = payload.get("totalFound")
+        if isinstance(total, int) and offset >= total:
+            break
+    return discovered
 
-def insert_jobs_to_supabase(jobs: list):
-    if not jobs:
-        return
-    try:
-        supabase.table("jobs_sustain").upsert(jobs, on_conflict="job_url").execute()
-        print(f"  -> Inserted/updated {len(jobs)} jobs into jobs_sustain.")
-    except Exception as e:
-        print(f"  -> Error inserting jobs: {e}")
 
-def clean(text):
-    return " ".join(str(text).split()) if text else ""
+def _fetch_detail_api(job: dict) -> dict | None:
+    data = _get_json(f"https://api.smartrecruiters.com/v1/companies/{job['slug']}/postings/{job['posting_id']}")
+    if not data:
+        print(f"::warning::SmartRecruiters detail API failed for {job['job_url']}")
+        return None
+    if _foreign_location(data.get("location")):
+        raise ForeignPosting
+    description = _format_job_ad(data.get("jobAd"))
+    if not description:
+        print(f"::warning::SmartRecruiters detail API missing description for {job['job_url']}")
+        return None
+    canonical_url = safe_url("", data.get("postingUrl")) or job["job_url"]
+    raw_jt = _label(data.get("typeOfEmployment"))
+    return {
+        "company_sustain_id": job["company_sustain_id"],
+        "title": job["title"],
+        "job_url": canonical_url,
+        "location": smart_location(data.get("location"), job["location"]),
+        "job_type": normalize_job_type(raw_jt) or (raw_jt or job["job_type"]),
+        "department": _label(data.get("department")) or job["department"],
+        "published_date": parse_posted_date(data.get("releasedDate")) or job["published_date"],
+        "original_description": description,
+        "is_active": True,
+    }
 
-def run():
-    companies_to_scrape = load_target_urls_from_supabase()
-    if not companies_to_scrape:
-        print("No SmartRecruiters companies found in companies_sustain table.")
-        return
 
-    print(f"Found {len(companies_to_scrape)} SmartRecruiters domains to scrape.")
-
-    discovered_jobs = []
-    seen_urls = set()
-
-    # NEW: Load already existing job URLs
-    existing_job_urls = load_existing_job_urls()
-
+def _scrape_pw_fallback(
+    supabase, targets: list[dict], existing_urls: set[str], existing_ids: set[str],
+    seen_ids: set[str], pending_details: list[dict],
+) -> tuple[int, int]:
+    saved_total = 0
+    failed_total = 0
+    discovered = list(pending_details)
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context()
-
-        print("\n--- PHASE 1: Discovering Jobs ---")
-        for target in companies_to_scrape:
-            company_name = target["company"]
-            base_url = target["url"]
-            company_sustain_id = target["company_sustain_id"]
-            print(f"Checking {company_name} at {base_url}")
-
-            page = context.new_page()
-
-            try:
-                page.goto(base_url, timeout=60000, wait_until="domcontentloaded")
-                # page.wait_for_load_state("networkidle")
-
+        context = browser.new_context(user_agent=USER_AGENT)
+        context.route("**/*", block_non_essential_resources)
+        page = context.new_page()
+        try:
+            for target in targets:
                 try:
-                    page.wait_for_selector('xpath=//div[contains(@class,"openings-body")]', timeout=10000)
-                except Exception:
-                    print("  -> No job list found or timeout.")
-                    continue
-
-                sections = page.locator('xpath=//section[contains(@class,"openings-section")]')
-
-                for i in range(sections.count()):
-                    section = sections.nth(i)
-                    job_items = section.locator('xpath=.//li[contains(@class,"opening-job")]')
-
-                    for j in range(job_items.count()):
-                        job = job_items.nth(j)
-
+                    page.goto(target["url"], timeout=45000, wait_until="domcontentloaded")
+                    try:
+                        page.wait_for_selector("div.openings-body", timeout=15000)
+                    except Exception:
+                        continue
+                    for _ in range(MAX_LOAD_MORE):
+                        more = page.locator("a.js-more, button.js-more, button:has-text('Show more')").first
+                        if more.count() == 0 or not more.is_visible() or not more.is_enabled():
+                            break
+                        before = page.locator("li.opening-job").count()
                         try:
-                            title_el = job.locator('xpath=.//h4[contains(@class,"job-title")]')
-                            title = title_el.inner_text().strip() if title_el.count() else ""
+                            more.click(timeout=5000)
+                            page.wait_for_timeout(1500)
                         except Exception:
+                            break
+                        if page.locator("li.opening-job").count() <= before:
+                            break
+                    items = page.locator("li.opening-job")
+                    for i in range(items.count()):
+                        job = items.nth(i)
+                        title_el = job.locator("h4.job-title").first
+                        link_el = job.locator("a.details").first
+                        if title_el.count() == 0 or link_el.count() == 0:
                             continue
-
-                        if not is_sustainability_title(title):
+                        title = clean_text(title_el.inner_text())
+                        if not title or not is_sustainability_title(title):
                             continue
-
-                        try:
-                            link_el = job.locator('xpath=.//a[contains(@class,"details")]')
-                            link = link_el.get_attribute("href") if link_el.count() else ""
-                            job_url = urljoin(base_url, link)
-                        except Exception:
+                        job_url = safe_url(page.url, link_el.get_attribute("href"))
+                        if not job_url or job_url in existing_urls:
                             continue
-
-                        if not job_url or job_url in seen_urls or job_url in existing_job_urls:
+                        pid = _extract_posting_id(job_url)
+                        if pid and (pid in existing_ids or pid in seen_ids):
                             continue
+                        if pid:
+                            seen_ids.add(pid)
+                        discovered.append({"company_sustain_id": target["company_sustain_id"], "title": title, "job_url": job_url})
+                except Exception as exc:
+                    print(f"  -> Playwright fallback error on {target['company']}: {exc}")
 
-                        seen_urls.add(job_url)
-
-                        discovered_jobs.append({
-                            "company_name": company_name,
-                            "company_sustain_id": company_sustain_id,
-                            "title": title,
-                            "url": job_url,
-                        })
-
-            except Exception as e:
-                print(f"  -> Error on {company_name}: {e}")
-            finally:
-                page.close()
-
-        print(f"\nPhase 1 Complete: Found {len(discovered_jobs)} sustainability jobs.")
-
-        print("\n--- PHASE 2: Fetching Job Details ---")
-        batch = []
-
-        for index, job in enumerate(discovered_jobs):
-            job_url = job["url"]
-            print(f"Scraping [{index + 1}/{len(discovered_jobs)}]: {job['title']} at {job['company_name']}")
-
-            page = context.new_page()
-
-            try:
-                page.goto(job_url, timeout=60000)
-                page.wait_for_load_state("domcontentloaded")
-
-                # Extract Location
-                location = None
+            batch = []
+            for job in discovered:
                 try:
+                    response = page.goto(job["job_url"], timeout=45000, wait_until="domcontentloaded")
+                    if response is None or response.status >= 400:
+                        raise RuntimeError("Detail page unavailable")
+                    posting = extract_jsonld_jobposting(page.content())
+                    description = html_to_text(posting.get("description")) if posting else ""
+                    if not description:
+                        parts = []
+                        for sec_id, heading in (
+                            ("#st-companyDescription .wysiwyg", "### Company Description"),
+                            ("#st-jobDescription .wysiwyg", "### Job Description"),
+                            ("#st-qualifications .wysiwyg", "### Qualifications"),
+                            ("#st-additionalInformation .wysiwyg", "### Additional Info"),
+                        ):
+                            el = page.locator(sec_id).first
+                            if el.count() > 0:
+                                txt = clean_text(el.inner_text())
+                                if txt:
+                                    parts.append(f"{heading}\n{txt}")
+                        description = "\n\n".join(parts)
+                    if not description:
+                        el = page.locator('[itemprop="description"]').first
+                        if el.count() > 0:
+                            description = clean_text(el.inner_text())
+                    if not description:
+                        raise ValueError("No description on detail page")
+
                     loc_el = page.locator(".c-spl-job-location__place").first
-                    if loc_el.count():
-                        location = clean(loc_el.inner_text()) or None
-                    else:
+                    location = clean_text(loc_el.inner_text()) if loc_el.count() > 0 else ""
+                    if not location:
                         meta_loc = page.locator('li[itemprop="jobLocation"]').first
-                        if meta_loc.count():
-                            location = clean(meta_loc.inner_text().replace("Location", "")) or None
-                except Exception:
-                    pass
-
-                # Extract Description
-                description = None
-                try:
-                    desc_parts = []
-                    for sec_id, sec_title in [
-                        ("#st-companyDescription .wysiwyg", "### Company Description"),
-                        ("#st-jobDescription .wysiwyg", "### Job Description"),
-                        ("#st-qualifications .wysiwyg", "### Qualifications"),
-                        ("#st-additionalInformation .wysiwyg", "### Additional Info"),
-                    ]:
-                        el = page.locator(sec_id)
-                        if el.count():
-                            text = clean(el.inner_text())
-                            if text:
-                                desc_parts.append(f"{sec_title}\n{text}")
-
-                    if desc_parts:
-                        description = "\n\n".join(desc_parts)
-                    else:
-                        el_gen = page.locator('[itemprop="description"]')
-                        if el_gen.count():
-                            description = clean(el_gen.inner_text()) or None
-                except Exception:
-                    pass
-
-                # Extract Job Type & Department
-                job_type = None
-                department = None
-                try:
+                        if meta_loc.count() > 0:
+                            location = clean_text(meta_loc.inner_text().replace("Location", ""))
                     type_el = page.locator('[itemprop="employmentType"]').first
-                    if type_el.count():
-                        job_type = clean(type_el.inner_text()) or None
-
+                    raw_jt = clean_text(type_el.inner_text()) if type_el.count() > 0 else ""
                     dept_meta = page.locator('meta[itemprop="industry"]').first
-                    if dept_meta.count():
-                        department = dept_meta.get_attribute("content") or None
-                except Exception:
-                    pass
+                    date_meta = page.locator('meta[itemprop="datePosted"]').first
+                    published = parse_posted_date(posting.get("datePosted")) if posting else None
+                    if not published and date_meta.count() > 0:
+                        published = parse_posted_date(date_meta.get_attribute("content"))
+                    batch.append(
+                        {
+                            "company_sustain_id": job["company_sustain_id"],
+                            "title": job["title"],
+                            "job_url": job["job_url"],
+                            "location": smart_browser_location(job.get("location"), location),
+                            "job_type": normalize_job_type(raw_jt) or raw_jt or job.get("job_type"),
+                            "department": (clean_text(dept_meta.get_attribute("content")) if dept_meta.count() else "") or job.get("department"),
+                            "published_date": published or job.get("published_date"),
+                            "original_description": description,
+                            "is_active": True,
+                        }
+                    )
+                except Exception as exc:
+                    print(f"::warning::SmartRecruiters detail failed for {job['job_url']} ({type(exc).__name__})")
+                    continue
+                if len(batch) >= BATCH_SIZE:
+                    s, f = upsert_jobs_batched(supabase, "jobs_sustain", batch, batch_size=BATCH_SIZE)
+                    saved_total += s
+                    failed_total += f
+                    batch.clear()
+            if batch:
+                s, f = upsert_jobs_batched(supabase, "jobs_sustain", batch, batch_size=BATCH_SIZE)
+                saved_total += s
+                failed_total += f
+        finally:
+            browser.close()
+    return saved_total, failed_total
 
-                batch.append({
-                    "company_sustain_id": job["company_sustain_id"],
-                    "title": job["title"],
-                    "job_url": job_url,
-                    "location": location,
-                    "job_type": job_type,
-                    "department": department,
-                    "original_description": description,
-                    "is_active": True,
-                })
 
-            except Exception as e:
-                print(f"  -> Skipping URL due to error: {e}")
-                batch.append({
-                    "company_sustain_id": job["company_sustain_id"],
-                    "title": job["title"],
-                    "job_url": job_url,
-                    "location": None,
-                    "job_type": None,
-                    "department": None,
-                    "original_description": "FAILED_TO_LOAD",
-                    "is_active": True,
-                })
+def run():
+    supabase = create_supabase_from_env()
+    rows = fetch_all_rows(
+        lambda: supabase.table("companies_sustain")
+        .select("id, company_name, jobs_page_url, ats_detected")
+        .order("id")
+    )
+    targets = [
+        {
+            "company": (r.get("company_name") or "Unknown").strip(),
+            "url": (r.get("jobs_page_url") or "").strip(),
+            "company_sustain_id": r["id"],
+        }
+        for r in rows
+        if r.get("jobs_page_url") and "smartrecruiters" in (r.get("ats_detected") or "").lower()
+    ]
+    if not targets:
+        print("No SmartRecruiters companies found.")
+        return
 
-            finally:
-                time.sleep(1)
-                page.close()
+    existing_urls = load_existing_urls(supabase, "jobs_sustain")
+    existing_ids = {pid for u in existing_urls if (pid := _extract_posting_id(u))}
+    seen_ids = set()
+    api_discovered = []
+    pw_targets = []
+    pending_details = []
+    for target in targets:
+        found = _discover_api(target, existing_urls, existing_ids, seen_ids)
+        if found is None:
+            pw_targets.append(target)
+        else:
+            api_discovered.extend(found)
 
-            if len(batch) >= BATCH_SIZE:
-                insert_jobs_to_supabase(batch)
-                batch = []
-
+    saved_total = 0
+    failed_total = 0
+    if api_discovered:
+        batch = []
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            future_map = {pool.submit(_fetch_detail_api, j): j for j in api_discovered}
+            for f in as_completed(future_map):
+                job = future_map[f]
+                try:
+                    rec = f.result()
+                except ForeignPosting:
+                    continue
+                except Exception as exc:
+                    print(f"::warning::SmartRecruiters detail worker failed for {job['job_url']}: {exc}")
+                    rec = None
+                if not rec:
+                    if job["job_url"] not in existing_urls:
+                        pending_details.append(job)
+                    continue
+                if rec["job_url"] in existing_urls:
+                    continue
+                batch.append(rec)
+                if len(batch) >= BATCH_SIZE:
+                    s, fl = upsert_jobs_batched(supabase, "jobs_sustain", batch, batch_size=BATCH_SIZE)
+                    saved_total += s
+                    failed_total += fl
+                    batch.clear()
         if batch:
-            insert_jobs_to_supabase(batch)
+            s, fl = upsert_jobs_batched(supabase, "jobs_sustain", batch, batch_size=BATCH_SIZE)
+            saved_total += s
+            failed_total += fl
+    if pw_targets or pending_details:
+        s, fl = _scrape_pw_fallback(supabase, pw_targets, existing_urls, existing_ids, seen_ids, pending_details)
+        saved_total += s
+        failed_total += fl
 
-        browser.close()
+    print(f"SmartRecruiters done (saved={saved_total}, failed={failed_total}).")
+    if pending_details and not saved_total and not failed_total:
+        raise RuntimeError("No SmartRecruiters descriptions recovered after API failures")
+    if failed_total:
+        raise RuntimeError(f"{failed_total} SmartRecruiters upserts failed")
 
-    print("\nDone! All jobs inserted into jobs_sustain table.")
 
 if __name__ == "__main__":
     run()
