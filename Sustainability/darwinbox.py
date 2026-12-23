@@ -66,7 +66,7 @@ async def _log_detail_skip(page, url: str, skips: Counter, default_reason: str):
         if reason == "timeout":
             reason = default_reason
     skips[reason] += 1
-    print(f"::warning::Detail skipped ({reason}, url={url}, final={page.url}, title={title!r})")
+    print(f"::warning::Detail skipped ({reason}, url={url}, final={page.url.split('?')[0]}, title={title!r})")
 
 
 async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
@@ -76,11 +76,12 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(user_agent=USER_AGENT)
-        await context.route("**/*", block_non_essential_resources_async)
 
         async def worker(job: dict):
             async with sem:
+                # Keep tenant cookies and local storage separate across concurrent jobs.
+                context = await browser.new_context(user_agent=USER_AGENT)
+                await context.route("**/*", block_non_essential_resources_async)
                 page = await context.new_page()
                 try:
                     response = await page.goto(job["url"], timeout=35000, wait_until="domcontentloaded")
@@ -177,7 +178,7 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
                     skips["detail_error"] += 1
                     print(f"::warning::Detail failed {job['url']}: {exc}")
                 finally:
-                    await page.close()
+                    await context.close()
 
         try:
             await asyncio.gather(*(worker(j) for j in discovered))
@@ -216,11 +217,11 @@ def run():
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context(viewport={"width": 1920, "height": 1080}, user_agent=USER_AGENT)
-        context.route("**/*", block_non_essential_resources)
-        page = context.new_page()
         try:
             for target in targets:
+                context = browser.new_context(viewport={"width": 1920, "height": 1080}, user_agent=USER_AGENT)
+                context.route("**/*", block_non_essential_resources)
+                page = context.new_page()
                 try:
                     for attempt in range(2):
                         try:
@@ -249,12 +250,12 @@ def run():
                         reason, title = inspect_page_issue(page, board=True)
                         if reason == "empty":
                             counts["empty"] += 1
-                            print(f"[discovery] {target['company']} empty (final={page.url}, title={title!r})")
+                            print(f"[discovery] {target['company']} empty (final={page.url.split('?')[0]}, title={title!r})")
                         else:
                             counts["failed"] += 1
                             print(
                                 f"::warning::[discovery] {target['company']} failed "
-                                f"({reason}, url={target['url']}, final={page.url}, title={title!r})"
+                                f"({reason}, url={target['url']}, final={page.url.split('?')[0]}, title={title!r})"
                             )
                         continue
                     counts["success"] += 1
@@ -337,6 +338,8 @@ def run():
                 except Exception as exc:
                     counts["failed"] += 1
                     print(f"::warning::[discovery] {target['company']} error ({target['url']}): {exc}")
+                finally:
+                    context.close()
         finally:
             browser.close()
 
