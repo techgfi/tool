@@ -594,6 +594,122 @@ _CLOSED_HEADING = re.compile(
     r"(?:(?:has been|is|has) )?(?:closed|filled|expired|removed))[.!]?",
     re.I,
 )
+_CHALLENGE_RE = re.compile(
+    r"\b(?:just a moment|verify you are human|attention required|"
+    r"checking your browser|security check|access denied|bot verification|captcha)\b",
+    re.I,
+)
+_EMPTY_BOARD_RE = re.compile(
+    r"\b(?:0\s+open\s+(?:jobs?|positions?|openings?|vacancies)|"
+    r"no\s+(?:open\s+)?(?:jobs?|positions?|openings?|vacancies)\s+"
+    r"(?:found|available|right now|at this time|at the moment))\b",
+    re.I,
+)
+CHALLENGE_SELECTOR = (
+    'iframe[src*="challenges.cloudflare.com"]:visible, '
+    ".cf-turnstile:visible, #challenge-form:visible"
+)
+
+
+def classify_page_issue(
+    url: str,
+    title: str = "",
+    headings=(),
+    body_text: str = "",
+    *,
+    challenge_visible: bool = False,
+    board: bool = False,
+) -> str:
+    """Classify why a rendered page lacked expected job selectors."""
+    if challenge_visible or _CHALLENGE_RE.search(title or "") or any(_CHALLENGE_RE.search(h or "") for h in headings):
+        return "challenge"
+    if re.search(r"/(?:login|signin|sign-in)(?:/|$)", (urlparse(url or "").path or "").lower()):
+        return "login_redirect"
+    if board and _EMPTY_BOARD_RE.search(body_text or ""):
+        return "empty"
+    return "timeout"
+
+
+async def has_closed_heading(page) -> bool:
+    headings = await page.locator("h1:visible, h2:visible, [role=alert]:visible").all_inner_texts()
+    return any(_CLOSED_HEADING.fullmatch(clean_text(text)) for text in headings)
+
+
+async def confirm_rendered_closure(
+    page, url, *, timeout, wait_selector="h1:visible, h2:visible, [role=alert]:visible"
+) -> None:
+    """Confirm client-side SPA closure twice more (3 total checks) before raising PageGone."""
+    for attempt in range(2):
+        await asyncio.sleep(2**attempt)
+        try:
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        except Exception:
+            return
+        if response is None:
+            return
+        if response.status in (404, 410):
+            continue
+        if response.status != 200:
+            return
+        try:
+            await page.wait_for_selector(wait_selector, timeout=10000)
+            if not await has_closed_heading(page):
+                await page.wait_for_timeout(1500)
+                if not await has_closed_heading(page):
+                    return
+        except Exception:
+            return
+    raise PageGone(url)
+
+
+def inspect_page_issue(page, *, board: bool = False) -> tuple[str, str]:
+    try:
+        title = clean_text(page.title())
+    except Exception:
+        title = ""
+    try:
+        headings = page.locator("h1:visible, h2:visible, [role=alert]:visible").all_inner_texts()
+    except Exception:
+        headings = ()
+    try:
+        challenge_visible = page.locator(CHALLENGE_SELECTOR).count() > 0
+    except Exception:
+        challenge_visible = False
+    body_text = ""
+    if board:
+        try:
+            body_text = clean_text(page.locator("body").inner_text(timeout=2000)[:8000])[:4000]
+        except Exception:
+            body_text = ""
+    reason = classify_page_issue(
+        page.url, title, headings, body_text, challenge_visible=challenge_visible, board=board
+    )
+    return reason, title[:120]
+
+
+async def inspect_page_issue_async(page, *, board: bool = False) -> tuple[str, str]:
+    try:
+        title = clean_text(await page.title())
+    except Exception:
+        title = ""
+    try:
+        headings = await page.locator("h1:visible, h2:visible, [role=alert]:visible").all_inner_texts()
+    except Exception:
+        headings = ()
+    try:
+        challenge_visible = await page.locator(CHALLENGE_SELECTOR).count() > 0
+    except Exception:
+        challenge_visible = False
+    body_text = ""
+    if board:
+        try:
+            body_text = clean_text((await page.locator("body").inner_text(timeout=2000))[:8000])[:4000]
+        except Exception:
+            body_text = ""
+    reason = classify_page_issue(
+        page.url, title, headings, body_text, challenge_visible=challenge_visible, board=board
+    )
+    return reason, title[:120]
 
 
 async def navigate_pending(page, url, *, timeout, job_detail=False, before_retry=None):
@@ -608,8 +724,7 @@ async def navigate_pending(page, url, *, timeout, job_detail=False, before_retry
             return None
         missing = response.status in (404, 410)
         if job_detail and response.status == 200:
-            headings = await page.locator("h1:visible, h2:visible, [role=alert]:visible").all_inner_texts()
-            missing = any(_CLOSED_HEADING.fullmatch(clean_text(text)) for text in headings)
+            missing = await has_closed_heading(page)
         if not missing:
             return response
     raise PageGone(url)

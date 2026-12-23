@@ -1,0 +1,370 @@
+import io
+import sys
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from scraper_utils import PageGone, classify_page_issue, confirm_rendered_closure
+
+
+def _load_darwinbox():
+    with patch.dict(
+        sys.modules,
+        {"playwright.async_api": MagicMock(), "playwright.sync_api": MagicMock()},
+    ):
+        from level4 import darwinbox_git
+
+        return darwinbox_git
+
+
+def _load_sustain_darwinbox():
+    with patch.dict(
+        sys.modules,
+        {"playwright.async_api": MagicMock(), "playwright.sync_api": MagicMock()},
+    ):
+        from Sustainability import darwinbox as sustain_darwinbox
+
+        return sustain_darwinbox
+
+
+class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
+    def test_classify_page_issue(self):
+        self.assertEqual(
+            classify_page_issue("https://acme.darwinbox.in/allJobs", challenge_visible=True),
+            "challenge",
+        )
+        self.assertEqual(
+            classify_page_issue("https://acme.darwinbox.in/allJobs", title="Just a moment..."),
+            "challenge",
+        )
+        self.assertEqual(
+            classify_page_issue(
+                "https://acme.darwinbox.in/login",
+                headings=["Verify you are human"],
+            ),
+            "challenge",
+        )
+        self.assertEqual(
+            classify_page_issue("https://acme.darwinbox.in/ms/candidatev2/login"),
+            "login_redirect",
+        )
+        self.assertEqual(
+            classify_page_issue("https://acme.darwinbox.in/jobs/login-engineer"),
+            "timeout",
+        )
+        self.assertEqual(
+            classify_page_issue(
+                "https://acme.darwinbox.in/allJobs",
+                body_text="0 Open jobs available",
+                board=True,
+            ),
+            "empty",
+        )
+        self.assertEqual(
+            classify_page_issue(
+                "https://acme.darwinbox.in/allJobs",
+                body_text="No jobs found",
+                board=True,
+            ),
+            "empty",
+        )
+        self.assertEqual(
+            classify_page_issue(
+                "https://acme.darwinbox.in/allJobs",
+                body_text="No open positions? Join our talent community!",
+                board=True,
+            ),
+            "timeout",
+        )
+        self.assertEqual(
+            classify_page_issue(
+                "https://acme.darwinbox.in/allJobs",
+                body_text="no job description",
+                board=True,
+            ),
+            "timeout",
+        )
+        self.assertEqual(
+            classify_page_issue(
+                "https://acme.darwinbox.in/jobDetails/1",
+                title="Engineer",
+                body_text="0 Open jobs available",
+                board=False,
+            ),
+            "timeout",
+        )
+        # Body text on a job detail mentioning "security check" must not trigger challenge.
+        self.assertEqual(
+            classify_page_issue(
+                "https://acme.darwinbox.in/jobDetails/1",
+                title="Engineer",
+                body_text="Candidates must pass a security check.",
+                board=False,
+            ),
+            "timeout",
+        )
+
+    def test_scrape_site_distinguishes_empty_challenge_retries_and_permanent_404(self):
+        darwinbox_git = _load_darwinbox()
+        url = "https://acme.darwinbox.in/ms/candidatev2/main/careers/allJobs"
+
+        page = MagicMock(url=url)
+        page.goto.side_effect = [RuntimeError("net::ERR_ABORTED"), MagicMock(status=200)]
+        page.wait_for_function.side_effect = TimeoutError("timeout")
+        page.title.return_value = "Careers"
+        page.locator.return_value.count.return_value = 0
+        page.locator.return_value.all_inner_texts.return_value = []
+        page.locator.return_value.inner_text.return_value = "0 Open jobs available"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            jobs, status = darwinbox_git.scrape_site(page, url, "s1")
+        self.assertEqual((jobs, status), ([], "empty"))
+        self.assertEqual(page.goto.call_count, 2)
+        self.assertIn("empty", buf.getvalue())
+
+        page = MagicMock(url=url)
+        page.goto.return_value = MagicMock(status=200)
+        page.wait_for_function.side_effect = TimeoutError("timeout")
+        page.title.return_value = "Just a moment..."
+        page.locator.return_value.count.return_value = 0
+        page.locator.return_value.all_inner_texts.return_value = []
+        page.locator.return_value.inner_text.return_value = ""
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            jobs, status = darwinbox_git.scrape_site(page, url, "s1")
+        self.assertEqual((jobs, status), ([], "failed"))
+        self.assertIn("challenge", buf.getvalue())
+
+        # Double navigation failure logs warning and returns failed.
+        page = MagicMock(url=url)
+        page.goto.side_effect = [RuntimeError("net::ERR_ABORTED"), RuntimeError("net::ERR_ABORTED")]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            jobs, status = darwinbox_git.scrape_site(page, url, "s1")
+        self.assertEqual((jobs, status), ([], "failed"))
+        self.assertEqual(page.goto.call_count, 2)
+        self.assertIn("::warning::Error reaching", buf.getvalue())
+
+        # Permanent 404 is not retried.
+        page = MagicMock(url=url)
+        page.goto.return_value = MagicMock(status=404)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            jobs, status = darwinbox_git.scrape_site(page, url, "s1")
+        self.assertEqual((jobs, status), ([], "failed"))
+        self.assertEqual(page.goto.call_count, 1)
+
+    async def test_confirm_rendered_closure_edges(self):
+        url = "https://acme.darwinbox.in/ms/candidatev2/main/careers/jobDetails/1"
+        closed = ["This job is no longer available."]
+        with patch("scraper_utils.asyncio.sleep", new_callable=AsyncMock):
+            # Confirmed across both follow-up checks.
+            page = MagicMock(url=url)
+            page.goto = AsyncMock(return_value=MagicMock(status=200))
+            page.wait_for_selector = AsyncMock()
+            page.wait_for_timeout = AsyncMock()
+            page.locator.return_value.all_inner_texts = AsyncMock(return_value=closed)
+            with self.assertRaises(PageGone):
+                await confirm_rendered_closure(page, url, timeout=1000)
+            self.assertEqual(page.goto.await_count, 2)
+
+            # Non-closed heading short-circuits after 1 goto and 1 re-check wait.
+            page.goto.reset_mock()
+            page.wait_for_timeout.reset_mock()
+            page.locator.return_value.all_inner_texts = AsyncMock(return_value=["Senior Engineer"])
+            self.assertIsNone(await confirm_rendered_closure(page, url, timeout=1000))
+            self.assertEqual(page.goto.await_count, 1)
+            self.assertEqual(page.wait_for_timeout.await_count, 1)
+
+            # Delayed closed heading appearing only after 1500ms wait still confirms.
+            page.goto.reset_mock()
+            page.locator.return_value.all_inner_texts = AsyncMock(
+                side_effect=[["Company"], closed, closed]
+            )
+            with self.assertRaises(PageGone):
+                await confirm_rendered_closure(page, url, timeout=1000)
+            self.assertEqual(page.goto.await_count, 2)
+
+            # Mixed: check #2 closed, check #3 open -> does not raise.
+            page.goto.reset_mock()
+            page.locator.return_value.all_inner_texts = AsyncMock(
+                side_effect=[closed, ["Open"], ["Open"]]
+            )
+            self.assertIsNone(await confirm_rendered_closure(page, url, timeout=1000))
+            self.assertEqual(page.goto.await_count, 2)
+
+            # HTTP 404/410 confirm closure; transient/auth errors and exceptions abort safely.
+            for statuses, should_raise in [
+                ([404, 410], True),
+                ([404, 503], False),
+                ([403], False),
+                ([429], False),
+            ]:
+                page.goto = AsyncMock(side_effect=[MagicMock(status=s) for s in statuses])
+                if should_raise:
+                    with self.assertRaises(PageGone):
+                        await confirm_rendered_closure(page, url, timeout=1000)
+                else:
+                    self.assertIsNone(await confirm_rendered_closure(page, url, timeout=1000))
+
+            page.goto = AsyncMock(return_value=None)
+            self.assertIsNone(await confirm_rendered_closure(page, url, timeout=1000))
+            page.goto = AsyncMock(side_effect=TimeoutError("nav"))
+            self.assertIsNone(await confirm_rendered_closure(page, url, timeout=1000))
+            page.goto = AsyncMock(return_value=MagicMock(status=200))
+            page.wait_for_selector = AsyncMock(side_effect=TimeoutError("sel"))
+            self.assertIsNone(await confirm_rendered_closure(page, url, timeout=1000))
+            page.wait_for_selector = AsyncMock()
+            page.locator.return_value.all_inner_texts = AsyncMock(side_effect=RuntimeError("detached"))
+            self.assertIsNone(await confirm_rendered_closure(page, url, timeout=1000))
+
+    async def test_enrichment_retires_confirmed_closed_and_logs_skips(self):
+        darwinbox_git = _load_darwinbox()
+        url = "https://acme.darwinbox.in/ms/candidatev2/main/careers/jobDetails/1"
+
+        def make_browser(page):
+            browser = AsyncMock()
+            browser.new_context.return_value.new_page = AsyncMock(return_value=page)
+            return browser
+
+        # Confirmed client-side closed job gets retired cleanly.
+        page = MagicMock(url=url)
+        page.goto = AsyncMock(return_value=MagicMock(status=200))
+        page.wait_for_selector = AsyncMock(side_effect=[TimeoutError(), TimeoutError(), None, None])
+        page.wait_for_timeout = AsyncMock()
+        page.close = AsyncMock()
+        page.title = AsyncMock(return_value="Careers")
+        page.locator.return_value.all_inner_texts = AsyncMock(
+            return_value=["This job is no longer available."]
+        )
+        page.locator.return_value.count = AsyncMock(return_value=0)
+        db = MagicMock()
+        db.table.return_value.update.return_value.eq.return_value.eq.return_value.is_.return_value.execute.return_value.data = [
+            {"id": 1}
+        ]
+        with (
+            patch("scraper_utils.asyncio.sleep", new_callable=AsyncMock),
+            patch.object(darwinbox_git, "fetch_pending_jobs", return_value=[{"id": 1, "job_url": url}]),
+            patch.object(darwinbox_git, "open_pending_job", new_callable=AsyncMock),
+            patch.object(darwinbox_git, "async_playwright") as playwright,
+        ):
+            playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(
+                return_value=make_browser(page)
+            )
+            await darwinbox_git.run_enrichment(db)
+        db.table.return_value.update.assert_called_once()
+        self.assertFalse(db.table.return_value.update.call_args.args[0]["is_active"])
+
+        # Challenge, unconfirmed_closed, empty_or_short_description, and invalid_url all log and fail loudly.
+        pages = {}
+
+        async def new_page():
+            return pages["queue"].pop(0)
+
+        challenge_page = MagicMock(url=url)
+        challenge_page.wait_for_selector = AsyncMock(side_effect=[TimeoutError(), TimeoutError()])
+        challenge_page.close = AsyncMock()
+        challenge_page.title = AsyncMock(return_value="Verify you are human")
+        challenge_page.locator.return_value.all_inner_texts = AsyncMock(return_value=[])
+        challenge_page.locator.return_value.count = AsyncMock(return_value=1)
+
+        unconfirmed_page = MagicMock(url=url)
+        unconfirmed_page.goto = AsyncMock(return_value=MagicMock(status=200))
+        unconfirmed_page.wait_for_selector = AsyncMock(side_effect=[TimeoutError(), TimeoutError(), None])
+        unconfirmed_page.wait_for_timeout = AsyncMock()
+        unconfirmed_page.close = AsyncMock()
+        unconfirmed_page.title = AsyncMock(return_value="Careers")
+        unconfirmed_page.locator.return_value.all_inner_texts = AsyncMock(
+            side_effect=[["This job is no longer available."], ["Open"], ["Open"]]
+        )
+        unconfirmed_page.locator.return_value.count = AsyncMock(return_value=0)
+
+        short_page = MagicMock(url=url)
+        short_page.wait_for_selector = AsyncMock()
+        short_page.close = AsyncMock()
+        short_page.title = AsyncMock(return_value="Role")
+        short_page.locator.return_value.all_inner_texts = AsyncMock(return_value=[])
+        short_page.locator.return_value.count = AsyncMock(return_value=0)
+
+        pages["queue"] = [challenge_page, unconfirmed_page, short_page]
+        browser = AsyncMock()
+        browser.new_context.return_value.new_page = AsyncMock(side_effect=new_page)
+        db = MagicMock()
+        jobs = [
+            {"id": 9, "job_url": url},
+            {"id": 10, "job_url": url},
+            {"id": 11, "job_url": url},
+            {"id": 12, "job_url": "not-a-url"},
+        ]
+        buf = io.StringIO()
+        with (
+            patch("scraper_utils.asyncio.sleep", new_callable=AsyncMock),
+            patch.object(darwinbox_git, "fetch_pending_jobs", return_value=jobs),
+            patch.object(darwinbox_git, "open_pending_job", new_callable=AsyncMock),
+            patch.object(
+                darwinbox_git,
+                "extract_details_async",
+                new_callable=AsyncMock,
+                return_value={"original_description": None},
+            ),
+            patch.object(darwinbox_git, "async_playwright") as playwright,
+            redirect_stdout(buf),
+        ):
+            playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(
+                return_value=browser
+            )
+            with self.assertRaisesRegex(RuntimeError, "No descriptions saved"):
+                await darwinbox_git.run_enrichment(db)
+        db.table.return_value.update.assert_not_called()
+        out = buf.getvalue()
+        self.assertIn("challenge=1", out)
+        self.assertIn("empty_or_short_description=1", out)
+        self.assertIn("invalid_url=1", out)
+        self.assertIn("unconfirmed_closed=1", out)
+
+    async def test_sustain_darwinbox_logs_http_status_and_fails_when_all_boards_fail(self):
+        sustain = _load_sustain_darwinbox()
+        url = "https://acme.darwinbox.in/ms/candidatev2/main/careers/jobDetails/1"
+        page = MagicMock(url=url)
+        page.goto = AsyncMock(return_value=MagicMock(status=404))
+        page.close = AsyncMock()
+        browser = AsyncMock()
+        browser.new_context.return_value.new_page = AsyncMock(return_value=page)
+        buf = io.StringIO()
+        with (
+            patch.object(sustain, "async_playwright") as playwright,
+            redirect_stdout(buf),
+        ):
+            playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(
+                return_value=browser
+            )
+            saved, failed = await sustain._fetch_details(MagicMock(), [{"url": url}])
+        self.assertEqual((saved, failed), (0, 0))
+        page.wait_for_selector.assert_not_called()
+        self.assertIn("Detail skips: http_404=1", buf.getvalue())
+
+        sync_page = MagicMock(url="https://acme.darwinbox.in/ms/candidatev2/main/careers/allJobs")
+        sync_page.goto.return_value = MagicMock(status=404)
+        sync_browser = MagicMock()
+        sync_browser.new_context.return_value.new_page.return_value = sync_page
+        with (
+            patch.object(sustain, "create_supabase_from_env"),
+            patch.object(
+                sustain,
+                "fetch_all_rows",
+                return_value=[
+                    {
+                        "id": 1,
+                        "company_name": "Acme",
+                        "jobs_page_url": sync_page.url,
+                        "ats_detected": "darwinbox",
+                    }
+                ],
+            ),
+            patch.object(sustain, "load_existing_urls", return_value=set()),
+            patch.object(sustain, "sync_playwright") as sync_pw,
+            redirect_stdout(io.StringIO()),
+        ):
+            sync_pw.return_value.__enter__.return_value.chromium.launch.return_value = sync_browser
+            with self.assertRaisesRegex(RuntimeError, "All 1 job board visits failed"):
+                sustain.run()

@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
@@ -17,8 +18,12 @@ from scraper_utils import (
     block_non_essential_resources,
     block_non_essential_resources_async,
     clean_text,
+    confirm_rendered_closure,
     create_supabase_from_env,
     fetch_all_rows,
+    has_closed_heading,
+    inspect_page_issue,
+    inspect_page_issue_async,
     normalize_job_type,
     parse_experience_range,
     parse_posted_date,
@@ -58,17 +63,36 @@ def _safe_attr(locator, attr: str) -> str | None:
 
 
 def scrape_site(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
-    try:
-        check_navigation(page.goto(url, timeout=45000, wait_until="domcontentloaded"))
+    for attempt in range(2):
         try:
-            page.wait_for_function(
-                "() => !!document.querySelector('ui-job-tile') || !!document.querySelector('table.db-table-one tbody tr')",
-                timeout=20000,
-            )
-        except Exception:
+            response = page.goto(url, timeout=45000, wait_until="domcontentloaded")
+            check_navigation(response)
+            break
+        except Exception as exc:
+            msg = str(exc)
+            permanent = "Navigation failed (404)" in msg or "Navigation failed (410)" in msg
+            if attempt == 0 and not permanent:
+                print(f"[discovery] retrying {url} after navigation error: {exc}")
+                try:
+                    page.wait_for_timeout(1500)
+                except Exception:
+                    print(f"::warning::Error reaching {url}: {exc}")
+                    return [], "failed"
+                continue
+            print(f"::warning::Error reaching {url}: {exc}")
+            return [], "failed"
+
+    try:
+        page.wait_for_function(
+            "() => !!document.querySelector('ui-job-tile') || !!document.querySelector('table.db-table-one tbody tr')",
+            timeout=20000,
+        )
+    except Exception:
+        reason, title = inspect_page_issue(page, board=True)
+        if reason == "empty":
+            print(f"[discovery] {url} empty (final={page.url}, title={title!r})")
             return [], "empty"
-    except Exception as exc:
-        print(f"Error reaching {url}: {exc}")
+        print(f"::warning::[discovery] {url} failed ({reason}, final={page.url}, title={title!r})")
         return [], "failed"
 
     jobs_collected = []
@@ -164,7 +188,9 @@ def scrape_site(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
             except Exception:
                 break
 
-    return jobs_collected, ("success" if jobs_collected else "empty")
+    status = "success" if jobs_collected else "empty"
+    print(f"[discovery] {url} {status} ({len(jobs_collected)} jobs, final={page.url})")
+    return jobs_collected, status
 
 
 def run_discovery(supabase) -> int:
@@ -188,7 +214,11 @@ def run_discovery(supabase) -> int:
                     continue
                 scrape_uuid = str(uuid.uuid4())
                 now_iso = datetime.now(timezone.utc).isoformat()
-                jobs, status = scrape_site(page, url, scrape_uuid)
+                try:
+                    jobs, status = scrape_site(page, url, scrape_uuid)
+                except Exception as exc:
+                    print(f"::warning::[discovery] unexpected error on {url}: {exc}")
+                    jobs, status = [], "failed"
                 finish_iso = datetime.now(timezone.utc).isoformat()
                 all_scrapes.append(
                     {
@@ -204,9 +234,14 @@ def run_discovery(supabase) -> int:
         finally:
             browser.close()
 
+    counts = Counter(row["status"] for row in all_scrapes)
     failed = save_scrapes_and_jobs(supabase, all_scrapes, all_jobs)
+    print(
+        f"Stage 1 done in {time.time() - start:.1f}s "
+        f"(discovered={len(all_jobs)}, success={counts['success']}, empty={counts['empty']}, "
+        f"failed={counts['failed']}, insert_failed={failed})"
+    )
     check_discovery(all_scrapes)
-    print(f"Stage 1 done in {time.time() - start:.1f}s (discovered={len(all_jobs)}, insert_failed={failed})")
     return failed
 
 
@@ -286,6 +321,26 @@ async def extract_details_async(page) -> dict:
     return data
 
 
+async def _skip_missing_details(page, job: dict, url: str, skips: Counter, default_reason: str):
+    try:
+        closed = await has_closed_heading(page)
+    except Exception:
+        closed = False
+    if closed:
+        await confirm_rendered_closure(page, url, timeout=35000)
+        try:
+            title = clean_text(await page.title())[:120]
+        except Exception:
+            title = ""
+        reason = "unconfirmed_closed"
+    else:
+        reason, title = await inspect_page_issue_async(page, board=False)
+        if reason == "timeout":
+            reason = default_reason
+    skips[reason] += 1
+    print(f"::warning::Job {job['id']} skipped ({reason}, url={url}, final={page.url}, title={title!r})")
+
+
 async def run_enrichment(supabase):
     jobs = fetch_pending_jobs(supabase)
     if not jobs:
@@ -293,6 +348,7 @@ async def run_enrichment(supabase):
         return
     print(f"Enriching {len(jobs)} Darwinbox jobs...")
     batch = EnrichmentBatch(supabase, len(jobs))
+    skips = Counter()
     sem = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
 
     async with async_playwright() as p:
@@ -303,6 +359,8 @@ async def run_enrichment(supabase):
         async def worker(job):
             url = job.get("job_url")
             if not url or not str(url).startswith("http"):
+                skips["invalid_url"] += 1
+                print(f"::warning::Job {job['id']} skipped (invalid_url: {url!r})")
                 return
             async with sem:
                 page = await context.new_page()
@@ -317,9 +375,11 @@ async def run_enrichment(supabase):
                             await page.wait_for_selector(".job-details, .section.mobile-section", timeout=5000)
                             await page.wait_for_timeout(1000)
                         except Exception:
+                            await _skip_missing_details(page, job, url, skips, "selector_timeout")
                             return
                     scraped = await extract_details_async(page)
                     if not scraped["original_description"]:
+                        await _skip_missing_details(page, job, url, skips, "empty_or_short_description")
                         return
 
                     min_exp, max_exp = parse_experience_range(scraped["experience_text"])
@@ -341,6 +401,9 @@ async def run_enrichment(supabase):
             await batch.run_workers(jobs, worker)
         finally:
             await browser.close()
+    if skips:
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(skips.items()))
+        print(f"Stage 2 skips: {summary}")
     batch.finish()
 
 

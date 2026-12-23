@@ -16,13 +16,15 @@ with no daylight saving, so each UTC time maps to exactly one IST time all year.
 
 | IST            | UTC            | Cron expression  | Workflows |
 | -------------- | -------------- | ---------------- | --------- |
-| 12:00 and 16:00 | 06:30 and 10:30 | `30 6,10 * * *` | the 18 non-level-5 workflows |
+| 12:00 and 16:00 | 06:30 and 10:30 | `30 6,10 * * *` | the 17 main-batch workflows (excluding `sustain-darwinbox.yml` and level 5) |
+| 12:15 and 16:15 | 06:45 and 10:45 | `45 6,10 * * *` | `sustain-darwinbox.yml` (staggered off `darwinbox.yml`) |
 | 13:00 and 17:00 | 07:30 and 11:30 | `30 7,11 * * *` | `level5.yml`, `level5_sustain.yml` |
 
-The two level 5 workflows deliberately run an hour behind the rest of the batch.
+The two level 5 workflows deliberately run an hour behind the rest of the batch,
+and `sustain-darwinbox.yml` runs 15 minutes after `darwinbox.yml`.
 
 Each batch is one cron entry with an hour list rather than two separate entries,
-so the Worker uses two Cron Triggers in total. The free plan allows 5 per
+so the Worker uses three Cron Triggers in total. The free plan allows 5 per
 account. The Worker routes on `event.cron`, so one expression per batch is all
 the routing needs.
 
@@ -87,9 +89,9 @@ github-actions-scheduler -> Logs**, since `[observability]` is enabled.
 Every run emits one JSON line per workflow with the GitHub response status:
 
 ```json
-{"event":"batch_start","cron":"30 6,10 * * *","scheduledIst":"2026-09-09 12:00 IST","workflows":18}
+{"event":"batch_start","cron":"30 6,10 * * *","scheduledIst":"2026-09-09 12:00 IST","workflows":17}
 {"event":"dispatch","workflow":"level1&2.yml","ok":true,"status":204,"attempts":1}
-{"event":"batch_complete","cron":"30 6,10 * * *","triggered":18,"failed":0,"durationMs":2411}
+{"event":"batch_complete","cron":"30 6,10 * * *","triggered":17,"failed":0,"durationMs":2411}
 ```
 
 A successful `workflow_dispatch` is **HTTP 204** with no body. Common failures:
@@ -108,7 +110,7 @@ failed invocation in the dashboard.
 ## Local testing
 
 ```sh
-npm test                       # 16 tests, no network access, no real dispatches
+npm test                       # 22 tests, no network access, no real dispatches
 npx wrangler dev --test-scheduled
 ```
 
@@ -124,7 +126,7 @@ routing keys in `src/index.js`.
 ## Changing the schedule
 
 Cron expressions live in two places that must agree — `[triggers] crons` in
-`wrangler.toml`, and the `MAIN_BATCH_CRON` / `LEVEL5_BATCH_CRON` constants in
+`wrangler.toml`, and the `MAIN_BATCH_CRON` / `SUSTAIN_DARWINBOX_CRON` / `LEVEL5_BATCH_CRON` constants in
 `src/index.js` that key the workflow lists. `npm test` fails if they diverge.
 Run `npx wrangler deploy` after any change.
 

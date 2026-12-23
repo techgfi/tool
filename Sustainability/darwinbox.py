@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 from pathlib import Path
 import sys
 
@@ -15,6 +16,9 @@ from scraper_utils import (
     clean_text,
     create_supabase_from_env,
     fetch_all_rows,
+    has_closed_heading,
+    inspect_page_issue,
+    inspect_page_issue_async,
     is_sustainability_title,
     load_existing_urls,
     normalize_job_type,
@@ -46,9 +50,29 @@ def _safe_attr(locator, attr: str) -> str | None:
         return None
 
 
+async def _log_detail_skip(page, url: str, skips: Counter, default_reason: str):
+    try:
+        closed = await has_closed_heading(page)
+    except Exception:
+        closed = False
+    if closed:
+        try:
+            title = clean_text(await page.title())[:120]
+        except Exception:
+            title = ""
+        reason = "closed_heading"
+    else:
+        reason, title = await inspect_page_issue_async(page, board=False)
+        if reason == "timeout":
+            reason = default_reason
+    skips[reason] += 1
+    print(f"::warning::Detail skipped ({reason}, url={url}, final={page.url}, title={title!r})")
+
+
 async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
     sem = asyncio.Semaphore(CONCURRENCY)
     batch = SustainabilityBatch(supabase, BATCH_SIZE, ignore_duplicates=True)
+    skips = Counter()
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -59,7 +83,12 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
             async with sem:
                 page = await context.new_page()
                 try:
-                    await page.goto(job["url"], timeout=35000, wait_until="domcontentloaded")
+                    response = await page.goto(job["url"], timeout=35000, wait_until="domcontentloaded")
+                    if response is None or response.status >= 400:
+                        status = response.status if response is not None else "no_response"
+                        skips[f"http_{status}"] += 1
+                        print(f"::warning::Detail skipped (http_{status}, url={job['url']})")
+                        return
                     try:
                         await page.wait_for_selector(
                             ".jd-container, .job-summary, .jd, .job-description", timeout=15000
@@ -69,6 +98,7 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
                             await page.wait_for_selector(".job-details, .section.mobile-section", timeout=5000)
                             await page.wait_for_timeout(1000)
                         except Exception:
+                            await _log_detail_skip(page, job["url"], skips, "selector_timeout")
                             return
 
                     description = ""
@@ -80,6 +110,7 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
                                 description = text
                                 break
                     if not description:
+                        await _log_detail_skip(page, job["url"], skips, "empty_or_short_description")
                         return
 
                     location = job["location"]
@@ -143,7 +174,8 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
                         }
                     )
                 except Exception as exc:
-                    print(f"  -> Detail failed {job['url']}: {exc}")
+                    skips["detail_error"] += 1
+                    print(f"::warning::Detail failed {job['url']}: {exc}")
                 finally:
                     await page.close()
 
@@ -151,6 +183,9 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
             await asyncio.gather(*(worker(j) for j in discovered))
         finally:
             await browser.close()
+    if skips:
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(skips.items()))
+        print(f"Detail skips: {summary}")
     return await batch.finish()
 
 
@@ -177,6 +212,7 @@ def run():
     existing_urls = load_existing_urls(supabase, "jobs_sustain")
     seen_urls = set()
     discovered = []
+    counts = Counter()
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -186,14 +222,42 @@ def run():
         try:
             for target in targets:
                 try:
-                    page.goto(target["url"], timeout=45000, wait_until="domcontentloaded")
+                    for attempt in range(2):
+                        try:
+                            response = page.goto(target["url"], timeout=45000, wait_until="domcontentloaded")
+                            if response is None or response.status >= 400:
+                                status = response.status if response is not None else "no response"
+                                raise RuntimeError(f"Navigation failed ({status})")
+                            break
+                        except Exception as nav_exc:
+                            msg = str(nav_exc)
+                            permanent = "Navigation failed (404)" in msg or "Navigation failed (410)" in msg
+                            if attempt == 0 and not permanent:
+                                print(f"[discovery] retrying {target['company']} ({target['url']}): {nav_exc}")
+                                try:
+                                    page.wait_for_timeout(1500)
+                                except Exception:
+                                    raise nav_exc
+                                continue
+                            raise
                     try:
                         page.wait_for_function(
                             "() => !!document.querySelector('ui-job-tile') || !!document.querySelector('table.db-table-one tbody tr')",
                             timeout=20000,
                         )
                     except Exception:
+                        reason, title = inspect_page_issue(page, board=True)
+                        if reason == "empty":
+                            counts["empty"] += 1
+                            print(f"[discovery] {target['company']} empty (final={page.url}, title={title!r})")
+                        else:
+                            counts["failed"] += 1
+                            print(
+                                f"::warning::[discovery] {target['company']} failed "
+                                f"({reason}, url={target['url']}, final={page.url}, title={title!r})"
+                            )
                         continue
+                    counts["success"] += 1
 
                     if page.locator("ui-job-tile").count() > 0:
                         for _ in range(MAX_LOAD_MORE):
@@ -271,11 +335,17 @@ def run():
                             except Exception:
                                 break
                 except Exception as exc:
-                    print(f"  -> Error on {target['company']}: {exc}")
+                    counts["failed"] += 1
+                    print(f"::warning::[discovery] {target['company']} error ({target['url']}): {exc}")
         finally:
             browser.close()
 
-    print(f"Phase 1: discovered {len(discovered)} new sustainability jobs.")
+    print(
+        f"Phase 1: discovered {len(discovered)} new sustainability jobs "
+        f"(success={counts['success']}, empty={counts['empty']}, failed={counts['failed']})."
+    )
+    if counts["failed"] and counts["failed"] == len(targets):
+        raise RuntimeError(f"All {counts['failed']} job board visits failed")
     saved, failed = asyncio.run(_fetch_details(supabase, discovered)) if discovered else (0, 0)
     print(f"Darwinbox done (saved={saved}, failed={failed}).")
     if failed:

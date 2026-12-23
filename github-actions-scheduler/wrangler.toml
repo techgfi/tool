@@ -6,15 +6,13 @@ compatibility_date = "2026-09-09"
 # with no daylight saving, so each UTC time below maps to exactly one IST time
 # all year round.
 #
-#   30 6,10 * * *  ->  12:00 and 16:00 IST  ->  every workflow except level 5
+#   30 6,10 * * *  ->  12:00 and 16:00 IST  ->  main batch (except sustain-darwinbox and level 5)
+#   45 6,10 * * *  ->  12:15 and 16:15 IST  ->  sustain-darwinbox (staggered off darwinbox.yml)
 #   30 7,11 * * *  ->  13:00 and 17:00 IST  ->  the two level 5 workflows
 #
-# Two entries rather than four separate ones: the hour list covers both firing
-# times of a batch, and the Worker switches on `event.cron`, so one expression
-# per batch is all the routing needs. It also keeps us well inside the free
-# plan's limit of 5 Cron Triggers per account.
+# Three entries keep us inside the free plan's limit of 5 Cron Triggers per account.
 [triggers]
-crons = ["30 6,10 * * *", "30 7,11 * * *"]
+crons = ["30 6,10 * * *", "45 6,10 * * *", "30 7,11 * * *"]
 
 # Non-secret configuration. The GitHub token is NOT here - it is set separately
 # with `wrangler secret put GITHUB_TOKEN` so it is stored encrypted and never
