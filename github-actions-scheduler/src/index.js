@@ -15,6 +15,9 @@
 /** 12:00 and 16:00 IST (06:30 and 10:30 UTC). */
 const MAIN_BATCH_CRON = "30 6,10 * * *";
 
+/** 12:15 and 16:15 IST (06:45 and 10:45 UTC) - staggered off darwinbox.yml. */
+const SUSTAIN_DARWINBOX_CRON = "45 6,10 * * *";
+
 /** 13:00 and 17:00 IST (07:30 and 11:30 UTC) - an hour behind the main batch. */
 const LEVEL5_BATCH_CRON = "30 7,11 * * *";
 
@@ -33,7 +36,6 @@ const WORKFLOWS = {
     "smart.yml",
     "workable.yml",
     "zoho.yml",
-    "sustain-darwinbox.yml",
     "sustain-eightfold.yml",
     "sustain-keka.yml",
     "sustain-smart.yml",
@@ -43,17 +45,18 @@ const WORKFLOWS = {
     "sustain_oracle_cloude.yml",
     "sustain_oracle_hcm.yml",
   ],
+  [SUSTAIN_DARWINBOX_CRON]: ["sustain-darwinbox.yml"],
   [LEVEL5_BATCH_CRON]: ["level5.yml", "level5_sustain.yml"],
 };
 
 const GITHUB_API = "https://api.github.com";
 
-/** Attempts per workflow (18 * 2 = 36, safely under Cloudflare Free's 50-subrequest limit). */
+/** Attempts per workflow (17 * 2 = 34, safely under Cloudflare Free's 50-subrequest limit). */
 const MAX_ATTEMPTS = 2;
 
 /**
  * Workflows dispatched at once. GitHub applies a secondary rate limit to bursts
- * of writes, and a batch of 18 sent in parallel sits close enough to it to be
+ * of writes, and a batch of 17 sent in parallel sits close enough to it to be
  * worth spreading out - the whole batch still finishes in a few seconds.
  */
 const CONCURRENCY = 5;
@@ -133,6 +136,10 @@ export default {
         [MAIN_BATCH_CRON]: {
           ist: ["12:00", "16:00"],
           workflows: WORKFLOWS[MAIN_BATCH_CRON],
+        },
+        [SUSTAIN_DARWINBOX_CRON]: {
+          ist: ["12:15", "16:15"],
+          workflows: WORKFLOWS[SUSTAIN_DARWINBOX_CRON],
         },
         [LEVEL5_BATCH_CRON]: {
           ist: ["13:00", "17:00"],

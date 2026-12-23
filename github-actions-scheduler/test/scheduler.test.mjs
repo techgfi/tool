@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import worker from "../src/index.js";
 
 const MAIN_CRON = "30 6,10 * * *";
+const SUSTAIN_DARWINBOX_CRON = "45 6,10 * * *";
 const LEVEL5_CRON = "30 7,11 * * *";
 
 const TOKEN = "ghp_ThisIsAFakeTokenForTests000000000000";
@@ -52,18 +53,27 @@ async function runScheduled({ cron, env = ENV, respond }) {
 
 const eventsIn = (logs) => logs.map((line) => JSON.parse(line));
 
-test("main batch dispatches the 18 non-level-5 workflows", async () => {
+test("main batch dispatches the 17 non-level-5, non-staggered workflows", async () => {
   const { calls, thrown } = await runScheduled({ cron: MAIN_CRON });
 
   assert.equal(thrown, null);
-  assert.equal(calls.length, 18);
+  assert.equal(calls.length, 17);
 
   const dispatched = calls.map((call) =>
     decodeURIComponent(call.url.split("/actions/workflows/")[1].replace("/dispatches", "")),
   );
   assert.ok(!dispatched.includes("level5.yml"));
   assert.ok(!dispatched.includes("level5_sustain.yml"));
-  assert.equal(new Set(dispatched).size, 18, "no workflow dispatched twice");
+  assert.ok(!dispatched.includes("sustain-darwinbox.yml"));
+  assert.equal(new Set(dispatched).size, 17, "no workflow dispatched twice");
+});
+
+test("sustain-darwinbox is staggered off darwinbox.yml", async () => {
+  const { calls, thrown } = await runScheduled({ cron: SUSTAIN_DARWINBOX_CRON });
+
+  assert.equal(thrown, null);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].url.includes("/actions/workflows/sustain-darwinbox.yml/dispatches"));
 });
 
 test("level 5 batch dispatches only the two level 5 workflows", async () => {
@@ -110,11 +120,11 @@ test("every dispatch logs its GitHub response status", async () => {
   const { logs } = await runScheduled({ cron: MAIN_CRON });
 
   const dispatches = eventsIn(logs).filter((e) => e.event === "dispatch");
-  assert.equal(dispatches.length, 18);
+  assert.equal(dispatches.length, 17);
   assert.ok(dispatches.every((d) => d.status === 204 && d.ok === true));
 
   const complete = eventsIn(logs).find((e) => e.event === "batch_complete");
-  assert.equal(complete.triggered, 18);
+  assert.equal(complete.triggered, 17);
   assert.equal(complete.failed, 0);
 });
 
@@ -220,6 +230,10 @@ test("the status endpoint reports config without revealing the token", async () 
 
   assert.equal(body.repo, "techgfi/tool");
   assert.equal(body.tokenConfigured, true);
+  assert.deepEqual(body.schedule[SUSTAIN_DARWINBOX_CRON], {
+    ist: ["12:15", "16:15"],
+    workflows: ["sustain-darwinbox.yml"],
+  });
   assert.ok(!JSON.stringify(body).includes(TOKEN));
 });
 
@@ -233,9 +247,10 @@ test("every scheduled workflow name matches a real file in .github/workflows", a
   );
 
   const { calls: mainCalls } = await runScheduled({ cron: MAIN_CRON });
+  const { calls: sustainDarwinboxCalls } = await runScheduled({ cron: SUSTAIN_DARWINBOX_CRON });
   const { calls: level5Calls } = await runScheduled({ cron: LEVEL5_CRON });
 
-  const scheduled = [...mainCalls, ...level5Calls].map((call) =>
+  const scheduled = [...mainCalls, ...sustainDarwinboxCalls, ...level5Calls].map((call) =>
     decodeURIComponent(
       call.url.split("/actions/workflows/")[1].replace("/dispatches", ""),
     ),
@@ -278,8 +293,11 @@ test("the cron keys in the code match the ones in wrangler.toml", async () => {
     ...toml.match(/^crons\s*=\s*\[(.*)\]/m)[1].matchAll(/"([^"]+)"/g),
   ].map((match) => match[1]);
 
-  // Rebuild the two batch keys the same way a trigger would arrive.
-  assert.deepEqual(configured.sort(), [MAIN_CRON, LEVEL5_CRON].sort());
+  // Rebuild the three batch keys the same way a trigger would arrive.
+  assert.deepEqual(
+    configured.sort(),
+    [MAIN_CRON, SUSTAIN_DARWINBOX_CRON, LEVEL5_CRON].sort(),
+  );
 });
 
 test("status endpoint returns 405 for non-GET requests", async () => {
@@ -362,7 +380,7 @@ test("worst-case main batch stays within Cloudflare Free 50-subrequest limit", a
       respond: () => new Response("boom", { status: 500 }),
     });
     assert.ok(thrown);
-    assert.equal(calls.length, 36);
+    assert.equal(calls.length, 34);
     assert.ok(calls.length < 50);
   } finally {
     globalThis.setTimeout = realSetTimeout;
