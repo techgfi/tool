@@ -218,6 +218,36 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
             page.locator.return_value.all_inner_texts = AsyncMock(side_effect=RuntimeError("detached"))
             self.assertIsNone(await confirm_rendered_closure(page, url, timeout=1000))
 
+    async def test_small_unreadable_batch_warns_but_large_batch_fails(self):
+        scraper = _load_darwinbox()
+        url = "https://acme.darwinbox.in/jobs/1"
+        for size in (3, 4):
+            jobs = [{"id": i, "job_url": url} for i in range(size)]
+            db = MagicMock()
+            browser = AsyncMock()
+            page = browser.new_context.return_value.new_page.return_value
+            page.url = url
+            page.wait_for_selector.side_effect = TimeoutError()
+            buf = io.StringIO()
+            with (
+                patch.object(scraper, "fetch_pending_jobs", return_value=jobs),
+                patch.object(scraper, "open_pending_job", new_callable=AsyncMock),
+                patch.object(scraper, "has_closed_heading", return_value=False),
+                patch.object(scraper, "inspect_page_issue_async", return_value=("timeout", "")),
+                patch.object(scraper, "async_playwright") as playwright,
+                redirect_stdout(buf),
+            ):
+                playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=browser)
+                if size == 3:
+                    await scraper.run_enrichment(db)
+                    self.assertIn("skipped 3 unreadable jobs", buf.getvalue())
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "No descriptions saved"):
+                        await scraper.run_enrichment(db)
+            db.table.assert_not_called()
+            self.assertEqual(browser.new_context.await_count, size)
+            self.assertEqual(browser.new_context.return_value.close.await_count, size)
+
     async def test_enrichment_retires_confirmed_closed_and_logs_skips(self):
         darwinbox_git = _load_darwinbox()
         url = "https://acme.darwinbox.in/ms/candidatev2/main/careers/jobDetails/1"

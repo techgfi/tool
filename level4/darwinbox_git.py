@@ -40,6 +40,7 @@ MAX_LOAD_MORE = 50
 MAX_TABLE_PAGES = 50
 MAX_PENDING_JOBS = 300
 PENDING_DAYS = 90
+MAX_SKIPPED_ONLY = 3
 
 
 def save_scrapes_and_jobs(supabase, scrapes: list[dict], jobs: list[dict]) -> int:
@@ -90,9 +91,9 @@ def scrape_site(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
     except Exception:
         reason, title = inspect_page_issue(page, board=True)
         if reason == "empty":
-            print(f"[discovery] {url} empty (final={page.url}, title={title!r})")
+            print(f"[discovery] {url} empty (final={page.url.split('?')[0]}, title={title!r})")
             return [], "empty"
-        print(f"::warning::[discovery] {url} failed ({reason}, final={page.url}, title={title!r})")
+        print(f"::warning::[discovery] {url} failed ({reason}, final={page.url.split('?')[0]}, title={title!r})")
         return [], "failed"
 
     jobs_collected = []
@@ -188,8 +189,13 @@ def scrape_site(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
             except Exception:
                 break
 
+    if not jobs_collected:
+        reason, _ = inspect_page_issue(page, board=True)
+        if reason != "empty":
+            print(f"::warning::[discovery] {url} yielded no usable links ({reason})")
+            return [], "failed"
     status = "success" if jobs_collected else "empty"
-    print(f"[discovery] {url} {status} ({len(jobs_collected)} jobs, final={page.url})")
+    print(f"[discovery] {url} {status} ({len(jobs_collected)} jobs, final={page.url.split('?')[0]})")
     return jobs_collected, status
 
 
@@ -204,14 +210,14 @@ def run_discovery(supabase) -> int:
     all_jobs, all_scrapes = [], []
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context(user_agent=USER_AGENT)
-        context.route("**/*", block_non_essential_resources)
-        page = context.new_page()
         try:
             for row in db_companies:
                 url = row.get("ats_url")
                 if not url:
                     continue
+                context = browser.new_context(user_agent=USER_AGENT)
+                context.route("**/*", block_non_essential_resources)
+                page = context.new_page()
                 scrape_uuid = str(uuid.uuid4())
                 now_iso = datetime.now(timezone.utc).isoformat()
                 try:
@@ -231,6 +237,7 @@ def run_discovery(supabase) -> int:
                     }
                 )
                 all_jobs.extend(jobs)
+                context.close()
         finally:
             browser.close()
 
@@ -338,7 +345,7 @@ async def _skip_missing_details(page, job: dict, url: str, skips: Counter, defau
         if reason == "timeout":
             reason = default_reason
     skips[reason] += 1
-    print(f"::warning::Job {job['id']} skipped ({reason}, url={url}, final={page.url}, title={title!r})")
+    print(f"::warning::Job {job['id']} skipped ({reason}, url={url}, final={page.url.split('?')[0]}, title={title!r})")
 
 
 async def run_enrichment(supabase):
@@ -353,8 +360,6 @@ async def run_enrichment(supabase):
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(user_agent=USER_AGENT)
-        await context.route("**/*", block_non_essential_resources_async)
 
         async def worker(job):
             url = job.get("job_url")
@@ -363,6 +368,9 @@ async def run_enrichment(supabase):
                 print(f"::warning::Job {job['id']} skipped (invalid_url: {url!r})")
                 return
             async with sem:
+                # Keep tenant cookies and local storage separate across concurrent jobs.
+                context = await browser.new_context(user_agent=USER_AGENT)
+                await context.route("**/*", block_non_essential_resources_async)
                 page = await context.new_page()
                 try:
                     await open_pending_job(page, url, timeout=35000)
@@ -395,7 +403,7 @@ async def run_enrichment(supabase):
                     }
                     await batch.save(job["id"], payload)
                 finally:
-                    await page.close()
+                    await context.close()
 
         try:
             await batch.run_workers(jobs, worker)
@@ -404,6 +412,11 @@ async def run_enrichment(supabase):
     if skips:
         summary = ", ".join(f"{k}={v}" for k, v in sorted(skips.items()))
         print(f"Stage 2 skips: {summary}")
+    # Tolerate a small tail of unreadable pages, never unexpected worker errors.
+    skipped = sum(skips.values())
+    if 0 < skipped <= MAX_SKIPPED_ONLY and skipped + batch.closed == batch.total and not batch.write_failures:
+        print(f"::warning::Stage 2 skipped {skipped} unreadable jobs. Keeping them active for retry.")
+        return
     batch.finish()
 
 
