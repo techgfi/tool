@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from playwright.async_api import async_playwright
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -197,17 +197,24 @@ def _board_visits(targets, retry):
     for target in targets:
         yield target, False
     if retry:
-        print(f"[discovery] retrying {len(retry)} sign-in redirects in 60 seconds")
+        print(f"[discovery] retrying {len(retry)} restricted boards in 60 seconds")
         time.sleep(60)
         for target in retry:
             yield target, True
 
 
-def _sign_in_redirect(reason, url):
-    host = urlparse(url).hostname or ""
-    return reason == "login_redirect" or (
-        reason == "timeout" and (host.endswith(".okta.com") or host == "login.microsoftonline.com")
-    )
+def _access_issue(reason, url):
+    if reason in {"login_redirect", "challenge"}:
+        return reason
+    if reason != "timeout":
+        return None
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if host.endswith(".okta.com") or host == "login.microsoftonline.com":
+        return "login_redirect"
+    if host.endswith((".darwinbox.in", ".darwinbox.com")) and parsed.path.rstrip("/").endswith("/error-page/not-allowed"):
+        return "not_allowed"
+    return None
 
 
 def run():
@@ -247,6 +254,8 @@ def run():
                     for attempt in range(2):
                         try:
                             response = page.goto(target["url"], timeout=45000, wait_until="domcontentloaded")
+                            if response is not None and response.status in (401, 403):
+                                break
                             if response is None or response.status >= 400:
                                 status = response.status if response is not None else "no response"
                                 raise RuntimeError(f"Navigation failed ({status})")
@@ -262,19 +271,27 @@ def run():
                                     raise nav_exc
                                 continue
                             raise
-                    try:
-                        page.wait_for_function(
-                            "() => !!document.querySelector('ui-job-tile') || !!document.querySelector('table.db-table-one tbody tr')",
-                            timeout=20000,
-                        )
-                    except Exception:
-                        reason, title = inspect_page_issue(page, board=True)
-                        if _sign_in_redirect(reason, page.url):
-                            if not retried:
-                                retry.append(target)
-                                print(f"[discovery] {target['company']} redirected to sign-in, queued for retry")
-                                continue
-                            reason = "login_redirect"
+                    reason = restricted = None
+                    if response.status in (401, 403):
+                        restricted = f"http_{response.status}"
+                    else:
+                        try:
+                            page.wait_for_function(
+                                "() => !!document.querySelector('ui-job-tile, table.db-table-one tbody tr')",
+                                timeout=20000,
+                            )
+                        except PlaywrightTimeoutError:
+                            reason, title = inspect_page_issue(page, board=True)
+                            restricted = _access_issue(reason, page.url)
+                    if restricted:
+                        if not retried:
+                            retry.append(target)
+                            print(f"[discovery] {target['company']} queued for retry ({restricted})")
+                        else:
+                            counts["blocked"] += 1
+                            print(f"::warning::[discovery] {target['company']} skipped after retry ({restricted})")
+                        continue
+                    if reason:
                         if reason == "empty":
                             counts["empty"] += 1
                             print(f"[discovery] {target['company']} empty (final={page.url.split('?')[0]}, title={title!r})")
@@ -285,7 +302,6 @@ def run():
                                 f"({reason}, url={target['url']}, final={page.url.split('?')[0]}, title={title!r})"
                             )
                         continue
-                    counts["success"] += 1
 
                     if page.locator("ui-job-tile").count() > 0:
                         for _ in range(MAX_LOAD_MORE):
@@ -362,8 +378,10 @@ def run():
                                 page.wait_for_timeout(2000)
                             except Exception:
                                 break
+                    counts["success"] += 1
                 except Exception as exc:
                     counts["failed"] += 1
+                    counts["errors"] += 1
                     print(f"::warning::[discovery] {target['company']} error ({target['url']}): {exc}")
                 finally:
                     context.close()
@@ -372,14 +390,16 @@ def run():
 
     print(
         f"Phase 1: discovered {len(discovered)} new sustainability jobs "
-        f"(success={counts['success']}, empty={counts['empty']}, failed={counts['failed']})."
+        f"(success={counts['success']}, empty={counts['empty']}, blocked={counts['blocked']}, failed={counts['failed']})."
     )
-    if counts["failed"] and counts["failed"] == len(targets):
-        raise RuntimeError(f"All {counts['failed']} job board visits failed")
+    if counts["blocked"] == len(targets):
+        print("::warning::All Darwinbox boards blocked access. No listings could be checked.")
     saved, failed = asyncio.run(_fetch_details(supabase, discovered)) if discovered else (0, 0)
     print(f"Darwinbox done (saved={saved}, failed={failed}).")
     if failed:
         raise RuntimeError(f"{failed} Darwinbox upserts failed")
+    if counts["errors"] or (counts["failed"] and not (counts["success"] or counts["empty"])):
+        raise RuntimeError(f"Job board visits failed: {counts['failed']}")
 
 
 if __name__ == "__main__":

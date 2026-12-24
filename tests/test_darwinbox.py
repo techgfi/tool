@@ -396,19 +396,19 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
             redirect_stdout(io.StringIO()),
         ):
             sync_pw.return_value.__enter__.return_value.chromium.launch.return_value = sync_browser
-            with self.assertRaisesRegex(RuntimeError, "All 1 job board visits failed"):
+            with self.assertRaisesRegex(RuntimeError, "Job board visits failed: 1"):
                 sustain.run()
 
-    def test_sustain_retries_sign_in_once_and_preserves_total_failure(self):
+    def test_sustain_retries_restricted_boards_and_warns(self):
         sustain = _load_sustain_darwinbox()
         boards = [
             {"id": i, "company_name": name, "jobs_page_url": f"https://{name}.darwinbox.in/allJobs",
              "ats_detected": "darwinbox"}
             for i, name in enumerate(("brigade", "acuity"))
         ]
-        for recovered in (True, False):
+        for outcome in ("empty", "blocked", "timeout", "broken"):
             browser = MagicMock()
-            urls = ["https://brigade.darwinbox.in/user/login", "https://acuity.okta.com/app/login-sso"]
+            urls = ["https://brigade.darwinbox.in/ms/candidatev2/error-page/not-allowed", "https://acuity.okta.com/app/login-sso"]
             contexts = []
             for url in urls * 2:
                 context = MagicMock()
@@ -418,27 +418,57 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
                 page.wait_for_function.side_effect = TimeoutError()
                 contexts.append(context)
             browser.new_context.side_effect = contexts
-            issues = [("login_redirect", ""), ("timeout", "")] * 2
-            if recovered:
+            issues = [("timeout", "")] * 4
+            if outcome != "blocked":
                 contexts[-1].new_page.return_value.url = boards[-1]["jobs_page_url"]
-                issues[-1] = ("empty", "Open Jobs")
+                if outcome == "empty":
+                    issues[-1] = ("empty", "Open Jobs")
+                if outcome == "broken":
+                    contexts[-1].new_page.return_value.wait_for_function.side_effect = ValueError("bug")
             with (
                 patch.object(sustain, "create_supabase_from_env"),
                 patch.object(sustain, "fetch_all_rows", return_value=boards),
                 patch.object(sustain, "load_existing_urls", return_value=set()),
                 patch.object(sustain, "sync_playwright") as pw,
+                patch.object(sustain, "PlaywrightTimeoutError", TimeoutError),
                 patch.object(sustain, "inspect_page_issue", side_effect=issues),
                 patch.object(sustain.time, "sleep") as sleep,
                 redirect_stdout(io.StringIO()) as output,
             ):
                 pw.return_value.__enter__.return_value.chromium.launch.return_value = browser
-                if recovered:
-                    sustain.run()
-                    self.assertIn("empty=1, failed=1", output.getvalue())
-                else:
-                    with self.assertRaisesRegex(RuntimeError, "All 2 job board visits failed"):
+                if outcome in ("timeout", "broken"):
+                    with self.assertRaisesRegex(RuntimeError, "Job board visits failed: 1"):
                         sustain.run()
+                else:
+                    sustain.run()
+                    if outcome == "empty":
+                        self.assertIn("empty=1, blocked=1, failed=0", output.getvalue())
+                    else:
+                        self.assertIn("blocked=2, failed=0", output.getvalue())
+                        self.assertIn("::warning::All Darwinbox boards blocked", output.getvalue())
             sleep.assert_called_once_with(60)
             self.assertEqual(browser.new_context.call_count, 4)
             for context in contexts:
                 context.close.assert_called_once()
+
+    def test_sustain_upsert_failure_still_fails_run(self):
+        sustain = _load_sustain_darwinbox()
+        url = "https://acme.darwinbox.in/allJobs"
+        boards = [{"id": 1, "company_name": "Acme", "jobs_page_url": url, "ats_detected": "darwinbox"}]
+        page = MagicMock(url=url)
+        page.goto.return_value.status = 200
+        page.locator.return_value.count.return_value = 1
+        page.locator.return_value.first.is_visible.return_value = False
+        with (
+            patch.object(sustain, "create_supabase_from_env"),
+            patch.object(sustain, "fetch_all_rows", return_value=boards),
+            patch.object(sustain, "load_existing_urls", return_value=set()),
+            patch.object(sustain, "sync_playwright") as pw,
+            patch.object(sustain, "_safe_inner", return_value="Sustainability Manager"),
+            patch.object(sustain, "_safe_attr", return_value="/jobs/1"),
+            patch.object(sustain, "_fetch_details", return_value=(0, 1)),
+        ):
+            browser = pw.return_value.__enter__.return_value.chromium.launch.return_value
+            browser.new_context.return_value.new_page.return_value = page
+            with self.assertRaisesRegex(RuntimeError, "1 Darwinbox upserts failed"):
+                sustain.run()
