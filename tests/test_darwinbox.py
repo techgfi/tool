@@ -398,3 +398,47 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
             sync_pw.return_value.__enter__.return_value.chromium.launch.return_value = sync_browser
             with self.assertRaisesRegex(RuntimeError, "All 1 job board visits failed"):
                 sustain.run()
+
+    def test_sustain_retries_sign_in_once_and_preserves_total_failure(self):
+        sustain = _load_sustain_darwinbox()
+        boards = [
+            {"id": i, "company_name": name, "jobs_page_url": f"https://{name}.darwinbox.in/allJobs",
+             "ats_detected": "darwinbox"}
+            for i, name in enumerate(("brigade", "acuity"))
+        ]
+        for recovered in (True, False):
+            browser = MagicMock()
+            urls = ["https://brigade.darwinbox.in/user/login", "https://acuity.okta.com/app/login-sso"]
+            contexts = []
+            for url in urls * 2:
+                context = MagicMock()
+                page = context.new_page.return_value
+                page.url = url
+                page.goto.return_value.status = 200
+                page.wait_for_function.side_effect = TimeoutError()
+                contexts.append(context)
+            browser.new_context.side_effect = contexts
+            issues = [("login_redirect", ""), ("timeout", "")] * 2
+            if recovered:
+                contexts[-1].new_page.return_value.url = boards[-1]["jobs_page_url"]
+                issues[-1] = ("empty", "Open Jobs")
+            with (
+                patch.object(sustain, "create_supabase_from_env"),
+                patch.object(sustain, "fetch_all_rows", return_value=boards),
+                patch.object(sustain, "load_existing_urls", return_value=set()),
+                patch.object(sustain, "sync_playwright") as pw,
+                patch.object(sustain, "inspect_page_issue", side_effect=issues),
+                patch.object(sustain.time, "sleep") as sleep,
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                pw.return_value.__enter__.return_value.chromium.launch.return_value = browser
+                if recovered:
+                    sustain.run()
+                    self.assertIn("empty=1, failed=1", output.getvalue())
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "All 2 job board visits failed"):
+                        sustain.run()
+            sleep.assert_called_once_with(60)
+            self.assertEqual(browser.new_context.call_count, 4)
+            for context in contexts:
+                context.close.assert_called_once()

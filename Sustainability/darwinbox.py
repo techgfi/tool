@@ -2,6 +2,8 @@ import asyncio
 from collections import Counter
 from pathlib import Path
 import sys
+import time
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from playwright.async_api import async_playwright
@@ -190,6 +192,24 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
     return await batch.finish()
 
 
+def _board_visits(targets, retry):
+    # Finish the first pass before retrying blocked boards in fresh contexts.
+    for target in targets:
+        yield target, False
+    if retry:
+        print(f"[discovery] retrying {len(retry)} sign-in redirects in 60 seconds")
+        time.sleep(60)
+        for target in retry:
+            yield target, True
+
+
+def _sign_in_redirect(reason, url):
+    host = urlparse(url).hostname or ""
+    return reason == "login_redirect" or (
+        reason == "timeout" and (host.endswith(".okta.com") or host == "login.microsoftonline.com")
+    )
+
+
 def run():
     supabase = create_supabase_from_env()
     rows = fetch_all_rows(
@@ -218,7 +238,8 @@ def run():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
-            for target in targets:
+            retry = []
+            for target, retried in _board_visits(targets, retry):
                 context = browser.new_context(viewport={"width": 1920, "height": 1080}, user_agent=USER_AGENT)
                 context.route("**/*", block_non_essential_resources)
                 page = context.new_page()
@@ -248,6 +269,12 @@ def run():
                         )
                     except Exception:
                         reason, title = inspect_page_issue(page, board=True)
+                        if _sign_in_redirect(reason, page.url):
+                            if not retried:
+                                retry.append(target)
+                                print(f"[discovery] {target['company']} redirected to sign-in, queued for retry")
+                                continue
+                            reason = "login_redirect"
                         if reason == "empty":
                             counts["empty"] += 1
                             print(f"[discovery] {target['company']} empty (final={page.url.split('?')[0]}, title={title!r})")
