@@ -30,16 +30,13 @@ const WORKFLOWS = {
     "level1&2.yml",
     "level3.yml",
     "darwinbox.yml",
-    "freshteam.yml",
     "keka.yml",
     "lever.yml",
     "smart.yml",
     "workable.yml",
     "zoho.yml",
     "sustain-eightfold.yml",
-    "sustain-keka.yml",
     "sustain-smart.yml",
-    "sustain-workable.yml",
     "sustain-workday.yml",
     "sustain-zoho.yml",
     "sustain_oracle_cloude.yml",
@@ -51,12 +48,12 @@ const WORKFLOWS = {
 
 const GITHUB_API = "https://api.github.com";
 
-/** Attempts per workflow (17 * 2 = 34, safely under Cloudflare Free's 50-subrequest limit). */
+/** Attempts per workflow (14 * 2 = 28, safely under Cloudflare Free's 50-subrequest limit). */
 const MAX_ATTEMPTS = 2;
 
 /**
  * Workflows dispatched at once. GitHub applies a secondary rate limit to bursts
- * of writes, and a batch of 17 sent in parallel sits close enough to it to be
+ * of writes, and a batch of 14 sent in parallel sits close enough to it to be
  * worth spreading out - the whole batch still finishes in a few seconds.
  */
 const CONCURRENCY = 5;

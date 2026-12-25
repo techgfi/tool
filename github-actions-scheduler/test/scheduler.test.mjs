@@ -53,11 +53,11 @@ async function runScheduled({ cron, env = ENV, respond }) {
 
 const eventsIn = (logs) => logs.map((line) => JSON.parse(line));
 
-test("main batch dispatches the 17 non-level-5, non-staggered workflows", async () => {
+test("main batch dispatches the 14 non-level-5, non-staggered workflows", async () => {
   const { calls, thrown } = await runScheduled({ cron: MAIN_CRON });
 
   assert.equal(thrown, null);
-  assert.equal(calls.length, 17);
+  assert.equal(calls.length, 14);
 
   const dispatched = calls.map((call) =>
     decodeURIComponent(call.url.split("/actions/workflows/")[1].replace("/dispatches", "")),
@@ -65,7 +65,7 @@ test("main batch dispatches the 17 non-level-5, non-staggered workflows", async 
   assert.ok(!dispatched.includes("level5.yml"));
   assert.ok(!dispatched.includes("level5_sustain.yml"));
   assert.ok(!dispatched.includes("sustain-darwinbox.yml"));
-  assert.equal(new Set(dispatched).size, 17, "no workflow dispatched twice");
+  assert.equal(new Set(dispatched).size, 14, "no workflow dispatched twice");
 });
 
 test("sustain-darwinbox is staggered off darwinbox.yml", async () => {
@@ -120,11 +120,11 @@ test("every dispatch logs its GitHub response status", async () => {
   const { logs } = await runScheduled({ cron: MAIN_CRON });
 
   const dispatches = eventsIn(logs).filter((e) => e.event === "dispatch");
-  assert.equal(dispatches.length, 17);
+  assert.equal(dispatches.length, 14);
   assert.ok(dispatches.every((d) => d.status === 204 && d.ok === true));
 
   const complete = eventsIn(logs).find((e) => e.event === "batch_complete");
-  assert.equal(complete.triggered, 17);
+  assert.equal(complete.triggered, 14);
   assert.equal(complete.failed, 0);
 });
 
@@ -380,7 +380,7 @@ test("worst-case main batch stays within Cloudflare Free 50-subrequest limit", a
       respond: () => new Response("boom", { status: 500 }),
     });
     assert.ok(thrown);
-    assert.equal(calls.length, 34);
+    assert.equal(calls.length, 28);
     assert.ok(calls.length < 50);
   } finally {
     globalThis.setTimeout = realSetTimeout;

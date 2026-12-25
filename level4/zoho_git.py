@@ -13,7 +13,15 @@ import requests
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs, open_pending_job
+from level4.pipeline import (
+    EnrichmentBatch,
+    check_discovery,
+    check_navigation,
+    filter_boards_to_poll,
+    insert_new_jobs,
+    open_pending_job,
+    resolve_published_date,
+)
 from scraper_utils import (
     PageGone,
     USER_AGENT,
@@ -252,10 +260,14 @@ async def _fetch_html_pw(context, url: str, wait_ms: int = 2000, *, job_detail=F
 async def run_discovery(supabase) -> int:
     start = time.time()
     companies = fetch_all_rows(
-        lambda: supabase.table("ats_website").select("id, ats_name, ats_url").order("id")
+        lambda: supabase.table("ats_website").select("id, ats_name, ats_url, poll_frequency").order("id")
     )
-    zoho_companies = [c for c in companies if str(c.get("ats_name") or "").strip().lower() == "zoho recruit"]
+    zoho_companies = filter_boards_to_poll(
+        [c for c in companies if str(c.get("ats_name") or "").strip().lower() == "zoho recruit"]
+    )
     print(f"Found {len(zoho_companies)} Zoho Recruit companies.")
+    if not zoho_companies:
+        return 0
 
     sem = asyncio.Semaphore(CONCURRENCY)
     all_scrapes, all_jobs = [], []
@@ -312,7 +324,7 @@ async def run_enrichment(supabase):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=PENDING_DAYS)).isoformat()
     res = retry_call(
         lambda: supabase.table(JOBS_TABLE)
-        .select("id, job_url, scrapes!inner(ats_website!inner(ats_name))")
+        .select("id, job_url, published_date, created_at, scrapes!inner(ats_website!inner(ats_name))")
         .eq("is_active", True)
         .is_("original_description", "null")
         .gte("created_at", cutoff)
@@ -359,7 +371,9 @@ async def run_enrichment(supabase):
                     "title": details["title"] or None,
                     "original_description": details["description"],
                     "job_type": normalize_job_type(details["job_type"]) or (details["job_type"] or None),
-                    "published_date": posted,
+                    "published_date": resolve_published_date(
+                        posted, job.get("published_date"), job.get("created_at")
+                    ),
                     "min_exp": min_exp,
                     "max_exp": max_exp,
                     "location": details["raw_location"] or None,

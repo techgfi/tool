@@ -16,7 +16,15 @@ import requests
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs, open_pending_job
+from level4.pipeline import (
+    EnrichmentBatch,
+    check_discovery,
+    check_navigation,
+    filter_boards_to_poll,
+    insert_new_jobs,
+    open_pending_job,
+    resolve_published_date,
+)
 from scraper_utils import (
     USER_AGENT,
     block_non_essential_resources,
@@ -264,10 +272,14 @@ def _insert_jobs(supabase, jobs: list[dict]) -> int:
 def run_discovery(supabase) -> int:
     start = time.time()
     companies = fetch_all_rows(
-        lambda: supabase.table("ats_website").select("id, ats_name, ats_url").order("id")
+        lambda: supabase.table("ats_website").select("id, ats_name, ats_url, poll_frequency").order("id")
     )
-    sr_companies = [c for c in companies if str(c.get("ats_name") or "").strip().lower() == "smartrecruiters"]
+    sr_companies = filter_boards_to_poll(
+        [c for c in companies if str(c.get("ats_name") or "").strip().lower() == "smartrecruiters"]
+    )
     print(f"Found {len(sr_companies)} SmartRecruiters companies.")
+    if not sr_companies:
+        return 0
 
     existing_urls, existing_ids = _load_existing_smartrecruiters_keys(supabase)
     all_scrapes = []
@@ -378,7 +390,7 @@ def fetch_pending_jobs(supabase) -> list[dict]:
     res = retry_call(
         lambda: supabase.table(JOBS_TABLE)
         .select(
-            "id, job_url, location, job_type, department, industry, published_date, "
+            "id, job_url, location, job_type, department, industry, published_date, created_at, "
             "scrapes!inner(ats_website!inner(ats_name))"
         )
         .eq("is_active", True)
@@ -489,7 +501,9 @@ async def run_enrichment(supabase):
                     "job_type": detail.get("job_type") or job.get("job_type"),
                     "department": detail.get("department") or job.get("department"),
                     "industry": detail.get("industry") or job.get("industry"),
-                    "published_date": detail.get("published_date") or job.get("published_date"),
+                    "published_date": resolve_published_date(
+                        detail.get("published_date"), job.get("published_date"), job.get("created_at")
+                    ),
                 }
                 await batch.save(job["id"], payload)
             else:
@@ -516,7 +530,9 @@ async def run_enrichment(supabase):
                             "job_type": scraped.get("job_type") or job.get("job_type"),
                             "department": scraped.get("department") or job.get("department"),
                             "industry": scraped.get("industry") or job.get("industry"),
-                            "published_date": scraped.get("published_date") or job.get("published_date"),
+                            "published_date": resolve_published_date(
+                                scraped.get("published_date"), job.get("published_date"), job.get("created_at")
+                            ),
                         }
                         await batch.save(job["id"], payload)
                     finally:
