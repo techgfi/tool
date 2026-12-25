@@ -12,7 +12,15 @@ from playwright.sync_api import sync_playwright
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs, open_pending_job
+from level4.pipeline import (
+    EnrichmentBatch,
+    check_discovery,
+    check_navigation,
+    filter_boards_to_poll,
+    insert_new_jobs,
+    open_pending_job,
+    resolve_published_date,
+)
 from scraper_utils import (
     USER_AGENT,
     block_non_essential_resources,
@@ -202,10 +210,14 @@ def scrape_site(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
 def run_discovery(supabase) -> int:
     start = time.time()
     companies = fetch_all_rows(
-        lambda: supabase.table("ats_website").select("id, ats_name, ats_url").order("id")
+        lambda: supabase.table("ats_website").select("id, ats_name, ats_url, poll_frequency").order("id")
     )
-    db_companies = [c for c in companies if str(c.get("ats_name") or "").strip().lower() == "darwinbox"]
+    db_companies = filter_boards_to_poll(
+        [c for c in companies if str(c.get("ats_name") or "").strip().lower() == "darwinbox"]
+    )
     print(f"Found {len(db_companies)} Darwinbox companies.")
+    if not db_companies:
+        return 0
 
     all_jobs, all_scrapes = [], []
     with sync_playwright() as p:
@@ -257,7 +269,7 @@ def fetch_pending_jobs(supabase) -> list[dict]:
     res = retry_call(
         lambda: supabase.table(JOBS_TABLE)
         .select(
-            "id, job_url, location, job_type, department, published_date, "
+            "id, job_url, location, job_type, department, published_date, created_at, "
             "scrapes!inner(ats_website!inner(ats_name))"
         )
         .eq("is_active", True)
@@ -397,7 +409,9 @@ async def run_enrichment(supabase):
                         "location": scraped.get("location") or job.get("location"),
                         "job_type": normalize_job_type(scraped.get("job_type")) or scraped.get("job_type") or job.get("job_type"),
                         "department": scraped.get("department") or job.get("department"),
-                        "published_date": posted or job.get("published_date"),
+                        "published_date": resolve_published_date(
+                            posted, job.get("published_date"), job.get("created_at")
+                        ),
                         "min_exp": min_exp,
                         "max_exp": max_exp,
                     }

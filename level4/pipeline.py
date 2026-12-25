@@ -1,9 +1,75 @@
 """Shared discovery and enrichment checks for regular job boards."""
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+import re
 
 from scraper_utils import PageGone, dedupe_by_url, navigate_pending, retry_call
+
+VALID_POLL_FREQUENCIES = {"daily", "weekly", "paused"}
+
+
+def _iso_date(value, *, allow_timestamp=False):
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if allow_timestamp:
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            dt = None
+        if dt is not None:
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc)
+            return dt.date().isoformat()
+        raw = raw[:10]
+    try:
+        return date.fromisoformat(raw).isoformat()
+    except ValueError:
+        return None
+
+
+def filter_boards_to_poll(rows, now=None):
+    """Respect ats_website.poll_frequency: daily (default), weekly (Mondays UTC), or paused."""
+    now = now or datetime.now(timezone.utc)
+    weekly_window = now.weekday() == 0
+    selected = []
+    paused = 0
+    off_schedule = 0
+    for row in rows:
+        raw_freq = row.get("poll_frequency")
+        freq = str(raw_freq).strip().lower() if raw_freq not in (None, "") else "daily"
+        if freq not in VALID_POLL_FREQUENCIES:
+            print(f"::warning::Unknown poll_frequency {freq!r} for board {row.get('id')}; treating as daily.")
+            freq = "daily"
+        if freq == "paused":
+            paused += 1
+        elif freq == "weekly" and not weekly_window:
+            off_schedule += 1
+        else:
+            selected.append(row)
+    if paused or off_schedule:
+        print(f"Skipping {paused} paused and {off_schedule} off-schedule weekly boards (poll_frequency).")
+    return selected
+
+
+def resolve_published_date(extracted, existing, created_at):
+    """Prefer valid extracted posting date, then existing DB value, then UTC discovery date."""
+    return (
+        _iso_date(extracted)
+        or _iso_date(existing)
+        or _iso_date(created_at, allow_timestamp=True)
+    )
+
+
+def _format_worker_error(exc):
+    msg = str(exc)
+    first_line = next((line.strip() for line in msg.splitlines() if line.strip()), "")
+    if not first_line:
+        return ""
+    # Strip URL query strings/fragments so tokens like Zoho's ?digest=... never leak to CI logs.
+    sanitized = re.sub(r"(https?://[^\s?#]+)[?#]\S*", r"\1", first_line)
+    return sanitized[:160]
 
 
 def insert_new_jobs(supabase, jobs):
@@ -136,8 +202,10 @@ class EnrichmentBatch:
             if isinstance(result, PageGone):
                 await self.retire(job)
             elif isinstance(result, Exception):
+                detail = _format_worker_error(result)
+                suffix = f": {detail}" if detail else ""
                 print(
-                    f"::warning::Job {job['id']} extraction failed ({type(result).__name__})"
+                    f"::warning::Job {job['id']} extraction failed ({type(result).__name__}{suffix})"
                 )
 
     def finish(self):

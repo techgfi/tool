@@ -16,7 +16,7 @@ with no daylight saving, so each UTC time maps to exactly one IST time all year.
 
 | IST            | UTC            | Cron expression  | Workflows |
 | -------------- | -------------- | ---------------- | --------- |
-| 12:00 and 16:00 | 06:30 and 10:30 | `30 6,10 * * *` | the 17 main-batch workflows (excluding `sustain-darwinbox.yml` and level 5) |
+| 12:00 and 16:00 | 06:30 and 10:30 | `30 6,10 * * *` | the 14 main-batch workflows (excluding `sustain-darwinbox.yml` and level 5) |
 | 12:15 and 16:15 | 06:45 and 10:45 | `45 6,10 * * *` | `sustain-darwinbox.yml` (staggered off `darwinbox.yml`) |
 | 13:00 and 17:00 | 07:30 and 11:30 | `30 7,11 * * *` | `level5.yml`, `level5_sustain.yml` |
 
@@ -89,9 +89,9 @@ github-actions-scheduler -> Logs**, since `[observability]` is enabled.
 Every run emits one JSON line per workflow with the GitHub response status:
 
 ```json
-{"event":"batch_start","cron":"30 6,10 * * *","scheduledIst":"2026-09-09 12:00 IST","workflows":17}
+{"event":"batch_start","cron":"30 6,10 * * *","scheduledIst":"2026-09-09 12:00 IST","workflows":14}
 {"event":"dispatch","workflow":"level1&2.yml","ok":true,"status":204,"attempts":1}
-{"event":"batch_complete","cron":"30 6,10 * * *","triggered":17,"failed":0,"durationMs":2411}
+{"event":"batch_complete","cron":"30 6,10 * * *","triggered":14,"failed":0,"durationMs":2411}
 ```
 
 A successful `workflow_dispatch` is **HTTP 204** with no body. Common failures:
@@ -103,7 +103,7 @@ A successful `workflow_dispatch` is **HTTP 204** with no body. Common failures:
 | 404 | Workflow file name wrong, or the token cannot see the repo |
 | 422 | `main` is not a valid ref, or the workflow has no `workflow_dispatch:` trigger |
 
-Transient failures (5xx, 429, rate-limited 403) are retried up to 3 times with
+Transient failures (5xx, 429, rate-limited 403) are retried up to 2 attempts with
 backoff. If any workflow still fails, the run throws so it is flagged as a
 failed invocation in the dashboard.
 

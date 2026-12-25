@@ -3,7 +3,15 @@ import sys
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from level4.pipeline import EnrichmentBatch, check_discovery, insert_new_jobs
+from datetime import datetime, timezone
+
+from level4.pipeline import (
+    EnrichmentBatch,
+    check_discovery,
+    filter_boards_to_poll,
+    insert_new_jobs,
+    resolve_published_date,
+)
 
 
 class RejectedWrite(Exception):
@@ -143,3 +151,44 @@ class EnrichmentTests(unittest.IsolatedAsyncioTestCase):
             table.insert.return_value.execute.side_effect = Conflict()
             self.assertEqual(insert_new_jobs(db, [row]), 0 if committed else 1)
             table.insert.assert_called_once()
+
+    def test_poll_frequency_skips_paused_and_off_window_weekly_boards(self):
+        rows = [
+            {"id": "d", "poll_frequency": "daily"},
+            {"id": "w", "poll_frequency": "weekly"},
+            {"id": "p", "poll_frequency": "paused"},
+            {"id": "t", "poll_frequency": "paussed"},
+            {"id": "x"},
+        ]
+        mon_morning = datetime(2026, 12, 28, 6, 30, tzinfo=timezone.utc)
+        mon_afternoon = datetime(2026, 12, 28, 10, 30, tzinfo=timezone.utc)
+        tue_morning = datetime(2026, 12, 29, 6, 30, tzinfo=timezone.utc)
+        with patch("builtins.print") as log:
+            self.assertEqual([r["id"] for r in filter_boards_to_poll(rows, mon_morning)], ["d", "w", "t", "x"])
+            self.assertEqual([r["id"] for r in filter_boards_to_poll(rows, mon_afternoon)], ["d", "w", "t", "x"])
+            self.assertEqual([r["id"] for r in filter_boards_to_poll(rows, tue_morning)], ["d", "t", "x"])
+        output = " ".join(str(call.args[0]) for call in log.call_args_list)
+        self.assertIn("Unknown poll_frequency 'paussed'", output)
+        self.assertIn("1 paused and 1 off-schedule weekly", output)
+
+    def test_resolve_published_date_precedence_and_validation(self):
+        self.assertEqual(resolve_published_date("2026-12-20", "2026-12-01", "2026-12-25T06:00:00Z"), "2026-12-20")
+        self.assertEqual(resolve_published_date("   ", "2026-12-01", "2026-12-25T06:00:00Z"), "2026-12-01")
+        self.assertEqual(resolve_published_date("not-a-date", "   ", "2026-12-25T23:30:00-05:00"), "2026-12-26")
+        self.assertIsNone(resolve_published_date("2026-02-30", "2026-99-99", "abcd-ef-ghT00:00:00Z"))
+
+    async def test_run_workers_sanitizes_urls_and_blank_error_messages(self):
+        batch = EnrichmentBatch(MagicMock(), 2)
+
+        async def worker(job):
+            if job["id"] == 1:
+                raise RuntimeError("Navigation failed at https://example.zohorecruit.com/job?digest=SECRET#frag")
+            raise RuntimeError("   \n  ")
+
+        with patch("builtins.print") as log:
+            await batch.run_workers([{"id": 1}, {"id": 2}], worker)
+        messages = [str(call.args[0]) for call in log.call_args_list]
+        self.assertIn("https://example.zohorecruit.com/job", messages[0])
+        self.assertNotIn("SECRET", messages[0])
+        self.assertNotIn("digest", messages[0])
+        self.assertTrue(messages[1].endswith("(RuntimeError)"))

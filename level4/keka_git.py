@@ -12,13 +12,22 @@ from playwright.sync_api import sync_playwright
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs, open_pending_job
+from level4.pipeline import (
+    EnrichmentBatch,
+    check_discovery,
+    check_navigation,
+    filter_boards_to_poll,
+    insert_new_jobs,
+    open_pending_job,
+    resolve_published_date,
+)
 from scraper_utils import (
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
     clean_text,
     create_supabase_from_env,
+    extract_jsonld_jobposting,
     fetch_all_rows,
     normalize_job_type,
     parse_experience_range,
@@ -114,10 +123,14 @@ def scrape_keka_jobs(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]
 def run_stage_1_discovery(supabase) -> int:
     start = time.time()
     companies = fetch_all_rows(
-        lambda: supabase.table("ats_website").select("id, ats_name, ats_url").order("id")
+        lambda: supabase.table("ats_website").select("id, ats_name, ats_url, poll_frequency").order("id")
     )
-    keka_companies = [c for c in companies if str(c.get("ats_name") or "").strip().lower() == "keka"]
+    keka_companies = filter_boards_to_poll(
+        [c for c in companies if str(c.get("ats_name") or "").strip().lower() == "keka"]
+    )
     print(f"Found {len(keka_companies)} Keka companies.")
+    if not keka_companies:
+        return 0
 
     all_jobs, all_scrapes = [], []
     with sync_playwright() as p:
@@ -158,7 +171,7 @@ def fetch_pending_jobs(supabase) -> list[dict]:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=PENDING_DAYS)).isoformat()
     res = retry_call(
         lambda: supabase.table(JOBS_TABLE)
-        .select("id, job_url, location, department, scrapes!inner(ats_website!inner(ats_name))")
+        .select("id, job_url, location, department, published_date, created_at, scrapes!inner(ats_website!inner(ats_name))")
         .eq("is_active", True)
         .is_("original_description", "null")
         .gte("created_at", cutoff)
@@ -211,6 +224,20 @@ async def scrape_job_async(batch: EnrichmentBatch, context, row: dict, semaphore
             if not description:
                 return
 
+            extracted_date = None
+            try:
+                posting = extract_jsonld_jobposting(await page.content())
+                if posting and posting.get("datePosted"):
+                    extracted_date = parse_posted_date(posting["datePosted"])
+                if not extracted_date:
+                    meta_date = page.locator('meta[itemprop="datePosted"], meta[property="article:published_time"]').first
+                    if await meta_date.count() > 0:
+                        extracted_date = parse_posted_date(
+                            await meta_date.get_attribute("content", timeout=2000)
+                        )
+            except Exception as exc:
+                print(f"::warning::Job {job_id} date extraction skipped ({type(exc).__name__})")
+
             min_exp, max_exp = parse_experience_range(experience_text)
             payload = {
                 "original_description": description,
@@ -218,6 +245,9 @@ async def scrape_job_async(batch: EnrichmentBatch, context, row: dict, semaphore
                 "max_exp": max_exp,
                 "job_type": normalize_job_type(job_type) or (job_type or None),
                 "department": department or row.get("department"),
+                "published_date": resolve_published_date(
+                    extracted_date, row.get("published_date"), row.get("created_at")
+                ),
                 # Detail-page ki-location always wins over Stage 1's ambiguous span.font-large.
                 "location": extracted_location or row.get("location"),
             }

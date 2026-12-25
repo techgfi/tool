@@ -64,11 +64,6 @@ ATS_CONFIG: Dict[str, Dict[str, object]] = {
         "domains": ("taleo.net",),
         "regex": r"https?://([^./?#]+)\.taleo\.net(?:/careersection/([^/?#]+)(?=/jobsearch\.ftl|/|$))?",
     },
-    "Freshteam": {
-        "domains": ("freshteam.com",),
-        "regex": r"https?://([^./?#]+)\.freshteam\.com",
-        "template": "https://{0}.freshteam.com/jobs",
-    },
     "Recruiterbox": {
         "domains": ("recruiterbox.com",),
         "regex": r"recruiterbox\.com/([^/?#]+)",
@@ -359,8 +354,13 @@ async def run() -> None:
         lambda: supabase.table("ats_website").select("company_id").order("company_id")
     )
     existing_ids = {str(r["company_id"]) for r in ats_rows if r.get("company_id") is not None}
+    def _norm_homepage(url):
+        cleaned = str(url or "").strip().lower()
+        cleaned = re.sub(r"^https?://(?:www\.)?", "", cleaned)
+        return cleaned.rstrip("/")
+
     existing_homepages = {
-        str(c["homepage_url"]).strip().lower()
+        _norm_homepage(c["homepage_url"])
         for c in companies
         if str(c["id"]) in existing_ids and c.get("homepage_url")
     }
@@ -373,7 +373,7 @@ async def run() -> None:
             continue
         if str(c["id"]) in existing_ids:
             continue
-        homepage = str(c.get("homepage_url") or "").strip().lower()
+        homepage = _norm_homepage(c.get("homepage_url"))
         if homepage and homepage in existing_homepages:
             continue
         pending.append(c)
