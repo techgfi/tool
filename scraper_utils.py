@@ -611,6 +611,15 @@ CHALLENGE_SELECTOR = (
 )
 
 
+ACCESS_ISSUE_REASONS = frozenset(
+    {"login_redirect", "challenge", "not_allowed", "http_401", "http_403"}
+)
+
+
+def http_block_reason(status) -> str | None:
+    return f"http_{status}" if status in (401, 403) else None
+
+
 def classify_page_issue(
     url: str,
     title: str = "",
@@ -623,8 +632,19 @@ def classify_page_issue(
     """Classify why a rendered page lacked expected job selectors."""
     if challenge_visible or _CHALLENGE_RE.search(title or "") or any(_CHALLENGE_RE.search(h or "") for h in headings):
         return "challenge"
-    if re.search(r"/(?:login|signin|sign-in)(?:/|$)", (urlparse(url or "").path or "").lower()):
+    parsed = urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    if (
+        re.search(r"/(?:login|signin|sign-in)(?:/|$)", path)
+        or host.endswith(".okta.com")
+        or host == "login.microsoftonline.com"
+    ):
         return "login_redirect"
+    if host.endswith((".darwinbox.in", ".darwinbox.com")) and path.rstrip("/").endswith(
+        "/error-page/not-allowed"
+    ):
+        return "not_allowed"
     if board and _EMPTY_BOARD_RE.search(body_text or ""):
         return "empty"
     return "timeout"

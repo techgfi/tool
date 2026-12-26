@@ -49,6 +49,30 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
             "login_redirect",
         )
         self.assertEqual(
+            classify_page_issue("https://acme.darwinbox.in/user/login"),
+            "login_redirect",
+        )
+        self.assertEqual(
+            classify_page_issue("https://acuitykp.okta.com/app/sso/saml"),
+            "login_redirect",
+        )
+        self.assertEqual(
+            classify_page_issue("https://login.microsoftonline.com/tenant/saml2"),
+            "login_redirect",
+        )
+        self.assertEqual(
+            classify_page_issue("https://acme.darwinbox.in/ms/candidatev2/error-page/not-allowed"),
+            "not_allowed",
+        )
+        self.assertEqual(
+            classify_page_issue("https://acme.darwinbox.com/ms/candidatev2/main/error-page/not-allowed/"),
+            "not_allowed",
+        )
+        self.assertEqual(
+            classify_page_issue("https://example.org/ms/candidatev2/error-page/not-allowed"),
+            "timeout",
+        )
+        self.assertEqual(
             classify_page_issue("https://acme.darwinbox.in/jobs/login-engineer"),
             "timeout",
         )
@@ -132,8 +156,36 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
         buf = io.StringIO()
         with redirect_stdout(buf):
             jobs, status = darwinbox_git.scrape_site(page, url, "s1")
-        self.assertEqual((jobs, status), ([], "failed"))
+        self.assertEqual((jobs, status), ([], "blocked"))
         self.assertIn("challenge", buf.getvalue())
+
+        # Access blocks (HTTP 401/403, SSO, not-allowed) return blocked without retrying.
+        for code in (401, 403):
+            page = MagicMock(url=url)
+            page.goto.return_value = MagicMock(status=code)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                jobs, status = darwinbox_git.scrape_site(page, url, "s1")
+            self.assertEqual((jobs, status), ([], "blocked"))
+            self.assertEqual(page.goto.call_count, 1)
+            self.assertIn(f"http_{code}", buf.getvalue())
+
+        for blocked_url, expected in (
+            ("https://acuitykp.okta.com/app/sso/saml", "login_redirect"),
+            ("https://acme.darwinbox.in/ms/candidatev2/error-page/not-allowed", "not_allowed"),
+        ):
+            page = MagicMock(url=blocked_url)
+            page.goto.return_value = MagicMock(status=200)
+            page.wait_for_function.side_effect = TimeoutError("timeout")
+            page.title.return_value = ""
+            page.locator.return_value.count.return_value = 0
+            page.locator.return_value.all_inner_texts.return_value = []
+            page.locator.return_value.inner_text.return_value = ""
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                jobs, status = darwinbox_git.scrape_site(page, url, "s1")
+            self.assertEqual((jobs, status), ([], "blocked"))
+            self.assertIn(expected, buf.getvalue())
 
         # Double navigation failure logs warning and returns failed.
         page = MagicMock(url=url)
@@ -231,7 +283,7 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
             buf = io.StringIO()
             with (
                 patch.object(scraper, "fetch_pending_jobs", return_value=jobs),
-                patch.object(scraper, "open_pending_job", new_callable=AsyncMock),
+                patch.object(scraper, "navigate_pending", new_callable=AsyncMock, return_value=MagicMock(status=200)),
                 patch.object(scraper, "has_closed_heading", return_value=False),
                 patch.object(scraper, "inspect_page_issue_async", return_value=("timeout", "")),
                 patch.object(scraper, "async_playwright") as playwright,
@@ -275,7 +327,7 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("scraper_utils.asyncio.sleep", new_callable=AsyncMock),
             patch.object(darwinbox_git, "fetch_pending_jobs", return_value=[{"id": 1, "job_url": url}]),
-            patch.object(darwinbox_git, "open_pending_job", new_callable=AsyncMock),
+            patch.object(darwinbox_git, "navigate_pending", new_callable=AsyncMock, return_value=MagicMock(status=200)),
             patch.object(darwinbox_git, "async_playwright") as playwright,
         ):
             playwright.return_value.__aenter__.return_value.chromium.launch = AsyncMock(
@@ -330,7 +382,7 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("scraper_utils.asyncio.sleep", new_callable=AsyncMock),
             patch.object(darwinbox_git, "fetch_pending_jobs", return_value=jobs),
-            patch.object(darwinbox_git, "open_pending_job", new_callable=AsyncMock),
+            patch.object(darwinbox_git, "navigate_pending", new_callable=AsyncMock, return_value=MagicMock(status=200)),
             patch.object(
                 darwinbox_git,
                 "extract_details_async",
@@ -399,6 +451,96 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "Job board visits failed: 1"):
                 sustain.run()
 
+    def test_darwinbox_discovery_warns_when_blocked_and_keeps_db_status(self):
+        darwinbox_git = _load_darwinbox()
+        boards = [
+            {"id": str(i), "ats_name": "Darwinbox", "ats_url": f"https://b{i}.darwinbox.in/allJobs", "poll_frequency": "daily"}
+            for i in range(2)
+        ]
+        for statuses, should_raise in [
+            (["blocked", "blocked"], False),
+            (["blocked", "empty"], False),
+            (["blocked", "failed"], True),
+        ]:
+            saved_scrapes = []
+
+            def fake_save(_db, scrapes, _jobs):
+                saved_scrapes.extend(scrapes)
+                return 0
+
+            browser = MagicMock()
+            buf = io.StringIO()
+            with (
+                patch.object(darwinbox_git, "fetch_all_rows", return_value=boards),
+                patch.object(darwinbox_git, "sync_playwright") as pw,
+                patch.object(darwinbox_git, "scrape_site", side_effect=[([], s) for s in statuses]),
+                patch.object(darwinbox_git, "save_scrapes_and_jobs", side_effect=fake_save),
+                redirect_stdout(buf),
+            ):
+                pw.return_value.__enter__.return_value.chromium.launch.return_value = browser
+                if should_raise:
+                    with self.assertRaisesRegex(RuntimeError, "All 1 job board visits failed"):
+                        darwinbox_git.run_discovery(MagicMock())
+                else:
+                    self.assertEqual(darwinbox_git.run_discovery(MagicMock()), 0)
+            self.assertEqual(
+                [s["status"] for s in saved_scrapes],
+                ["failed" if s == "blocked" else s for s in statuses],
+            )
+            if statuses == ["blocked", "blocked"]:
+                self.assertIn("::warning::All Darwinbox boards blocked", buf.getvalue())
+                self.assertIn("blocked=2, failed=0", buf.getvalue())
+
+    async def test_darwinbox_enrichment_warns_on_all_blocked_but_fails_on_unexpected_error(self):
+        darwinbox_git = _load_darwinbox()
+        url = "https://acme.darwinbox.in/jobs/1"
+        jobs = [{"id": i, "job_url": url} for i in range(4)]
+        browser = AsyncMock()
+        page = browser.new_context.return_value.new_page.return_value
+        page.url = url
+        page.wait_for_selector.side_effect = TimeoutError()
+        buf = io.StringIO()
+        with (
+            patch.object(darwinbox_git, "fetch_pending_jobs", return_value=jobs),
+            patch.object(
+                darwinbox_git,
+                "navigate_pending",
+                new_callable=AsyncMock,
+                side_effect=[MagicMock(status=403), MagicMock(status=401), MagicMock(status=200), MagicMock(status=200)],
+            ),
+            patch.object(darwinbox_git, "has_closed_heading", return_value=False),
+            patch.object(
+                darwinbox_git,
+                "inspect_page_issue_async",
+                side_effect=[("login_redirect", ""), ("not_allowed", "")],
+            ),
+            patch.object(darwinbox_git, "async_playwright") as pw,
+            redirect_stdout(buf),
+        ):
+            pw.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=browser)
+            await darwinbox_git.run_enrichment(MagicMock())
+        out = buf.getvalue()
+        self.assertIn("http_401=1", out)
+        self.assertIn("http_403=1", out)
+        self.assertIn("login_redirect=1", out)
+        self.assertIn("not_allowed=1", out)
+
+        buf = io.StringIO()
+        with (
+            patch.object(darwinbox_git, "fetch_pending_jobs", return_value=jobs[:2]),
+            patch.object(
+                darwinbox_git,
+                "navigate_pending",
+                new_callable=AsyncMock,
+                side_effect=[MagicMock(status=403), ValueError("bug")],
+            ),
+            patch.object(darwinbox_git, "async_playwright") as pw,
+            redirect_stdout(buf),
+        ):
+            pw.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=browser)
+            with self.assertRaisesRegex(RuntimeError, "No descriptions saved"):
+                await darwinbox_git.run_enrichment(MagicMock())
+
     def test_sustain_retries_restricted_boards_and_warns(self):
         sustain = _load_sustain_darwinbox()
         boards = [
@@ -418,11 +560,13 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
                 page.wait_for_function.side_effect = TimeoutError()
                 contexts.append(context)
             browser.new_context.side_effect = contexts
-            issues = [("timeout", "")] * 4
+            issues = [("not_allowed", ""), ("login_redirect", "")] * 2
             if outcome != "blocked":
                 contexts[-1].new_page.return_value.url = boards[-1]["jobs_page_url"]
                 if outcome == "empty":
                     issues[-1] = ("empty", "Open Jobs")
+                elif outcome == "timeout":
+                    issues[-1] = ("timeout", "")
                 if outcome == "broken":
                     contexts[-1].new_page.return_value.wait_for_function.side_effect = ValueError("bug")
             with (
