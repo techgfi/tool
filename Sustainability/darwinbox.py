@@ -3,7 +3,6 @@ from collections import Counter
 from pathlib import Path
 import sys
 import time
-from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from playwright.async_api import async_playwright
@@ -12,6 +11,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_pla
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
@@ -19,6 +19,7 @@ from scraper_utils import (
     create_supabase_from_env,
     fetch_all_rows,
     has_closed_heading,
+    http_block_reason,
     inspect_page_issue,
     inspect_page_issue_async,
     is_sustainability_title,
@@ -203,20 +204,6 @@ def _board_visits(targets, retry):
             yield target, True
 
 
-def _access_issue(reason, url):
-    if reason in {"login_redirect", "challenge"}:
-        return reason
-    if reason != "timeout":
-        return None
-    parsed = urlparse(url)
-    host = parsed.hostname or ""
-    if host.endswith(".okta.com") or host == "login.microsoftonline.com":
-        return "login_redirect"
-    if host.endswith((".darwinbox.in", ".darwinbox.com")) and parsed.path.rstrip("/").endswith("/error-page/not-allowed"):
-        return "not_allowed"
-    return None
-
-
 def run():
     supabase = create_supabase_from_env()
     rows = fetch_all_rows(
@@ -254,7 +241,7 @@ def run():
                     for attempt in range(2):
                         try:
                             response = page.goto(target["url"], timeout=45000, wait_until="domcontentloaded")
-                            if response is not None and response.status in (401, 403):
+                            if response is not None and http_block_reason(response.status):
                                 break
                             if response is None or response.status >= 400:
                                 status = response.status if response is not None else "no response"
@@ -271,10 +258,9 @@ def run():
                                     raise nav_exc
                                 continue
                             raise
-                    reason = restricted = None
-                    if response.status in (401, 403):
-                        restricted = f"http_{response.status}"
-                    else:
+                    reason = None
+                    restricted = http_block_reason(response.status if response is not None else None)
+                    if not restricted:
                         try:
                             page.wait_for_function(
                                 "() => !!document.querySelector('ui-job-tile, table.db-table-one tbody tr')",
@@ -282,7 +268,7 @@ def run():
                             )
                         except PlaywrightTimeoutError:
                             reason, title = inspect_page_issue(page, board=True)
-                            restricted = _access_issue(reason, page.url)
+                            restricted = reason if reason in ACCESS_ISSUE_REASONS else None
                     if restricted:
                         if not retried:
                             retry.append(target)

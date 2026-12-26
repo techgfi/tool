@@ -18,10 +18,10 @@ from level4.pipeline import (
     check_navigation,
     filter_boards_to_poll,
     insert_new_jobs,
-    open_pending_job,
     resolve_published_date,
 )
 from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
@@ -30,8 +30,10 @@ from scraper_utils import (
     create_supabase_from_env,
     fetch_all_rows,
     has_closed_heading,
+    http_block_reason,
     inspect_page_issue,
     inspect_page_issue_async,
+    navigate_pending,
     normalize_job_type,
     parse_experience_range,
     parse_posted_date,
@@ -75,6 +77,10 @@ def scrape_site(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
     for attempt in range(2):
         try:
             response = page.goto(url, timeout=45000, wait_until="domcontentloaded")
+            blocked = http_block_reason(response.status if response is not None else None)
+            if blocked:
+                print(f"::warning::[discovery] {url} blocked ({blocked})")
+                return [], "blocked"
             check_navigation(response)
             break
         except Exception as exc:
@@ -101,6 +107,9 @@ def scrape_site(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
         if reason == "empty":
             print(f"[discovery] {url} empty (final={page.url.split('?')[0]}, title={title!r})")
             return [], "empty"
+        if reason in ACCESS_ISSUE_REASONS:
+            print(f"::warning::[discovery] {url} blocked ({reason}, final={page.url.split('?')[0]}, title={title!r})")
+            return [], "blocked"
         print(f"::warning::[discovery] {url} failed ({reason}, final={page.url.split('?')[0]}, title={title!r})")
         return [], "failed"
 
@@ -199,6 +208,9 @@ def scrape_site(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
 
     if not jobs_collected:
         reason, _ = inspect_page_issue(page, board=True)
+        if reason in ACCESS_ISSUE_REASONS:
+            print(f"::warning::[discovery] {url} blocked ({reason})")
+            return [], "blocked"
         if reason != "empty":
             print(f"::warning::[discovery] {url} yielded no usable links ({reason})")
             return [], "failed"
@@ -219,7 +231,8 @@ def run_discovery(supabase) -> int:
     if not db_companies:
         return 0
 
-    all_jobs, all_scrapes = [], []
+    all_jobs, all_scrapes, unblocked_scrapes = [], [], []
+    blocked = 0
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
@@ -238,16 +251,20 @@ def run_discovery(supabase) -> int:
                     print(f"::warning::[discovery] unexpected error on {url}: {exc}")
                     jobs, status = [], "failed"
                 finish_iso = datetime.now(timezone.utc).isoformat()
-                all_scrapes.append(
-                    {
-                        "id": scrape_uuid,
-                        "ats_website_id": row["id"],
-                        "status": status,
-                        "created_at": now_iso,
-                        "updated_at": finish_iso,
-                        "finished_at": finish_iso,
-                    }
-                )
+                # Keep public.scrapes.status in {success, empty, failed} for gfi-health-monitor.
+                scrape_row = {
+                    "id": scrape_uuid,
+                    "ats_website_id": row["id"],
+                    "status": "failed" if status == "blocked" else status,
+                    "created_at": now_iso,
+                    "updated_at": finish_iso,
+                    "finished_at": finish_iso,
+                }
+                all_scrapes.append(scrape_row)
+                if status == "blocked":
+                    blocked += 1
+                else:
+                    unblocked_scrapes.append(scrape_row)
                 all_jobs.extend(jobs)
                 context.close()
         finally:
@@ -258,9 +275,12 @@ def run_discovery(supabase) -> int:
     print(
         f"Stage 1 done in {time.time() - start:.1f}s "
         f"(discovered={len(all_jobs)}, success={counts['success']}, empty={counts['empty']}, "
-        f"failed={counts['failed']}, insert_failed={failed})"
+        f"blocked={blocked}, failed={counts['failed'] - blocked}, insert_failed={failed})"
     )
-    check_discovery(all_scrapes)
+    if all_scrapes and blocked == len(all_scrapes):
+        print("::warning::All Darwinbox boards blocked access. No listings could be checked.")
+    else:
+        check_discovery(unblocked_scrapes)
     return failed
 
 
@@ -385,7 +405,13 @@ async def run_enrichment(supabase):
                 await context.route("**/*", block_non_essential_resources_async)
                 page = await context.new_page()
                 try:
-                    await open_pending_job(page, url, timeout=35000)
+                    response = await navigate_pending(page, url, timeout=35000, job_detail=True)
+                    blocked = http_block_reason(response.status if response is not None else None)
+                    if blocked:
+                        skips[blocked] += 1
+                        print(f"::warning::Job {job['id']} skipped ({blocked}, url={url})")
+                        return
+                    check_navigation(response)
                     try:
                         await page.wait_for_selector(
                             ".jd-container, .job-summary, .jd, .job-description", timeout=15000
@@ -426,9 +452,10 @@ async def run_enrichment(supabase):
     if skips:
         summary = ", ".join(f"{k}={v}" for k, v in sorted(skips.items()))
         print(f"Stage 2 skips: {summary}")
-    # Tolerate a small tail of unreadable pages, never unexpected worker errors.
+    # Tolerate access-blocked batches or a small tail of unreadable pages, never unexpected worker errors.
     skipped = sum(skips.values())
-    if 0 < skipped <= MAX_SKIPPED_ONLY and skipped + batch.closed == batch.total and not batch.write_failures:
+    blocked = sum(v for k, v in skips.items() if k in ACCESS_ISSUE_REASONS)
+    if skipped and (skipped <= MAX_SKIPPED_ONLY or skipped == blocked) and skipped + batch.closed == batch.total and not batch.write_failures:
         print(f"::warning::Stage 2 skipped {skipped} unreadable jobs. Keeping them active for retry.")
         return
     batch.finish()
