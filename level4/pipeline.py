@@ -4,12 +4,27 @@ import asyncio
 from datetime import date, datetime, timezone
 import re
 
-from scraper_utils import PageGone, dedupe_by_url, navigate_pending, retry_call
+from scraper_utils import PageGone, VALID_SCRAPE_STATUSES, dedupe_by_url, navigate_pending, retry_call
 
 VALID_POLL_FREQUENCIES = {"daily", "weekly", "paused"}
 
 
-def _iso_date(value, *, allow_timestamp=False):
+def normalize_scrape_rows(scrapes):
+    """Ensure rows written to public.scrapes use only {success, empty, failed}."""
+    out = []
+    for row in scrapes:
+        status = row.get("status")
+        if status not in VALID_SCRAPE_STATUSES:
+            print(
+                f"::warning::Mapping scrape status {status!r} to 'failed' "
+                f"for ats_website_id={row.get('ats_website_id')}"
+            )
+            row = {**row, "status": "failed"}
+        out.append(row)
+    return out
+
+
+def _iso_date(value, *, allow_timestamp=False, max_date=None):
     raw = str(value or "").strip()
     if not raw:
         return None
@@ -21,12 +36,14 @@ def _iso_date(value, *, allow_timestamp=False):
         if dt is not None:
             if dt.tzinfo is not None:
                 dt = dt.astimezone(timezone.utc)
-            return dt.date().isoformat()
+            parsed = dt.date()
+            return parsed.isoformat() if max_date is None or parsed <= max_date else None
         raw = raw[:10]
     try:
-        return date.fromisoformat(raw).isoformat()
+        parsed = date.fromisoformat(raw)
     except ValueError:
         return None
+    return parsed.isoformat() if max_date is None or parsed <= max_date else None
 
 
 def filter_boards_to_poll(rows, now=None):
@@ -53,12 +70,14 @@ def filter_boards_to_poll(rows, now=None):
     return selected
 
 
-def resolve_published_date(extracted, existing, created_at):
-    """Prefer valid extracted posting date, then existing DB value, then UTC discovery date."""
+def resolve_published_date(extracted, existing, created_at, *, now=None):
+    """Prefer valid non-future extracted date, then existing DB value, then UTC discovery date."""
+    ref_dt = now or datetime.now(timezone.utc)
+    today_utc = (ref_dt.astimezone(timezone.utc) if ref_dt.tzinfo else ref_dt).date()
     return (
-        _iso_date(extracted)
-        or _iso_date(existing)
-        or _iso_date(created_at, allow_timestamp=True)
+        _iso_date(extracted, max_date=today_utc)
+        or _iso_date(existing, max_date=today_utc)
+        or _iso_date(created_at, allow_timestamp=True, max_date=today_utc)
     )
 
 

@@ -403,22 +403,25 @@ def dedupe_by_url(jobs, key="job_url"):
 
 
 def parse_posted_date(value, prefer_day_first=True, now=None) -> str | None:
-    """Return YYYY-MM-DD in UTC, or None when unparseable."""
+    """Return YYYY-MM-DD in UTC, or None when unparseable or in the future."""
     if value is None:
         return None
     text = str(value).strip()
     if not text or text.lower() in INVALID_HREFS:
         return None
 
-    ref = (now or datetime.now(timezone.utc)).date()
+    ref_dt = now or datetime.now(timezone.utc)
+    ref = (ref_dt.astimezone(timezone.utc) if ref_dt.tzinfo else ref_dt).date()
     low = text.lower()
 
     iso = _ISO_DATE_RE.search(text)
     if iso:
         try:
-            return datetime(int(iso.group(1)), int(iso.group(2)), int(iso.group(3))).date().isoformat()
+            parsed = datetime(int(iso.group(1)), int(iso.group(2)), int(iso.group(3))).date()
         except ValueError:
             return None
+        if parsed <= ref:
+            return parsed.isoformat()
 
     rel = _RELATIVE_DATE_RE.search(low)
     if rel:
@@ -431,7 +434,8 @@ def parse_posted_date(value, prefer_day_first=True, now=None) -> str | None:
         if plus and unit_key == "day" and amount >= 30:
             days = amount
         try:
-            return (ref - timedelta(days=days)).isoformat()
+            parsed = ref - timedelta(days=days)
+            return parsed.isoformat() if parsed <= ref else None
         except OverflowError:
             return None
 
@@ -447,9 +451,11 @@ def parse_posted_date(value, prefer_day_first=True, now=None) -> str | None:
     formats = _DMY_FORMATS if prefer_day_first else _MDY_FORMATS
     for fmt in formats:
         try:
-            return datetime.strptime(cleaned, fmt).date().isoformat()
+            parsed = datetime.strptime(cleaned, fmt).date()
         except ValueError:
             continue
+        if parsed <= ref:
+            return parsed.isoformat()
     return None
 
 
@@ -701,8 +707,9 @@ def inspect_page_issue(page, *, board: bool = False) -> tuple[str, str]:
             body_text = clean_text(page.locator("body").inner_text(timeout=2000)[:8000])[:4000]
         except Exception:
             body_text = ""
+    url = getattr(page, "url", "")
     reason = classify_page_issue(
-        page.url, title, headings, body_text, challenge_visible=challenge_visible, board=board
+        url if isinstance(url, str) else "", title, headings, body_text, challenge_visible=challenge_visible, board=board
     )
     return reason, title[:120]
 
@@ -726,8 +733,9 @@ async def inspect_page_issue_async(page, *, board: bool = False) -> tuple[str, s
             body_text = clean_text((await page.locator("body").inner_text(timeout=2000))[:8000])[:4000]
         except Exception:
             body_text = ""
+    url = getattr(page, "url", "")
     reason = classify_page_issue(
-        page.url, title, headings, body_text, challenge_visible=challenge_visible, board=board
+        url if isinstance(url, str) else "", title, headings, body_text, challenge_visible=challenge_visible, board=board
     )
     return reason, title[:120]
 
@@ -762,6 +770,122 @@ async def block_non_essential_resources_async(route):
         await route.abort()
     else:
         await route.continue_()
+
+
+VALID_SCRAPE_STATUSES = frozenset({"success", "empty", "failed"})
+_MULTI_TENANT_ATS_HOSTS = frozenset(
+    {
+        "jobs.smartrecruiters.com",
+        "careers.smartrecruiters.com",
+        "apply.workable.com",
+        "jobs.workable.com",
+        "jobs.lever.co",
+        "jobs.eu.lever.co",
+        "boards.greenhouse.io",
+        "boards.eu.greenhouse.io",
+        "job-boards.greenhouse.io",
+        "jobs.ashbyhq.com",
+    }
+)
+_BOARD_LOCALE_RE = re.compile(r"^[a-z]{2}(?:-[A-Za-z]{2})?$")
+
+
+def scrape_board_key(url) -> tuple[str, ...] | None:
+    """Normalize an ATS board URL to a collision-free matching key for ats_website lookup."""
+    if not url or not isinstance(url, str):
+        return None
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if parsed.scheme not in ("http", "https") or not host:
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if host.endswith(".myworkdayjobs.com"):
+        if parts and _BOARD_LOCALE_RE.fullmatch(parts[0]):
+            parts = parts[1:]
+        return (host, parts[0].lower()) if parts else None
+    if host.endswith(".myworkdaysite.com"):
+        if parts and _BOARD_LOCALE_RE.fullmatch(parts[0]):
+            parts = parts[1:]
+        if len(parts) >= 3 and parts[0].lower() == "recruiting":
+            return (host, parts[1].lower(), parts[2].lower())
+        return None
+    if host.endswith(".oraclecloud.com"):
+        lowered = [p.lower() for p in parts]
+        if "sites" in lowered:
+            idx = lowered.index("sites")
+            if idx + 1 < len(lowered):
+                return (host, lowered[idx + 1])
+        return None
+    if host in _MULTI_TENANT_ATS_HOSTS:
+        return (host, parts[0].lower()) if parts else None
+    return (host,)
+
+
+def record_sustain_scrapes(supabase, observations: list[dict], *, label: str = "") -> tuple[int, int]:
+    """Best-effort public.scrapes telemetry for Sustainability boards matching ats_website.
+
+    Never creates fake ats_website rows and never writes ambiguous or invalid FKs.
+    Returns (written_count, unmapped_count).
+    """
+    if not observations:
+        return 0, 0
+    tag = f"[{label}] " if label else ""
+    try:
+        ats_rows = fetch_all_rows(
+            lambda: supabase.table("ats_website").select("id, ats_url").order("id")
+        )
+    except Exception as exc:
+        print(f"::warning::{tag}Scrape telemetry skipped (ats_website lookup failed: {type(exc).__name__})")
+        return 0, len(observations)
+
+    key_to_ids: dict[tuple[str, ...], list] = {}
+    for row in ats_rows:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        key = scrape_board_key(row.get("ats_url"))
+        if key:
+            key_to_ids.setdefault(key, []).append(row["id"])
+
+    import uuid
+
+    payload = []
+    unmapped = 0
+    ambiguous = 0
+    for obs in observations:
+        status = obs.get("status")
+        if status not in VALID_SCRAPE_STATUSES:
+            raise ValueError(f"Invalid scrape status {status!r}; expected one of {sorted(VALID_SCRAPE_STATUSES)}")
+        key = scrape_board_key(obs.get("url"))
+        matches = key_to_ids.get(key, ()) if key else ()
+        if not matches:
+            unmapped += 1
+            continue
+        if len(matches) > 1:
+            ambiguous += 1
+            continue
+        started = obs.get("started_at") or datetime.now(timezone.utc).isoformat()
+        finished = obs.get("finished_at") or started
+        payload.append(
+            {
+                "id": str(uuid.uuid4()),
+                "ats_website_id": matches[0],
+                "status": status,
+                "created_at": started,
+                "updated_at": finished,
+                "finished_at": finished,
+            }
+        )
+
+    written = 0
+    if payload:
+        try:
+            retry_call(lambda: supabase.table("scrapes").upsert(payload).execute())
+            written = len(payload)
+        except Exception as exc:
+            print(f"::warning::{tag}Scrape telemetry upsert failed ({type(exc).__name__})")
+    extra = f", ambiguous={ambiguous}" if ambiguous else ""
+    print(f"{tag}Scrape telemetry: logged={written}, unmapped={unmapped}{extra}")
+    return written, unmapped
 
 
 def extract_jsonld_jobposting(html: str) -> dict | None:

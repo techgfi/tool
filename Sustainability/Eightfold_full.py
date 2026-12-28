@@ -1,5 +1,6 @@
 import asyncio
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sys
@@ -11,16 +12,19 @@ from playwright.sync_api import sync_playwright
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
     clean_text,
     create_supabase_from_env,
     fetch_all_rows,
+    inspect_page_issue,
     is_sustainability_title,
     load_existing_urls,
     normalize_job_type,
     parse_posted_date,
+    record_sustain_scrapes,
     safe_url,
     SustainabilityBatch,
 )
@@ -70,7 +74,10 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int, in
                             "title": job["title"],
                             "job_url": job["url"],
                             "location": job["location"] or None,
-                            "published_date": parse_posted_date(posted, prefer_day_first=False),
+                            "published_date": (
+                                parse_posted_date(posted, prefer_day_first=False)
+                                or datetime.now(timezone.utc).date().isoformat()
+                            ),
                             "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
                             "original_description": description,
                             "is_active": True,
@@ -114,11 +121,13 @@ def run():
     seen_urls = set()
     discovered = []
     counts = Counter()
+    observations = []
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
             for target in targets:
+                started_at = datetime.now(timezone.utc).isoformat()
                 context = browser.new_context(user_agent=USER_AGENT)
                 context.route("**/*", block_non_essential_resources)
                 page = context.new_page()
@@ -127,6 +136,14 @@ def run():
                     if response is None or response.status >= 400:
                         status = response.status if response is not None else "no response"
                         counts["failed"] += 1
+                        observations.append(
+                            {
+                                "url": target["url"],
+                                "status": "failed",
+                                "started_at": started_at,
+                                "finished_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        )
                         print(f"::warning::[Eightfold] Failed to load {target['company']}: HTTP {status}")
                         continue
                     try:
@@ -136,14 +153,20 @@ def run():
                         search.press("Enter")
                         page.wait_for_timeout(2000)
                     except Exception:
-                        pass
+                        print(f"::warning::[Eightfold] Location search input not found for {target['company']}")
 
                     seen_sigs = set()
                     total_seen = 0
+                    blocked_reason = None
                     for _ in range(MAX_PAGES):
                         try:
                             page.wait_for_selector('[data-test-id="job-listing"]', timeout=10000)
                         except Exception:
+                            if total_seen == 0:
+                                reason, _ = inspect_page_issue(page, board=True)
+                                if reason in ACCESS_ISSUE_REASONS:
+                                    blocked_reason = reason
+                                    print(f"::warning::[Eightfold] Board blocked ({reason}) for {target['company']}")
                             break
                         cards = page.locator('[data-test-id="job-listing"]')
                         count = cards.count()
@@ -204,9 +227,26 @@ def run():
                             page.wait_for_timeout(2000)
                         except Exception:
                             break
-                    counts["ok" if total_seen else "empty"] += 1
+                    outcome = "failed" if blocked_reason else ("ok" if total_seen else "empty")
+                    counts[outcome] += 1
+                    observations.append(
+                        {
+                            "url": target["url"],
+                            "status": "success" if outcome == "ok" else outcome,
+                            "started_at": started_at,
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
                 except Exception as exc:
                     counts["failed"] += 1
+                    observations.append(
+                        {
+                            "url": target["url"],
+                            "status": "failed",
+                            "started_at": started_at,
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
                     print(f"::warning::[Eightfold] Error on {target['company']}: {exc}")
                 finally:
                     context.close()
@@ -215,6 +255,7 @@ def run():
 
     print(f"Phase 1: discovered {len(discovered)} sustainability jobs.")
     saved, failed, detail_failed = asyncio.run(_fetch_details(supabase, discovered)) if discovered else (0, 0, 0)
+    record_sustain_scrapes(supabase, observations, label="Eightfold")
     print(
         f"Eightfold done (boards_ok={counts['ok']}, boards_empty={counts['empty']}, "
         f"boards_failed={counts['failed']}, detail_failed={detail_failed}, "
@@ -222,6 +263,8 @@ def run():
     )
     if failed:
         raise RuntimeError(f"{failed} Eightfold upserts failed")
+    if discovered and not saved and detail_failed == len(discovered):
+        raise RuntimeError(f"All {detail_failed} Eightfold detail fetches failed")
     if counts["failed"] == len(targets):
         raise RuntimeError(f"All {counts['failed']} Eightfold boards failed")
     if counts["failed"]:

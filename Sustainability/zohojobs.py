@@ -1,8 +1,10 @@
 import asyncio
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 import threading
+import time
 
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
@@ -12,17 +14,20 @@ import requests
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources_async,
     clean_text,
     create_supabase_from_env,
     dedupe_by_url,
     fetch_all_rows,
+    inspect_page_issue_async,
     is_sustainability_title,
     load_existing_urls,
     normalize_job_type,
     parse_experience_range,
     parse_posted_date,
+    record_sustain_scrapes,
     safe_url,
     SustainabilityBatch,
 )
@@ -49,17 +54,28 @@ def _prefer_day_first(url: str) -> bool:
     return ".zohorecruit.in" in low or ".zohorecruit.eu" in low or ".in/" in low or ".eu/" in low
 
 
-def _http_get_html(url: str, timeout: int = 20) -> str | None:
+def _http_get_html(url: str, timeout: int = 20, retries: int = 2) -> str | None:
     session = getattr(_thread_local, "session", None)
     if session is None:
         session = requests.Session()
         session.headers.update({"User-Agent": USER_AGENT})
         _thread_local.session = session
-    try:
-        resp = session.get(url, timeout=timeout)
-        return resp.text if resp.status_code == 200 else None
-    except Exception:
-        return None
+    last_reason = None
+    for attempt in range(retries):
+        try:
+            resp = session.get(url, timeout=timeout)
+            if resp.status_code == 200:
+                return resp.text
+            last_reason = f"HTTP {resp.status_code}"
+            if resp.status_code not in (429, 500, 502, 503, 504):
+                break
+        except Exception as exc:
+            last_reason = type(exc).__name__
+        if attempt < retries - 1:
+            time.sleep(1.5 * (attempt + 1))
+    if last_reason:
+        print(f"::warning::[Zoho] HTTP failed for {url.split('?', 1)[0]} ({last_reason})")
+    return None
 
 
 def _parse_listing_soup(soup: BeautifulSoup, url: str, company_sustain_id) -> list[dict]:
@@ -176,7 +192,7 @@ def _parse_detail_soup(soup: BeautifulSoup) -> dict:
         val = clean_text(value)
         if not lbl or not val:
             return
-        if any(x in lbl for x in ("closing", "expiry", "expire", "target date", "deadline")):
+        if any(x in lbl for x in ("closing", "expiry", "expire", "target date", "deadline", "valid through", "last date", "end date", "application end")):
             return
         if any(x in lbl for x in ("date opened", "posted on", "date posted", "published")) and not data["posted"]:
             data["posted"] = val
@@ -209,10 +225,19 @@ def _parse_detail_soup(soup: BeautifulSoup) -> dict:
 async def _fetch_html_pw(context, url: str, wait_ms: int = 2000) -> str | None:
     page = await context.new_page()
     try:
-        await page.goto(url, timeout=45000, wait_until="domcontentloaded")
+        response = await page.goto(url, timeout=45000, wait_until="domcontentloaded")
+        if response is None or response.status >= 400:
+            status = response.status if response is not None else "no response"
+            print(f"::warning::[Zoho] PW failed for {url.split('?', 1)[0]} (HTTP {status})")
+            return None
         await page.wait_for_timeout(wait_ms)
+        reason, _ = await inspect_page_issue_async(page, board=True)
+        if reason in ACCESS_ISSUE_REASONS:
+            print(f"::warning::[Zoho] Board blocked ({reason}) for {url.split('?', 1)[0]}")
+            return None
         return await page.content()
-    except Exception:
+    except Exception as exc:
+        print(f"::warning::[Zoho] PW error for {url.split('?', 1)[0]} ({type(exc).__name__})")
         return None
     finally:
         await page.close()
@@ -223,6 +248,7 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
     discovered = []
     seen_urls = set()
     counts = Counter()
+    observations = []
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -231,6 +257,7 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
 
         async def discover(target: dict):
             async with sem:
+                started_at = datetime.now(timezone.utc).isoformat()
                 jobs = []
                 got_page = False
                 html = await asyncio.to_thread(_http_get_html, target["url"], 15)
@@ -242,11 +269,25 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
                     if pw_html:
                         got_page = True
                         jobs = _parse_listing_soup(BeautifulSoup(pw_html, "html.parser"), target["url"], target["company_sustain_id"])
+                    else:
+                        got_page = False
+                finished_at = datetime.now(timezone.utc).isoformat()
                 if not got_page:
                     counts["boards_failed"] += 1
+                    observations.append(
+                        {"url": target["url"], "status": "failed", "started_at": started_at, "finished_at": finished_at}
+                    )
                     print(f"::warning::[Zoho] Failed to load {target['company']} ({target['url'].split('?', 1)[0]})")
                     return
                 counts["boards_ok" if jobs else "boards_empty"] += 1
+                observations.append(
+                    {
+                        "url": target["url"],
+                        "status": "success" if jobs else "empty",
+                        "started_at": started_at,
+                        "finished_at": finished_at,
+                    }
+                )
                 for job in jobs:
                     url = job["job_url"]
                     if url not in seen_urls and url not in existing_urls:
@@ -255,6 +296,7 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
 
         try:
             await asyncio.gather(*(discover(t) for t in targets))
+            counts["discovered"] = len(discovered)
             print(f"Phase 1: discovered {len(discovered)} sustainability jobs.")
 
             batch = SustainabilityBatch(supabase, BATCH_SIZE)
@@ -284,7 +326,7 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
                             "job_url": url,
                             "location": details["raw_location"] or job["location"] or None,
                             "department": details["department"] or None,
-                            "published_date": posted or job["posted"],
+                            "published_date": posted or job["posted"] or datetime.now(timezone.utc).date().isoformat(),
                             "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
                             "min_exp": min_exp,
                             "max_exp": max_exp,
@@ -295,7 +337,7 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
 
             await asyncio.gather(*(enrich(j) for j in discovered))
             saved, failed = await batch.finish()
-            return saved, failed, counts
+            return saved, failed, counts, observations
         finally:
             await browser.close()
 
@@ -321,7 +363,8 @@ def run():
         return
 
     existing_urls = load_existing_urls(supabase, "jobs_sustain")
-    saved, failed, counts = asyncio.run(_run_async(supabase, targets, existing_urls))
+    saved, failed, counts, observations = asyncio.run(_run_async(supabase, targets, existing_urls))
+    record_sustain_scrapes(supabase, observations, label="Zoho")
     print(
         f"Zoho done (boards_ok={counts['boards_ok']}, boards_empty={counts['boards_empty']}, "
         f"boards_failed={counts['boards_failed']}, detail_failed={counts['detail_failed']}, "
@@ -329,6 +372,8 @@ def run():
     )
     if failed:
         raise RuntimeError(f"{failed} Zoho upserts failed")
+    if counts["discovered"] and not saved and counts["detail_failed"] == counts["discovered"]:
+        raise RuntimeError(f"All {counts['detail_failed']} Zoho detail fetches failed")
     if counts["boards_failed"] == len(targets):
         raise RuntimeError(f"All {counts['boards_failed']} Zoho boards failed")
     if counts["boards_failed"]:

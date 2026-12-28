@@ -22,6 +22,7 @@ from level4.pipeline import (
     resolve_published_date,
 )
 from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
@@ -29,6 +30,7 @@ from scraper_utils import (
     create_supabase_from_env,
     extract_jsonld_jobposting,
     fetch_all_rows,
+    inspect_page_issue,
     normalize_job_type,
     parse_experience_range,
     parse_posted_date,
@@ -45,6 +47,14 @@ MAX_PENDING_JOBS = 300
 PENDING_DAYS = 90
 
 JOB_CARD_SELECTOR = "a.kh-card, a.kh-job-card, a.card.job-card, a[href*='jobdetails']"
+DESC_SELECTORS = (
+    ".job-description-container",
+    ".job-description",
+    "quill-view-html",
+    "quill-view",
+    ".ql-editor",
+    "div[class*='description']",
+)
 
 
 def _looks_like_experience(text: str) -> bool:
@@ -71,6 +81,10 @@ def scrape_keka_jobs(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]
         try:
             page.wait_for_selector(JOB_CARD_SELECTOR, timeout=15000)
         except Exception:
+            reason, _ = inspect_page_issue(page, board=True)
+            if reason in ACCESS_ISSUE_REASONS:
+                print(f"::warning::Keka board blocked ({reason}): {url}")
+                return [], "failed"
             return [], "empty"
     except Exception as exc:
         print(f"Error reaching {url}: {exc}")
@@ -194,7 +208,9 @@ async def scrape_job_async(batch: EnrichmentBatch, context, row: dict, semaphore
         try:
             await open_pending_job(page, job_url, timeout=30000)
             try:
-                await page.wait_for_selector(".job-description-container", timeout=15000)
+                await page.wait_for_selector(
+                    ".job-description-container, .job-description, quill-view-html", timeout=15000
+                )
             except Exception:
                 try:
                     await page.wait_for_selector(
@@ -216,10 +232,14 @@ async def scrape_job_async(batch: EnrichmentBatch, context, row: dict, semaphore
             department = await safe_text("span.ki-building >> xpath=../span[2]")
 
             description = ""
-            container = page.locator(".job-description-container").first
-            if await container.count() > 0:
-                # Preserve the entire container (prose + bullets) rather than dropping non-<li> text.
-                description = clean_text(await container.inner_text())
+            for sel in DESC_SELECTORS:
+                container = page.locator(sel).first
+                if await container.count() > 0:
+                    # Preserve the entire container (prose + bullets) rather than dropping non-<li> text.
+                    text = clean_text(await container.inner_text())
+                    if text:
+                        description = text
+                        break
 
             if not description:
                 return

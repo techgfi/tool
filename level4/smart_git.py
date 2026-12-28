@@ -22,10 +22,12 @@ from level4.pipeline import (
     check_navigation,
     filter_boards_to_poll,
     insert_new_jobs,
+    normalize_scrape_rows,
     open_pending_job,
     resolve_published_date,
 )
 from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
@@ -34,6 +36,7 @@ from scraper_utils import (
     extract_jsonld_jobposting,
     fetch_all_rows,
     html_to_text,
+    inspect_page_issue,
     normalize_job_type,
     parse_posted_date,
     retry_call,
@@ -84,18 +87,22 @@ def _thread_session() -> requests.Session:
 
 def _get_json(url: str, retries: int = 3) -> dict | None:
     session = _thread_session()
+    last_reason = None
     for attempt in range(retries):
         try:
             resp = session.get(url, timeout=20)
             if resp.status_code == 200:
                 data = resp.json()
                 return data if isinstance(data, dict) else None
+            last_reason = f"HTTP {resp.status_code}"
             if resp.status_code not in (429, 500, 502, 503, 504):
-                return None
-        except Exception:
-            pass
+                break
+        except Exception as exc:
+            last_reason = type(exc).__name__
         if attempt < retries - 1:
             time.sleep(2**attempt)
+    if last_reason:
+        print(f"::warning::SmartRecruiters API request failed for {url.split('?', 1)[0]} ({last_reason})")
     return None
 
 
@@ -105,10 +112,10 @@ def _format_job_ad(job_ad: dict | None) -> str | None:
     sections = job_ad.get("sections") if isinstance(job_ad.get("sections"), dict) else job_ad
     parts = []
     for key, heading in (
-        ("companyDescription", "### Company Description"),
-        ("jobDescription", "### Job Description"),
-        ("qualifications", "### Qualifications"),
-        ("additionalInformation", "### Additional Info"),
+        ("companyDescription", "Company Description"),
+        ("jobDescription", "Job Description"),
+        ("qualifications", "Qualifications"),
+        ("additionalInformation", "Additional Info"),
     ):
         sec = sections.get(key)
         raw_html = sec.get("text") if isinstance(sec, dict) else sec
@@ -125,7 +132,8 @@ def fetch_via_api(ats_url: str, scrape_uuid: str) -> tuple[list[dict] | None, st
     jobs = []
     seen_ids = set()
     offset = 0
-    for _ in range(MAX_API_PAGES):
+    truncated = False
+    for page_idx in range(MAX_API_PAGES):
         payload = _get_json(
             f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit={API_LIMIT}&offset={offset}"
         )
@@ -174,7 +182,10 @@ def fetch_via_api(ats_url: str, scrape_uuid: str) -> tuple[list[dict] | None, st
         total = payload.get("totalFound")
         if isinstance(total, int) and offset >= total:
             break
-    return jobs, ("success" if jobs else "empty")
+        if page_idx == MAX_API_PAGES - 1 and (not isinstance(total, int) or offset < total):
+            print(f"::warning::SmartRecruiters API reached MAX_API_PAGES ({MAX_API_PAGES}) for {slug} at offset {offset}")
+            truncated = True
+    return jobs, ("partial" if truncated else ("success" if jobs else "empty"))
 
 
 def fetch_posting_detail_api(slug: str, posting_id: str, listing_location=None) -> dict | None:
@@ -200,6 +211,10 @@ def _scrape_site_playwright(page, url: str, scrape_uuid: str) -> tuple[list[dict
         try:
             page.wait_for_selector("div.openings-body", timeout=15000)
         except Exception:
+            reason, _ = inspect_page_issue(page, board=True)
+            if reason in ACCESS_ISSUE_REASONS:
+                print(f"::warning::SmartRecruiters board blocked ({reason}): {url}")
+                return [], "failed"
             return [], "empty"
 
         for _ in range(MAX_LOAD_MORE):
@@ -346,7 +361,8 @@ def run_discovery(supabase) -> int:
                 browser.close()
 
     if all_scrapes:
-        retry_call(lambda: supabase.table(SCRAPES_TABLE).upsert(all_scrapes).execute())
+        rows = normalize_scrape_rows(all_scrapes)
+        retry_call(lambda: supabase.table(SCRAPES_TABLE).upsert(rows).execute())
 
     # Enrich new API postings in parallel first so canonical postingUrl and descriptions land in one pass.
     enriched_api = []
@@ -361,6 +377,8 @@ def run_discovery(supabase) -> int:
                 for key in ("original_description", "location", "job_type", "department", "industry", "published_date"):
                     if detail.get(key):
                         item[key] = detail[key]
+            if item.get("original_description") and not item.get("published_date"):
+                item["published_date"] = resolve_published_date(None, None, item.get("created_at"))
             return item
 
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -428,10 +446,10 @@ async def _extract_details_playwright(page) -> dict:
     if not data["original_description"]:
         parts = []
         for sec_id, heading in (
-            ("#st-companyDescription .wysiwyg", "### Company Description"),
-            ("#st-jobDescription .wysiwyg", "### Job Description"),
-            ("#st-qualifications .wysiwyg", "### Qualifications"),
-            ("#st-additionalInformation .wysiwyg", "### Additional Info"),
+            ("#st-companyDescription .wysiwyg", "Company Description"),
+            ("#st-jobDescription .wysiwyg", "Job Description"),
+            ("#st-qualifications .wysiwyg", "Qualifications"),
+            ("#st-additionalInformation .wysiwyg", "Additional Info"),
         ):
             el = page.locator(sec_id).first
             if await el.count() > 0:

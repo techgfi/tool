@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sys
@@ -13,6 +14,7 @@ import requests
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources,
     clean_text,
@@ -20,10 +22,12 @@ from scraper_utils import (
     extract_jsonld_jobposting,
     fetch_all_rows,
     html_to_text,
+    inspect_page_issue,
     is_sustainability_title,
     load_existing_urls,
     normalize_job_type,
     parse_posted_date,
+    record_sustain_scrapes,
     safe_url,
     smart_browser_location,
     smart_location,
@@ -68,18 +72,22 @@ def _thread_session() -> requests.Session:
 
 def _get_json(url: str, retries: int = 3) -> dict | None:
     session = _thread_session()
+    last_reason = None
     for attempt in range(retries):
         try:
             resp = session.get(url, timeout=20)
             if resp.status_code == 200:
                 data = resp.json()
                 return data if isinstance(data, dict) else None
+            last_reason = f"HTTP {resp.status_code}"
             if resp.status_code not in (429, 500, 502, 503, 504):
-                return None
-        except Exception:
-            pass
+                break
+        except Exception as exc:
+            last_reason = type(exc).__name__
         if attempt < retries - 1:
             time.sleep(2**attempt)
+    if last_reason:
+        print(f"::warning::[SmartRecruiters] API request failed for {url.split('?', 1)[0]} ({last_reason})")
     return None
 
 
@@ -89,10 +97,10 @@ def _format_job_ad(job_ad: dict | None) -> str | None:
     sections = job_ad.get("sections") if isinstance(job_ad.get("sections"), dict) else job_ad
     parts = []
     for key, heading in (
-        ("companyDescription", "### Company Description"),
-        ("jobDescription", "### Job Description"),
-        ("qualifications", "### Qualifications"),
-        ("additionalInformation", "### Additional Info"),
+        ("companyDescription", "Company Description"),
+        ("jobDescription", "Job Description"),
+        ("qualifications", "Qualifications"),
+        ("additionalInformation", "Additional Info"),
     ):
         sec = sections.get(key)
         raw_html = sec.get("text") if isinstance(sec, dict) else sec
@@ -118,7 +126,7 @@ def _discover_api(target: dict, existing_urls: set[str], existing_ids: set[str],
     discovered = []
     page_seen_ids = set()
     offset = 0
-    for _ in range(MAX_API_PAGES):
+    for page_idx in range(MAX_API_PAGES):
         payload = _get_json(
             f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit={API_LIMIT}&offset={offset}"
         )
@@ -164,6 +172,8 @@ def _discover_api(target: dict, existing_urls: set[str], existing_ids: set[str],
         total = payload.get("totalFound")
         if isinstance(total, int) and offset >= total:
             break
+        if page_idx == MAX_API_PAGES - 1 and (not isinstance(total, int) or offset < total):
+            print(f"::warning::[SmartRecruiters] API reached MAX_API_PAGES ({MAX_API_PAGES}) for {slug} at offset {offset}")
     return discovered
 
 
@@ -187,7 +197,7 @@ def _fetch_detail_api(job: dict) -> dict | None:
         "location": smart_location(data.get("location"), job["location"]),
         "job_type": normalize_job_type(raw_jt) or (raw_jt or job["job_type"]),
         "department": _label(data.get("department")) or job["department"],
-        "published_date": parse_posted_date(data.get("releasedDate")) or job["published_date"],
+        "published_date": parse_posted_date(data.get("releasedDate")) or job["published_date"] or datetime.now(timezone.utc).date().isoformat(),
         "original_description": description,
         "is_active": True,
     }
@@ -196,6 +206,8 @@ def _fetch_detail_api(job: dict) -> dict | None:
 def _scrape_pw_fallback(
     supabase, targets: list[dict], existing_urls: set[str], existing_ids: set[str],
     seen_ids: set[str], pending_details: list[dict],
+    board_statuses: dict | None = None,
+    detail_ok: dict | None = None,
 ) -> tuple[int, int, int]:
     saved_total = 0
     failed_total = 0
@@ -208,11 +220,24 @@ def _scrape_pw_fallback(
         page = context.new_page()
         try:
             for target in targets:
+                started_at = datetime.now(timezone.utc).isoformat()
+                status = "empty"
                 try:
-                    page.goto(target["url"], timeout=45000, wait_until="domcontentloaded")
+                    response = page.goto(target["url"], timeout=45000, wait_until="domcontentloaded")
+                    if response is None or response.status >= 400:
+                        http_status = response.status if response is not None else "no response"
+                        pw_failed += 1
+                        status = "failed"
+                        print(f"::warning::[SmartRecruiters] Failed to load {target['company']}: HTTP {http_status}")
+                        continue
                     try:
                         page.wait_for_selector("div.openings-body", timeout=15000)
                     except Exception:
+                        reason, _ = inspect_page_issue(page, board=True)
+                        if reason in ACCESS_ISSUE_REASONS:
+                            pw_failed += 1
+                            status = "failed"
+                            print(f"::warning::[SmartRecruiters] Board blocked ({reason}) for {target['company']}")
                         continue
                     for _ in range(MAX_LOAD_MORE):
                         more = page.locator("a.js-more, button.js-more, button:has-text('Show more')").first
@@ -227,6 +252,8 @@ def _scrape_pw_fallback(
                         if page.locator("li.opening-job").count() <= before:
                             break
                     items = page.locator("li.opening-job")
+                    if items.count() > 0:
+                        status = "success"
                     for i in range(items.count()):
                         job = items.nth(i)
                         title_el = job.locator("h4.job-title").first
@@ -247,7 +274,16 @@ def _scrape_pw_fallback(
                         discovered.append({"company_sustain_id": target["company_sustain_id"], "title": title, "job_url": job_url})
                 except Exception as exc:
                     pw_failed += 1
+                    status = "failed"
                     print(f"::warning::[SmartRecruiters] Playwright fallback error on {target['company']}: {exc}")
+                finally:
+                    if board_statuses is not None:
+                        board_statuses[target["company_sustain_id"]] = {
+                            "url": target["url"],
+                            "status": status,
+                            "started_at": started_at,
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                        }
 
             batch = []
             for job in discovered:
@@ -260,10 +296,10 @@ def _scrape_pw_fallback(
                     if not description:
                         parts = []
                         for sec_id, heading in (
-                            ("#st-companyDescription .wysiwyg", "### Company Description"),
-                            ("#st-jobDescription .wysiwyg", "### Job Description"),
-                            ("#st-qualifications .wysiwyg", "### Qualifications"),
-                            ("#st-additionalInformation .wysiwyg", "### Additional Info"),
+                            ("#st-companyDescription .wysiwyg", "Company Description"),
+                            ("#st-jobDescription .wysiwyg", "Job Description"),
+                            ("#st-qualifications .wysiwyg", "Qualifications"),
+                            ("#st-additionalInformation .wysiwyg", "Additional Info"),
                         ):
                             el = page.locator(sec_id).first
                             if el.count() > 0:
@@ -299,11 +335,14 @@ def _scrape_pw_fallback(
                             "location": smart_browser_location(job.get("location"), location),
                             "job_type": normalize_job_type(raw_jt) or raw_jt or job.get("job_type"),
                             "department": (clean_text(dept_meta.get_attribute("content")) if dept_meta.count() else "") or job.get("department"),
-                            "published_date": published or job.get("published_date"),
+                            "published_date": published or job.get("published_date") or datetime.now(timezone.utc).date().isoformat(),
                             "original_description": description,
                             "is_active": True,
                         }
                     )
+                    if detail_ok is not None:
+                        cid = job["company_sustain_id"]
+                        detail_ok[cid] = detail_ok.get(cid, 0) + 1
                 except Exception as exc:
                     print(f"::warning::SmartRecruiters detail failed for {job['job_url']} ({type(exc).__name__})")
                     continue
@@ -347,15 +386,27 @@ def run():
     api_discovered = []
     pw_targets = []
     pending_details = []
+    observations = {}
     for target in targets:
+        started_at = datetime.now(timezone.utc).isoformat()
         found = _discover_api(target, existing_urls, existing_ids, seen_ids)
         if found is None:
             pw_targets.append(target)
         else:
+            observations[target["company_sustain_id"]] = {
+                "url": target["url"],
+                "status": "success" if found else "empty",
+                "started_at": started_at,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+            }
             api_discovered.extend(found)
 
     saved_total = 0
     failed_total = 0
+    api_attempted = {j["company_sustain_id"]: 0 for j in api_discovered}
+    api_ok = {j["company_sustain_id"]: 0 for j in api_discovered}
+    for j in api_discovered:
+        api_attempted[j["company_sustain_id"]] += 1
     if api_discovered:
         batch = []
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -365,6 +416,7 @@ def run():
                 try:
                     rec = f.result()
                 except ForeignPosting:
+                    api_attempted[job["company_sustain_id"]] -= 1
                     continue
                 except Exception as exc:
                     print(f"::warning::SmartRecruiters detail worker failed for {job['job_url']}: {exc}")
@@ -374,7 +426,9 @@ def run():
                         pending_details.append(job)
                     continue
                 if rec["job_url"] in existing_urls:
+                    api_attempted[job["company_sustain_id"]] -= 1
                     continue
+                api_ok[job["company_sustain_id"]] += 1
                 batch.append(rec)
                 if len(batch) >= BATCH_SIZE:
                     s, fl = upsert_jobs_batched(supabase, "jobs_sustain", batch, batch_size=BATCH_SIZE)
@@ -386,11 +440,20 @@ def run():
             saved_total += s
             failed_total += fl
     pw_boards_failed = 0
+    pw_ok = {}
     if pw_targets or pending_details:
-        s, fl, pw_boards_failed = _scrape_pw_fallback(supabase, pw_targets, existing_urls, existing_ids, seen_ids, pending_details)
+        s, fl, pw_boards_failed = _scrape_pw_fallback(
+            supabase, pw_targets, existing_urls, existing_ids, seen_ids, pending_details,
+            board_statuses=observations,
+            detail_ok=pw_ok,
+        )
         saved_total += s
         failed_total += fl
+    for cid, attempted in api_attempted.items():
+        if attempted and api_ok[cid] == 0 and pw_ok.get(cid, 0) == 0 and cid in observations:
+            observations[cid]["status"] = "failed"
 
+    record_sustain_scrapes(supabase, list(observations.values()), label="SmartRecruiters")
     print(
         f"SmartRecruiters done (targets={len(targets)}, pw_fallback={len(pw_targets)}, "
         f"pw_boards_failed={pw_boards_failed}, saved={saved_total}, failed={failed_total})."

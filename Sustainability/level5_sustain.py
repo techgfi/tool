@@ -81,14 +81,14 @@ def _get_embedder():
     return _embedder, _category_embeddings
 
 
-def map_department(text):
+def classify_department(text):
     if text is None or (isinstance(text, float) and text != text) or not str(text).strip():
-        return "Unclassified"
+        return "Unclassified", "empty", None
 
     text_clean = str(text).strip().lower()
     for pattern, category in KEYWORD_RULES:
         if re.search(pattern, text_clean, re.IGNORECASE):
-            return category
+            return category, "keyword", None
 
     import torch
     from sentence_transformers import util
@@ -97,9 +97,15 @@ def map_department(text):
     emb = embedder.encode(text_clean, convert_to_tensor=True)
     scores = util.cos_sim(emb, category_embeddings)[0]
     idx = torch.argmax(scores).item()
-    if scores[idx].item() >= 0.40 and scores[idx].item() - torch.topk(scores, 2).values[1].item() >= 0.04:
-        return CATEGORIES[idx]
-    return "Unclassified"
+    top_score = scores[idx].item()
+    second_score = torch.topk(scores, 2).values[1].item()
+    if top_score >= 0.40 and top_score - second_score >= 0.04:
+        return CATEGORIES[idx], "embedding", round(top_score, 3)
+    return "Unclassified", "low_confidence", round(top_score, 3)
+
+
+def map_department(text):
+    return classify_department(text)[0]
 
 
 def _to_int_or_none(val):
@@ -132,11 +138,34 @@ def extract_company_data(row):
     }
 
 
-def _pick_dept_text(row):
+def classify_job_department(row):
     dept = _clean_val(row.get("department"))
     if dept is not None and str(dept).strip().lower() not in GENERIC_DEPARTMENTS:
-        return dept
-    return _clean_val(row.get("title"))
+        category, method, score = classify_department(dept)
+        if category != "Unclassified":
+            return category, method, "department", score
+        title = _clean_val(row.get("title"))
+        if title is not None and str(title).strip():
+            title_cat, title_method, title_score = classify_department(title)
+            if title_cat != "Unclassified":
+                return title_cat, title_method, "title", title_score
+        return "Unclassified", method, "department", score
+    title = _clean_val(row.get("title"))
+    if title is None or not str(title).strip():
+        return "Unclassified", "empty", None, None
+    category, method, score = classify_department(title)
+    return category, method, "title", score
+
+
+def extract_dedup_meta(row):
+    comp_data = extract_company_data(row)
+    return {
+        "company_name": comp_data["name"],
+        "company_website": comp_data["homepage_url"],
+        "title": _clean_val(row.get("title")),
+        "location": _clean_val(row.get("location")),
+        "job_url": _clean_val(row.get("job_url")),
+    }
 
 
 def build_row(row):
@@ -152,7 +181,12 @@ def build_row(row):
     generated_description = enrichment.description(row["original_description"])
     if not generated_description:
         return {"generated_description": ""}
-    mapped_department = map_department(_pick_dept_text(row))
+    mapped_department, dept_method, dept_source, dept_score = classify_job_department(row)
+    enrichment.department_meta = {
+        "dept_method": dept_method,
+        "dept_source": dept_source,
+        "dept_score": dept_score,
+    }
     comp_data = extract_company_data(row)
     company_name = comp_data["name"]
     min_e = _to_int_or_none(row.get("min_exp"))
@@ -188,6 +222,7 @@ def run_pipeline():
         "*, companies_sustain(company_name, company_url, logo_file_name, description)",
         enrichment,
         build_row,
+        extract_meta=extract_dedup_meta,
     )
 
 

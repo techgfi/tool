@@ -11,8 +11,17 @@ from playwright.sync_api import sync_playwright
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from level4.pipeline import EnrichmentBatch, check_discovery, check_navigation, insert_new_jobs, open_pending_job
+from level4.pipeline import (
+    EnrichmentBatch,
+    check_discovery,
+    check_navigation,
+    filter_boards_to_poll,
+    insert_new_jobs,
+    open_pending_job,
+    resolve_published_date,
+)
 from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
@@ -21,6 +30,7 @@ from scraper_utils import (
     extract_jsonld_jobposting,
     fetch_all_rows,
     html_to_text,
+    inspect_page_issue,
     normalize_job_type,
     parse_posted_date,
     retry_call,
@@ -48,6 +58,10 @@ def scrape_site(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
         try:
             page.wait_for_selector('div[data-portal-id="jobs_list"]', timeout=15000)
         except Exception:
+            reason, _ = inspect_page_issue(page, board=True)
+            if reason in ACCESS_ISSUE_REASONS:
+                print(f"::warning::Freshteam board blocked ({reason}): {url}")
+                return [], "failed"
             return [], "empty"
     except Exception as exc:
         print(f"Error reaching {url}: {exc}")
@@ -104,10 +118,14 @@ def scrape_site(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
 def run_discovery(supabase) -> int:
     start = time.time()
     companies = fetch_all_rows(
-        lambda: supabase.table("ats_website").select("id, ats_name, ats_url").order("id")
+        lambda: supabase.table("ats_website").select("id, ats_name, ats_url, poll_frequency").order("id")
     )
-    ft_companies = [c for c in companies if str(c.get("ats_name") or "").strip().lower() == "freshteam"]
+    ft_companies = filter_boards_to_poll(
+        [c for c in companies if str(c.get("ats_name") or "").strip().lower() == "freshteam"]
+    )
     print(f"Found {len(ft_companies)} Freshteam companies.")
+    if not ft_companies:
+        return 0
 
     all_jobs, all_scrapes = [], []
     with sync_playwright() as p:
@@ -149,7 +167,7 @@ def fetch_pending_jobs(supabase) -> list[dict]:
     res = retry_call(
         lambda: supabase.table(JOBS_TABLE)
         .select(
-            "id, job_url, location, job_type, department, published_date, "
+            "id, job_url, location, job_type, department, published_date, created_at, "
             "scrapes!inner(ats_website!inner(ats_name))"
         )
         .eq("is_active", True)
@@ -229,7 +247,9 @@ async def run_enrichment(supabase):
                         "location": scraped.get("location") or job.get("location"),
                         "job_type": scraped.get("job_type") or job.get("job_type"),
                         "department": scraped.get("department") or job.get("department"),
-                        "published_date": scraped.get("published_date") or job.get("published_date"),
+                        "published_date": resolve_published_date(
+                            scraped.get("published_date"), job.get("published_date"), job.get("created_at")
+                        ),
                     }
                     await batch.save(job["id"], payload)
                 finally:

@@ -232,3 +232,404 @@ class SustainSilentFailureTests(unittest.IsolatedAsyncioTestCase):
             pw.return_value.__enter__.return_value.chromium.launch.return_value = sr_browser
             with self.assertRaisesRegex(RuntimeError, "All 1 SmartRecruiters boards failed"):
                 smart.run()
+
+    def test_future_dates_rejected_and_workday_falls_back_to_posted_on(self):
+        from datetime import datetime, timezone
+        from level4.pipeline import resolve_published_date
+        from scraper_utils import parse_posted_date
+
+        now = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+        self.assertIsNone(parse_posted_date("2026-12-31", now=now))
+        self.assertIsNone(parse_posted_date("31/12/2026", prefer_day_first=True, now=now))
+        self.assertEqual(parse_posted_date("Closing 2026-12-31, posted 2 days ago", now=now), "2026-12-26")
+        self.assertEqual(
+            resolve_published_date("2026-12-31", "2026-12-30", "2026-12-27T06:00:00Z", now=now),
+            "2026-12-27",
+        )
+        self.assertEqual(
+            resolve_published_date("2026-12-31", "2026-12-20", "2026-12-27T06:00:00Z", now=now),
+            "2026-12-20",
+        )
+
+        _, _, workday, *_ = _load_sustain_modules()
+        job = {
+            "company_sustain_id": 1,
+            "title": "Climate Analyst",
+            "url": "https://jll.wd1.myworkdayjobs.com/jllcareers/job/Mumbai/R1",
+            "detail_url": "https://jll.wd1.myworkdayjobs.com/wday/cxs/jll/jllcareers/job/Mumbai/R1",
+            "location": "Mumbai",
+            "posted_raw": "Posted 3 Days Ago",
+        }
+        detail_resp = {
+            "jobPostingInfo": {
+                "title": "Climate Analyst",
+                "jobDescription": "<p>ESG disclosures</p>",
+                "startDate": "2099-12-31",
+                "postedOn": "Posted 2 Days Ago",
+            }
+        }
+        with patch.object(workday, "_cxs_request", return_value=detail_resp):
+            rec = workday._fetch_detail_cxs(job)
+        self.assertLessEqual(rec["published_date"], datetime.now(timezone.utc).date().isoformat())
+        self.assertNotEqual(rec["published_date"], "2099-12-31")
+
+    def test_smartrecruiters_descriptions_omit_markdown_hash_headings(self):
+        _, _, _, _, _, smart_sus = _load_sustain_modules()
+        fake_pw = MagicMock()
+        with patch.dict(sys.modules, {"playwright.async_api": fake_pw, "playwright.sync_api": fake_pw}):
+            from level4 import smart_git
+
+        job_ad = {
+            "sections": {
+                "companyDescription": {"text": "<p>Clean energy firm</p>"},
+                "jobDescription": {"text": "<p>Build solar plants</p>"},
+            }
+        }
+        for mod in (smart_sus, smart_git):
+            text = mod._format_job_ad(job_ad)
+            self.assertNotIn("###", text)
+            self.assertIn("Company Description\nClean energy firm", text)
+            self.assertIn("Job Description\nBuild solar plants", text)
+
+    def test_blocked_pages_mark_failed_not_empty(self):
+        fake_pw = MagicMock()
+        with patch.dict(sys.modules, {"playwright.async_api": fake_pw, "playwright.sync_api": fake_pw}):
+            from level4 import freshteam_git, keka_git, lever_git, smart_git, workable_git
+
+        page = MagicMock(url="https://example.com/careers")
+        page.goto.return_value = MagicMock(status=200)
+        page.wait_for_selector.side_effect = TimeoutError("no selector")
+        page.title.return_value = "Just a moment..."
+        page.locator.return_value.all_inner_texts.return_value = []
+        page.locator.return_value.count.return_value = 0
+
+        for fn in (
+            keka_git.scrape_keka_jobs,
+            workable_git.scrape_site,
+            freshteam_git.scrape_site,
+            lever_git._scrape_site_playwright,
+            smart_git._scrape_site_playwright,
+        ):
+            jobs, status = fn(page, "https://example.com/careers", "sid")
+            self.assertEqual((jobs, status), ([], "failed"), fn.__module__)
+
+    def test_oracle_all_details_failed_marks_board_failed(self):
+        _, oracle_common, *_ = _load_sustain_modules()
+        oracle_common._COOKIE_JAR_CACHE.clear()
+        target = {
+            "company": "FailDetailCo",
+            "url": "https://fd.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1",
+            "company_sustain_id": 99,
+        }
+        list_resp = {
+            "items": [
+                {
+                    "TotalJobsCount": 1,
+                    "requisitionList": [
+                        {"Id": "1", "Title": "ESG Manager", "PrimaryLocationCountry": "IN", "PostedDate": "2026-12-20"}
+                    ],
+                }
+            ]
+        }
+        info = {}
+        with (
+            patch.object(oracle_common, "_probe_plain_api", return_value=True),
+            patch.object(oracle_common, "_api_get", side_effect=[list_resp, None]),
+            redirect_stdout(io.StringIO()),
+        ):
+            records = oracle_common.scrape_company(target, set(), stats=info)
+        self.assertEqual(records, [])
+        self.assertEqual(info["status"], "failed")
+        self.assertEqual(info["detail_errors"], 1)
+
+    def test_eightfold_all_details_failed_and_smart_pw_http_error(self):
+        _, _, _, eightfold, _, smart = _load_sustain_modules()
+        ef_rows = [{"id": 1, "company_name": "EFCo", "jobs_page_url": "https://ef.eightfold.ai/careers", "ats_detected": "Eightfold"}]
+        browser = MagicMock()
+        page = browser.new_context.return_value.new_page.return_value
+        page.url = "https://ef.eightfold.ai/careers"
+        page.goto.return_value = MagicMock(status=200)
+        page.title.return_value = "Attention Required"
+        page.wait_for_selector.side_effect = TimeoutError("blocked")
+        with (
+            patch.object(eightfold, "create_supabase_from_env"),
+            patch.object(eightfold, "fetch_all_rows", return_value=ef_rows),
+            patch.object(eightfold, "load_existing_urls", return_value=set()),
+            patch.object(eightfold, "sync_playwright") as pw,
+            redirect_stdout(io.StringIO()),
+        ):
+            pw.return_value.__enter__.return_value.chromium.launch.return_value = browser
+            with self.assertRaisesRegex(RuntimeError, "All 1 Eightfold boards failed"):
+                eightfold.run()
+
+        sr_page = MagicMock()
+        sr_page.goto.return_value = MagicMock(status=503)
+        sr_browser = MagicMock()
+        sr_browser.new_context.return_value.new_page.return_value = sr_page
+        with (
+            patch.object(smart, "sync_playwright") as pw,
+            redirect_stdout(io.StringIO()),
+        ):
+            pw.return_value.__enter__.return_value.chromium.launch.return_value = sr_browser
+            _, _, pw_failed = smart._scrape_pw_fallback(
+                MagicMock(),
+                [{"company": "SRCo", "url": "https://jobs.smartrecruiters.com/SRCo", "company_sustain_id": 1}],
+                set(),
+                set(),
+                set(),
+                [],
+            )
+        self.assertEqual(pw_failed, 1)
+
+    def test_lever_future_created_at_falls_back_to_today(self):
+        from datetime import datetime, timezone
+        fake_pw = MagicMock()
+        with patch.dict(sys.modules, {"playwright.async_api": fake_pw, "playwright.sync_api": fake_pw}):
+            from level4 import lever_git
+
+        future_ms = datetime(2099, 12, 31, tzinfo=timezone.utc).timestamp() * 1000
+        post = {
+            "text": "Solar Engineer",
+            "hostedUrl": "https://jobs.lever.co/acme/1",
+            "createdAt": future_ms,
+            "descriptionPlain": "Lead utility solar engineering projects.",
+        }
+        with patch.object(lever_git, "_get_json_list", return_value=[post]):
+            jobs, status = lever_git.fetch_lever_api(MagicMock(), "https://jobs.lever.co/acme", "sid")
+        self.assertEqual(status, "success")
+        self.assertEqual(jobs[0]["published_date"], datetime.now(timezone.utc).date().isoformat())
+
+    def test_zoho_all_details_failed_raises(self):
+        _, _, _, _, zohojobs, _ = _load_sustain_modules()
+        rows = [{"id": 1, "company_name": "ZCo", "jobs_page_url": "https://zco.zohorecruit.in/jobs", "ats_detected": "Zoho Recruit"}]
+        listing_html = (
+            '<tr class="jobDetailRow"><td>Full Time</td><td>ESG Manager</td>'
+            '<td>20/12/2026</td><td>Mumbai</td>'
+            '<td><a class="jobdetail" href="/jobs/1">View</a></td></tr>'
+        )
+        with (
+            patch.object(zohojobs, "create_supabase_from_env"),
+            patch.object(zohojobs, "fetch_all_rows", return_value=rows),
+            patch.object(zohojobs, "load_existing_urls", return_value=set()),
+            patch.object(zohojobs, "_http_get_html", side_effect=[listing_html, None]),
+            patch.object(zohojobs, "_fetch_html_pw", new_callable=AsyncMock, return_value=None),
+            patch.object(zohojobs, "async_playwright") as pw,
+            redirect_stdout(io.StringIO()),
+        ):
+            pw.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=AsyncMock())
+            with self.assertRaisesRegex(RuntimeError, "All 1 Zoho detail fetches failed"):
+                zohojobs.run()
+
+    def test_scrape_board_key_and_record_sustain_scrapes(self):
+        from scraper_utils import record_sustain_scrapes, scrape_board_key
+
+        self.assertEqual(
+            scrape_board_key("https://jobs.smartrecruiters.com/Acme"),
+            ("jobs.smartrecruiters.com", "acme"),
+        )
+        self.assertNotEqual(
+            scrape_board_key("https://jobs.smartrecruiters.com/Acme"),
+            scrape_board_key("https://jobs.smartrecruiters.com/Other"),
+        )
+        self.assertEqual(
+            scrape_board_key("https://jll.wd1.myworkdayjobs.com/en-US/jllcareers"),
+            scrape_board_key("https://jll.wd1.myworkdayjobs.com/jllcareers"),
+        )
+        self.assertEqual(
+            scrape_board_key("https://wd3.myworkdaysite.com/en-US/recruiting/acme/Careers"),
+            ("wd3.myworkdaysite.com", "acme", "careers"),
+        )
+        self.assertEqual(
+            scrape_board_key("https://iaarcp.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1"),
+            ("iaarcp.fa.us2.oraclecloud.com", "cx_1"),
+        )
+        self.assertEqual(
+            scrape_board_key("https://www.farmersforforests.zohorecruit.in/jobs/Careers"),
+            ("farmersforforests.zohorecruit.in",),
+        )
+        self.assertIsNone(scrape_board_key("not-a-url"))
+
+        ats_rows = [
+            {"id": "uuid-wd", "ats_url": "https://jll.wd1.myworkdayjobs.com/en-US/jllcareers"},
+            {"id": "uuid-sr", "ats_url": "https://jobs.smartrecruiters.com/Acme"},
+            {"id": "uuid-amb-1", "ats_url": "https://dup.zohorecruit.in/jobs"},
+            {"id": "uuid-amb-2", "ats_url": "https://www.dup.zohorecruit.in/careers"},
+        ]
+        db = MagicMock()
+        obs = [
+            {"url": "https://jll.wd1.myworkdayjobs.com/jllcareers", "status": "success"},
+            {"url": "https://jobs.smartrecruiters.com/Acme", "status": "empty"},
+            {"url": "https://unmapped.myworkdayjobs.com/Careers", "status": "failed"},
+            {"url": "https://dup.zohorecruit.in/jobs", "status": "success"},
+        ]
+        with patch("scraper_utils.fetch_all_rows", return_value=ats_rows), redirect_stdout(io.StringIO()):
+            written, unmapped = record_sustain_scrapes(db, obs, label="Test")
+        self.assertEqual((written, unmapped), (2, 1))
+        payload = db.table.return_value.upsert.call_args.args[0]
+        self.assertEqual(
+            [(r["ats_website_id"], r["status"]) for r in payload],
+            [("uuid-wd", "success"), ("uuid-sr", "empty")],
+        )
+        self.assertTrue(all({"id", "ats_website_id", "status", "created_at", "updated_at", "finished_at"} == set(r) for r in payload))
+
+        with patch("scraper_utils.fetch_all_rows", return_value=ats_rows):
+            with self.assertRaisesRegex(ValueError, "Invalid scrape status"):
+                record_sustain_scrapes(db, [{"url": "https://jll.wd1.myworkdayjobs.com/jllcareers", "status": "ok"}])
+
+        with patch("scraper_utils.fetch_all_rows", side_effect=RuntimeError("db down")), redirect_stdout(io.StringIO()):
+            self.assertEqual(record_sustain_scrapes(db, obs, label="Test"), (0, 4))
+
+    def test_normalize_scrape_rows_maps_partial_to_failed_without_mutation(self):
+        from level4.pipeline import normalize_scrape_rows
+
+        raw = [
+            {"id": "1", "ats_website_id": "a", "status": "success"},
+            {"id": "2", "ats_website_id": "b", "status": "partial"},
+            {"id": "3", "ats_website_id": "c", "status": "empty"},
+        ]
+        with redirect_stdout(io.StringIO()):
+            norm = normalize_scrape_rows(raw)
+        self.assertEqual([r["status"] for r in norm], ["success", "failed", "empty"])
+        self.assertEqual(raw[1]["status"], "partial")
+
+    def test_sustain_runners_emit_valid_scrape_telemetry_statuses(self):
+        _, oracle_common, workday, *_ = _load_sustain_modules()
+        oracle_common._COOKIE_JAR_CACHE.clear()
+        oracle_rows = [
+            {
+                "id": 1,
+                "company_name": "Apraava",
+                "jobs_page_url": "https://iaarcp.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1",
+                "ats_detected": "Oracle HCM",
+            }
+        ]
+        with (
+            patch.object(oracle_common, "create_supabase_from_env"),
+            patch.object(oracle_common, "fetch_all_rows", return_value=oracle_rows),
+            patch.object(oracle_common, "load_existing_urls", return_value=set()),
+            patch.object(oracle_common, "scrape_company", side_effect=lambda *a, stats=None, **kw: stats.update(status="ok") or []),
+            patch.object(oracle_common, "record_sustain_scrapes", return_value=(0, 1)) as telemetry,
+            redirect_stdout(io.StringIO()),
+        ):
+            oracle_common.run_oracle(lambda _: True, "Oracle HCM")
+        self.assertEqual(telemetry.call_args.args[1][0]["status"], "success")
+
+        wd_rows = [{"id": 7, "company_name": "JLL", "jobs_page_url": "https://jll.wd1.myworkdayjobs.com/jllcareers", "ats_detected": "Workday"}]
+        discovered_job = {
+            "company": "JLL",
+            "company_sustain_id": 7,
+            "title": "ESG Lead",
+            "url": "https://jll.wd1.myworkdayjobs.com/jllcareers/job/Mumbai/R1",
+            "detail_url": "https://jll.wd1.myworkdayjobs.com/wday/cxs/jll/jllcareers/job/Mumbai/R1",
+            "location": "Mumbai",
+            "posted_raw": "Posted Today",
+        }
+        with (
+            patch.object(workday, "create_supabase_from_env"),
+            patch.object(workday, "fetch_all_rows", return_value=wd_rows),
+            patch.object(workday, "load_existing_urls", return_value=set()),
+            patch.object(workday, "_discover_via_cxs", return_value=("ok", [discovered_job])),
+            patch.object(workday, "_fetch_detail_cxs", side_effect=RuntimeError("boom")),
+            patch.object(workday, "record_sustain_scrapes", return_value=(0, 1)) as telemetry,
+            redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "All 1 Workday detail fetches failed"):
+                workday.run()
+        self.assertEqual(telemetry.call_args.args[1][0]["status"], "failed")
+
+    def test_freshteam_filters_poll_frequency_and_keka_supports_quill(self):
+        fake_pw = MagicMock()
+        with patch.dict(sys.modules, {"playwright.async_api": fake_pw, "playwright.sync_api": fake_pw}):
+            from level4 import freshteam_git, keka_git
+
+        db = MagicMock()
+        with (
+            patch.object(freshteam_git, "fetch_all_rows", return_value=[{"id": "1", "ats_name": "Freshteam", "ats_url": "https://acme.freshteam.com/jobs", "poll_frequency": "paused"}]),
+            patch.object(freshteam_git, "sync_playwright") as pw,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(freshteam_git.run_discovery(db), 0)
+        pw.assert_not_called()
+
+        self.assertIn("quill-view-html", keka_git.DESC_SELECTORS)
+        self.assertIn(".ql-editor", keka_git.DESC_SELECTORS)
+
+    def test_verifier_regressions_oracle_empty_smart_per_board_workday_none(self):
+        _, oracle_common, workday, _, _, smart = _load_sustain_modules()
+
+        # 1. Oracle board with 0 new jobs (already scraped) stays "ok", not "failed".
+        oracle_common._COOKIE_JAR_CACHE.clear()
+        existing_url = "https://ok.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/1"
+        list_resp = {
+            "items": [
+                {
+                    "TotalJobsCount": 1,
+                    "requisitionList": [
+                        {"Id": "1", "Title": "ESG Manager", "PrimaryLocationCountry": "IN", "PostedDate": "2026-12-20"}
+                    ],
+                }
+            ]
+        }
+        info = {}
+        with (
+            patch.object(oracle_common, "_probe_plain_api", return_value=True),
+            patch.object(oracle_common, "_api_get", return_value=list_resp),
+            redirect_stdout(io.StringIO()),
+        ):
+            recs = oracle_common.scrape_company(
+                {"company": "OkCo", "url": "https://ok.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1", "company_sustain_id": 1},
+                {existing_url},
+                stats=info,
+            )
+        self.assertEqual(recs, [])
+        self.assertEqual(info["status"], "ok")
+
+        # 2. SmartRecruiters marks board B "failed" even when board A recovers in PW fallback.
+        sr_rows = [
+            {"id": 1, "company_name": "BoardA", "jobs_page_url": "https://jobs.smartrecruiters.com/BoardA", "ats_detected": "SmartRecruiters"},
+            {"id": 2, "company_name": "BoardB", "jobs_page_url": "https://jobs.smartrecruiters.com/BoardB", "ats_detected": "SmartRecruiters"},
+        ]
+        job_a = {"company_sustain_id": 1, "title": "ESG A", "job_url": "https://jobs.smartrecruiters.com/BoardA/1", "slug": "BoardA", "posting_id": "1", "location": "Mumbai", "job_type": "Full Time", "department": None, "published_date": "2026-12-20"}
+        job_b = {"company_sustain_id": 2, "title": "ESG B", "job_url": "https://jobs.smartrecruiters.com/BoardB/2", "slug": "BoardB", "posting_id": "2", "location": "Pune", "job_type": "Full Time", "department": None, "published_date": "2026-12-20"}
+
+        def fake_pw(_sb, _targets, _ex_urls, _ex_ids, _seen, _pending, board_statuses=None, detail_ok=None):
+            detail_ok[1] = 1
+            return 1, 0, 0
+
+        with (
+            patch.object(smart, "create_supabase_from_env"),
+            patch.object(smart, "fetch_all_rows", return_value=sr_rows),
+            patch.object(smart, "load_existing_urls", return_value=set()),
+            patch.object(smart, "_discover_api", side_effect=[[job_a], [job_b]]),
+            patch.object(smart, "_fetch_detail_api", return_value=None),
+            patch.object(smart, "_scrape_pw_fallback", side_effect=fake_pw),
+            patch.object(smart, "record_sustain_scrapes", return_value=(2, 0)) as telemetry,
+            redirect_stdout(io.StringIO()),
+        ):
+            smart.run()
+        statuses = {o["url"]: o["status"] for o in telemetry.call_args.args[1]}
+        self.assertEqual(statuses["https://jobs.smartrecruiters.com/BoardA"], "success")
+        self.assertEqual(statuses["https://jobs.smartrecruiters.com/BoardB"], "failed")
+
+        # 3. Workday board whose CXS detail cleanly returns None (missing desc, no error) stays "success".
+        wd_rows = [{"id": 7, "company_name": "JLL", "jobs_page_url": "https://jll.wd1.myworkdayjobs.com/jllcareers", "ats_detected": "Workday"}]
+        wd_job = {
+            "company": "JLL",
+            "company_sustain_id": 7,
+            "title": "ESG Lead",
+            "url": "https://jll.wd1.myworkdayjobs.com/jllcareers/job/Mumbai/R1",
+            "detail_url": "https://jll.wd1.myworkdayjobs.com/wday/cxs/jll/jllcareers/job/Mumbai/R1",
+            "location": "Mumbai",
+            "posted_raw": "Posted Today",
+        }
+        with (
+            patch.object(workday, "create_supabase_from_env"),
+            patch.object(workday, "fetch_all_rows", return_value=wd_rows),
+            patch.object(workday, "load_existing_urls", return_value=set()),
+            patch.object(workday, "_discover_via_cxs", return_value=("ok", [wd_job])),
+            patch.object(workday, "_fetch_detail_cxs", return_value=None),
+            patch.object(workday, "record_sustain_scrapes", return_value=(0, 1)) as telemetry,
+            redirect_stdout(io.StringIO()),
+        ):
+            workday.run()
+        self.assertEqual(telemetry.call_args.args[1][0]["status"], "success")

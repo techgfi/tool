@@ -1,3 +1,4 @@
+from datetime import date, datetime, timedelta, timezone
 import importlib
 import json
 import os
@@ -8,7 +9,19 @@ from unittest.mock import MagicMock, patch
 import httpx
 from postgrest import SyncPostgrestClient
 
-from publishing import Enrichment, publish, description_issue
+from publishing import (
+    Enrichment,
+    canonical_job_url,
+    company_aliases,
+    company_domain,
+    dedup_keys,
+    description_issue,
+    enforce_structural_rules,
+    normalize_dedup_location,
+    normalize_published_at,
+    plain_text,
+    publish,
+)
 
 TEXT = "Design and maintain solar systems for residential customers. " * 8
 
@@ -73,10 +86,88 @@ class EnrichmentTests(unittest.TestCase):
 
     def test_quality(self):
         self.assertEqual(description_issue("ROLE\n- Develop multi-year strategy for"), "unfinished")
+        self.assertEqual(description_issue("ROLE\n- " + TEXT + "\n- Support"), "unfinished")
+        self.assertEqual(description_issue("ROLE\n- " + TEXT + "\n- Coordinate rollouts –"), "unfinished")
         self.assertEqual(description_issue("ROLE\n- " + TEXT + "\n- ### Company Description"), "boilerplate")
+        self.assertEqual(description_issue("ROLE\n- " + TEXT + "\n- <b>Apply now</b>"), "boilerplate")
         self.assertEqual(description_issue("ROLE\n- " + TEXT, 1275), "thin")
         self.assertEqual(description_issue("ROLE\n- " + "Vi söker dig som har erfarenhet av att arbeta med oss. " * 10), "language")
+        self.assertEqual(
+            description_issue(
+                "ROLE\n- "
+                + "Nous recherchons un ingénieur expérimenté pour rejoindre notre équipe dédiée aux énergies renouvelables à Paris. "
+                * 6
+            ),
+            "language",
+        )
+        self.assertEqual(
+            description_issue(
+                "ROLE\n- "
+                + TEXT
+                + "\n- "
+                + "Vi söker dig som har erfarenhet av att arbeta med hållbar utveckling och projektledning. "
+                * 4
+            ),
+            "language",
+        )
+        # Valid angle-bracket comparisons and "about using/users" must not trigger boilerplate rejection.
+        self.assertIsNone(
+            description_issue("ROLE\n- " + TEXT + "\n- Deliver systems with <5 years lag and >99% uptime for budgets <$1M and >$500k.")
+        )
+        self.assertIsNone(
+            description_issue("ROLE\n- " + TEXT + "\n- Educate clients about using solar telemetry and about users adopting EVs.")
+        )
+        self.assertEqual(description_issue("ROLE\n- " + TEXT + "\n- About us"), "boilerplate")
+        self.assertEqual(description_issue("ROLE\n- " + TEXT + "\n- About the company"), "boilerplate")
+        # Short bullets are allowed in REQUIREMENTS/BENEFITS, just not in ROLE.
+        self.assertIsNone(
+            description_issue(
+                "ROLE\n- " + TEXT + "\n\nREQUIREMENTS\n- Python\n- SQL\n\nBENEFITS\n- Health insurance"
+            )
+        )
         self.assertIsNone(description_issue("ROLE\n- " + TEXT))
+
+    def test_plain_text_strips_style_and_script(self):
+        html = "<style>body{font-family:Arial;margin:0}</style><script>var x=1;</script><p>Solar Engineer in Mumbai.</p>"
+        self.assertEqual(plain_text(html), "Solar Engineer in Mumbai.")
+
+    def test_enforce_structural_rules_normalizes_markdown_and_bullets(self):
+        raw = (
+            "## **KEY RESPONSIBILITIES:**\n"
+            "* **Ownership:** Lead solar rollouts across India\n"
+            "•Preserve **kwargs support in API tooling\n"
+            "-Design electrical layouts for commercial roofs\n"
+            "---\n"
+            "**MINIMUM QUALIFICATIONS**\n"
+            "- Python\n"
+            "### BENEFITS & PERKS:\n"
+            "- Health insurance\n"
+        )
+        out = enforce_structural_rules(raw)
+        self.assertEqual(
+            out,
+            "ROLE\n"
+            "- Ownership: Lead solar rollouts across India\n"
+            "- Preserve **kwargs support in API tooling\n"
+            "- Design electrical layouts for commercial roofs\n\n"
+            "REQUIREMENTS\n"
+            "- Python\n\n"
+            "BENEFITS\n"
+            "- Health insurance",
+        )
+
+    @patch.dict(os.environ, {"API_KEY1": "test"}, clear=True)
+    @patch("publishing.Groq")
+    def test_400_falls_through_to_next_model(self, groq):
+        error = Exception("unsupported param")
+        error.status_code = 400
+        reply = MagicMock()
+        reply.choices[0].finish_reason = "stop"
+        reply.choices[0].message.content = "Mumbai"
+        create = groq.return_value.chat.completions.create
+        create.side_effect = [error, reply]
+        self.assertEqual(Enrichment().complete("location"), "Mumbai")
+        self.assertEqual(create.call_count, 2)
 
     @patch.dict(os.environ, {"API_KEY1":"test"}, clear=True)
     @patch("publishing.Groq")
@@ -84,13 +175,92 @@ class EnrichmentTests(unittest.TestCase):
         response = groq.return_value.chat.completions.create.return_value
         response.choices[0].message.content = "ROLE\n- " + TEXT
         response.choices[0].finish_reason = "length"
-        self.assertEqual(Enrichment().description(TEXT), "")
+        svc = Enrichment()
+        self.assertEqual(svc.description(TEXT), "")
+        self.assertEqual(svc.reason, "truncated")
 
     @patch.dict(os.environ, {}, clear=True)
     def test_invalid_output(self):
         service = Enrichment()
         service.complete = lambda *a, **kw: "No role provided"
         self.assertEqual(service.description(TEXT), "")
+
+    def test_normalize_published_at(self):
+        today = date(2026, 12, 28)
+        self.assertEqual(normalize_published_at("2026-12-31", today=today), ("2026-12-28", True))
+        self.assertEqual(normalize_published_at("2026-12-31T10:00:00Z", today=today), ("2026-12-28", True))
+        self.assertEqual(normalize_published_at("2026-12-28", today=today), ("2026-12-28", False))
+        self.assertEqual(normalize_published_at("2026-12-01", today=today), ("2026-12-01", False))
+        with self.assertRaises(ValueError):
+            normalize_published_at("not-a-date", today=today)
+
+    def test_dedup_helpers(self):
+        self.assertEqual(
+            canonical_job_url("https://www.Example.com/jobs/42/?utm_source=x&ref=abc&id=7#apply"),
+            canonical_job_url("http://example.com/jobs/42?id=7"),
+        )
+        self.assertNotEqual(
+            canonical_job_url("https://example.com/jobs?id=7"),
+            canonical_job_url("https://example.com/jobs?id=8"),
+        )
+        self.assertIn("f4f", company_aliases("Farmers for Forests (F4F)"))
+        self.assertIn("f4f", company_aliases("F4F"))
+        self.assertEqual(company_aliases("Unknown"), set())
+        self.assertNotIn("india", company_aliases("Acme (India)"))
+        self.assertFalse(company_aliases("Acme (India)") & company_aliases("Beta (India)"))
+        self.assertEqual(company_domain("https://www.farmersforforests.org/about"), "farmersforforests.org")
+        self.assertEqual(company_domain("https://acme.darwinbox.in/ms/candidateapi/job"), "")
+        self.assertEqual(company_domain("https://www.linkedin.com/company/acme"), "")
+        self.assertEqual(
+            normalize_dedup_location("Bengaluru, Karnataka, India"),
+            normalize_dedup_location("Bangalore, Karnataka, India"),
+        )
+        self.assertEqual(
+            normalize_dedup_location("Gurgaon"),
+            normalize_dedup_location("Gurugram, Haryana, India"),
+        )
+        self.assertEqual(
+            normalize_dedup_location("Mumbai, India"),
+            normalize_dedup_location("Mumbai, Maharashtra, India"),
+        )
+        self.assertEqual(
+            normalize_dedup_location("Remote-Mumbai"),
+            normalize_dedup_location("Remote, Mumbai, Maharashtra, India"),
+        )
+        # Smaller unrecognized cities in the same state must stay distinct.
+        self.assertNotEqual(
+            normalize_dedup_location("Begusarai, Bihar, India"),
+            normalize_dedup_location("Darbhanga, Bihar, India"),
+        )
+        self.assertNotEqual(
+            normalize_dedup_location("Begusarai, Bihar, India"),
+            normalize_dedup_location("Motihari, Bihar, India"),
+        )
+        self.assertNotEqual(
+            normalize_dedup_location("Balangir, Odisha, India"),
+            normalize_dedup_location("Koraput, Odisha, India"),
+        )
+        self.assertNotEqual(
+            normalize_dedup_location("Hyderabad, Pakistan"),
+            normalize_dedup_location("Hyderabad, Telangana, India"),
+        )
+        self.assertNotEqual(
+            normalize_dedup_location("Mumbai, Maharashtra, India"),
+            normalize_dedup_location("Pune, Maharashtra, India"),
+        )
+        self.assertNotEqual(
+            normalize_dedup_location("Remote, Bangalore, Karnataka, India"),
+            normalize_dedup_location("Bangalore, Karnataka, India"),
+        )
+        # F4F alias and same domain match; different cities do not.
+        a = dedup_keys({"company_name": "Farmers for Forests (F4F)", "company_website": "https://farmersforforests.org", "title": "Program Manager", "location": "Pune, Maharashtra, India", "job_url": "https://example.com/1"})
+        b = dedup_keys({"company_name": "F4F", "company_website": "https://f4f.org", "title": "Program Manager", "location": "Pune, Maharashtra, India", "job_url": "https://example.com/2"})
+        c = dedup_keys({"company_name": "F4F", "company_website": "https://farmersforforests.org", "title": "Program Manager", "location": "Mumbai, Maharashtra, India", "job_url": "https://example.com/3"})
+        d = dedup_keys({"company_name": "Unknown", "title": "Project Manager", "location": "Pune, Maharashtra, India", "job_url": "https://a.example/1"})
+        e = dedup_keys({"company_name": "Unknown", "title": "Project Manager", "location": "Pune, Maharashtra, India", "job_url": "https://b.example/2"})
+        self.assertTrue(a & b)
+        self.assertFalse(a & c)
+        self.assertFalse(d & e)
 
 
 @patch.dict(os.environ, {}, clear=True)
@@ -135,6 +305,10 @@ class TransferTests(unittest.TestCase):
                             for i in [3, 2, 1]
                         ],
                     )
+                if "source_table" not in params:
+                    # Cross-table dedup index load must not filter by source_table.
+                    self.assertTrue(params["published_at"].startswith("gte."))
+                    return httpx.Response(200, json=[])
                 self.assertEqual(params["source_table"], "eq." + source)
                 return httpx.Response(200, json=[{"job_id": 1}])
 
@@ -199,3 +373,152 @@ class TransferTests(unittest.TestCase):
                 lambda r: dict(job_id=r["id"], generated_description="ROLE\n- " + TEXT),
             )
         self.assertEqual([r["job_id"] for r in saved], [2])
+
+    def test_future_date_clamped_and_invalid_date_held(self):
+        saved = []
+        today = datetime.now(timezone.utc).date()
+        future = (today + timedelta(days=5)).isoformat()
+
+        def handler(request):
+            if request.method == "POST":
+                rows = json.loads(request.content)
+                saved.extend(rows)
+                return httpx.Response(201, json=rows)
+            if request.url.path.endswith("/jobs") and "id" not in request.url.params:
+                return httpx.Response(
+                    200,
+                    json=[
+                        dict(id=2, original_description=TEXT, published_date=future),
+                        dict(id=1, original_description=TEXT, published_date="bad-date"),
+                    ],
+                )
+            return httpx.Response(200, json=[])
+
+        stats = publish(
+            client(handler),
+            "jobs",
+            "*",
+            Enrichment(),
+            lambda r: dict(
+                job_id=r["id"],
+                published_at=r["published_date"],
+                company_name="F4F",
+                title="Program Manager",
+                location="Pune, Maharashtra, India",
+                generated_description="ROLE\n- " + TEXT,
+            ),
+        )
+        self.assertEqual(stats["inserted"], 1)
+        self.assertEqual(stats["clamped_future_date"], 1)
+        self.assertEqual(stats["held_invalid_date"], 1)
+        self.assertEqual(saved[0]["published_at"], today.isoformat())
+
+    def test_cross_table_alias_and_within_batch_dedup_preserves_distinct_cities(self):
+        saved = []
+        built = []
+        today = datetime.now(timezone.utc).date().isoformat()
+
+        def handler(request):
+            if request.method == "POST":
+                rows = json.loads(request.content)
+                saved.extend(rows)
+                return httpx.Response(201, json=rows)
+            if request.url.path.endswith("/jobs") and "id" not in request.url.params:
+                return httpx.Response(
+                    200,
+                    json=[
+                        # Duplicate of existing jobs_sustain F4F row via company alias -> skipped before build_row.
+                        dict(id=5, original_description=TEXT, company="F4F", title="Program Manager", location="Pune", job_url="https://f4f.org/pune-new"),
+                        # Duplicate of existing jobs row via canonical URL -> skipped before build_row.
+                        dict(id=4, original_description=TEXT, company="Other", title="Other", location="Delhi", job_url="https://example.org/existing?utm_source=x"),
+                        # Pointo Hub Coordinator in Mumbai (twice in same batch -> keep first).
+                        dict(id=3, original_description=TEXT, company="Pointo", title="Hub Coordinator", location="Mumbai, Maharashtra, India", job_url="https://pointo.in/1"),
+                        dict(id=2, original_description=TEXT, company="Pointo Pvt. Ltd.", title="Hub Coordinator", location="Mumbai, India", job_url="https://pointo.in/2"),
+                        # Same title at Pointo in Pune -> legitimate distinct city, must be kept.
+                        dict(id=1, original_description=TEXT, company="Pointo", title="Hub Coordinator", location="Pune, Maharashtra, India", job_url="https://pointo.in/3"),
+                    ],
+                )
+            if request.url.path.endswith("/jobs_uploadable_wp") and "source_table" not in request.url.params:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "source_table": "jobs_sustain",
+                            "job_id": 99,
+                            "company_name": "Farmers for Forests (F4F)",
+                            "company_website": "https://farmersforforests.org",
+                            "title": "Program Manager",
+                            "location": "Pune, Maharashtra, India",
+                            "job_url": "https://f4f.org/pune-old",
+                        },
+                        {
+                            "source_table": "jobs",
+                            "job_id": 98,
+                            "company_name": "Solar Co",
+                            "company_website": "https://solar.example",
+                            "title": "Analyst",
+                            "location": "Delhi, India",
+                            "job_url": "https://example.org/existing",
+                        },
+                    ],
+                )
+            return httpx.Response(200, json=[])
+
+        def build(row):
+            built.append(row["id"])
+            return dict(
+                job_id=row["id"],
+                company_name=row["company"],
+                title=row["title"],
+                location=row["location"],
+                job_url=row["job_url"],
+                published_at=today,
+                generated_description="ROLE\n- " + TEXT,
+            )
+
+        stats = publish(
+            client(handler),
+            "jobs",
+            "*",
+            Enrichment(),
+            build,
+            extract_meta=lambda r: dict(
+                company_name=r["company"],
+                title=r["title"],
+                location=r["location"],
+                job_url=r["job_url"],
+            ),
+        )
+        self.assertEqual([r["job_id"] for r in saved], [3, 1])
+        self.assertEqual(built, [3, 2, 1])
+        self.assertEqual(stats["duplicate"], 3)
+
+    def test_department_falls_back_to_title_when_department_unclassified(self):
+        for module in ("level5.level5", "Sustainability.level5_sustain"):
+            with (
+                patch.dict(
+                    sys.modules,
+                    {"torch": MagicMock(), "sentence_transformers": MagicMock()},
+                ),
+                patch("supabase.create_client", return_value=MagicMock()),
+                patch("dotenv.load_dotenv"),
+            ):
+                script = importlib.import_module(module)
+                with patch.object(
+                    script,
+                    "classify_department",
+                    side_effect=lambda text: (
+                        ("Unclassified", "low_confidence", 0.25)
+                        if text == "Growth"
+                        else ("Renewable Energy & Solar", "keyword", None)
+                        if "Solar" in text
+                        else ("Unclassified", "low_confidence", 0.20)
+                    ),
+                ):
+                    result = script.classify_job_department(
+                        {"department": "Growth", "title": "Solar Design Engineer"}
+                    )
+                self.assertEqual(
+                    result,
+                    ("Renewable Energy & Solar", "keyword", "title", None),
+                )

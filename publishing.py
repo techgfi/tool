@@ -5,13 +5,16 @@ import os
 import re
 import time
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 from groq import Groq
 from langdetect import DetectorFactory, LangDetectException, detect
 from httpx import TransportError
 from postgrest.exceptions import APIError
+
+from location_utils import CITY_STATE_MAP, clean_location, standardize_location_offline
 
 DetectorFactory.seed = 0
 TARGET = "jobs_uploadable_wp"
@@ -26,6 +29,7 @@ class Enrichment:
         ]
         self.cooldown = {}
         self.fallbacks = 0
+        self.department_meta = {}
         if not self.clients:
             print(
                 "::warning::No Groq credentials configured. Holding jobs until credentials are available."
@@ -50,6 +54,8 @@ class Enrichment:
                     }
                     if model.startswith("qwen/"):
                         kwargs["reasoning_effort"] = "none"
+                    elif model.startswith("openai/gpt-oss-"):
+                        kwargs["reasoning_effort"] = "low"
                     response = client.chat.completions.create(**kwargs)
                     choice = response.choices[0]
                     if track_description:
@@ -69,8 +75,11 @@ class Enrichment:
                     )
                     if status == 401:
                         self.clients.remove(client)
-                    elif status in (400, 413, 422):
+                    elif status in (413, 422):
                         return None
+                    elif status == 400:
+                        # Parameter or format rejection may be model-specific; try the next model.
+                        break
                     elif status == 404:
                         # Retired/missing model: skip it for the rest of the run.
                         self.cooldown[pair] = float("inf")
@@ -84,7 +93,10 @@ class Enrichment:
         for _ in range(2):
             result = clean_description(self, text)
             if not result:
-                self.reason = "invalid_structure" if self.model else "provider_unavailable"
+                if self.model:
+                    self.reason = "truncated" if self.finish == "length" else "invalid_structure"
+                else:
+                    self.reason = "provider_unavailable"
                 if not self.model:
                     break
                 continue
@@ -102,32 +114,260 @@ def english(text):
         return False
 
 
+def _tail_at_word_boundary(text, size=600):
+    if len(text) <= size:
+        return text
+    tail = text[-size:]
+    if not text[-size - 1].isspace():
+        parts = tail.split(None, 1)
+        if len(parts) == 2:
+            tail = parts[1]
+    return tail.strip()
+
+
+def _role_bullets(text):
+    role = []
+    in_role = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped in ("ROLE", "REQUIREMENTS", "BENEFITS"):
+            in_role = stripped == "ROLE"
+            continue
+        if in_role and stripped.startswith("- "):
+            role.append(stripped[2:].strip())
+    return role
+
+
+_HTML_TAG_RE = r"</?[a-z][a-z0-9]*(?:\s[^<>]*?)?/?>"
+_BOILERPLATE_RE = re.compile(
+    rf"##|{_HTML_TAG_RE}|cookie policy|privacy policy|equal opportunity employer|company description|\babout (?:us|the company)\b",
+    re.I,
+)
+_UNFINISHED_BULLET_RE = re.compile(
+    r"(?:\b(?:and|or|to|for|with|of|the|in|a|an|including|by|from)|\.{3}|…|[:,;(\[–—])$",
+    re.I,
+)
+
+
 def description_issue(text, source_words=0):
     if not text or not text.startswith("ROLE\n- "):
         return "structure"
-    if re.search(r"##|<[^>]+>|cookie policy|privacy policy|equal opportunity employer|company description|about (us|the company)", text, re.I):
+    if _BOILERPLATE_RE.search(text):
         return "boilerplate"
     bullets = [line[2:].strip() for line in text.splitlines() if line.startswith("- ")]
-    if not bullets or len(bullets[0].split()) < 3 or any(
-        re.search(r"(?:\b(?:and|or|to|for|with|of|the|in|a|an|including|by|from)|\.{3}|…|[:,])$", line, re.I)
-        for line in bullets
+    role_bullets = _role_bullets(text)
+    if (
+        not bullets
+        or not role_bullets
+        or any(len(line.split()) < 3 for line in role_bullets)
+        or any(_UNFINISHED_BULLET_RE.search(line) for line in bullets)
     ):
         return "unfinished"
     body = " ".join(bullets)
     if len(body.split()) < max(60, min(150, source_words // 8)):
         return "thin"
-    if not english(body) or not english(body[-600:]):
+    if not english(body):
+        return "language"
+    if len(body) > 600 and not english(_tail_at_word_boundary(body, 600)):
         return "language"
     return None
 
 
-def plain_word_count(text):
+def plain_text(text):
     if not text:
-        return 0
+        return ""
     soup = BeautifulSoup(str(text), "html.parser")
     for tag in soup(["script", "style", "noscript", "template"]):
         tag.decompose()
-    return len(soup.get_text(" ", strip=True).split())
+    return soup.get_text(" ", strip=True)
+
+
+def plain_word_count(text):
+    return len(plain_text(text).split())
+
+
+_TRACKING_QUERY_PARAMS = frozenset({
+    "ref", "gh_src", "source", "lever-source", "fbclid", "gclid", "mc_cid", "mc_eid",
+})
+_NON_COMPANY_HOST_SUFFIXES = (
+    "linkedin.com", "google.com", "forms.gle", "linktr.ee", "facebook.com",
+    "instagram.com", "twitter.com", "x.com", "youtube.com", "github.com",
+    "medium.com", "notion.so", "notion.site", "wellfound.com", "angel.co",
+    "ycombinator.com", "crunchbase.com", "glassdoor.com", "indeed.com",
+    "naukri.com", "greenhouse.io", "lever.co", "myworkdayjobs.com",
+    "myworkdaysite.com", "darwinbox.in", "darwinbox.com", "keka.com",
+    "smartrecruiters.com", "zohorecruit.com", "zohorecruit.in", "freshteam.com",
+    "workable.com", "bamboohr.com", "ashbyhq.com", "breezy.hr", "oraclecloud.com",
+    "taleo.net", "eightfold.ai", "workday.com", "rippling.com", "pinpointhq.com",
+    "comeet.com", "pyjamahr.com", "klimb.io", "peoplehr.net", "adp.com",
+    "successfactors.com", "successfactors.eu",
+)
+_LEGAL_SUFFIX_RE = re.compile(
+    r"(?:\b(?:private\s+limited|pvt\.?\s*ltd\.?|pvt\.?|limited|ltd\.?|incorporated|inc\.?|llc|llp|corporation|corp\.?))+\s*$",
+    re.I,
+)
+_GENERIC_COMPANY_NAMES = frozenset({"", "unknown", "na", "n/a", "none", "null"})
+_GENERIC_COMPANY_ALIASES = frozenset({
+    "india", "usa", "global", "remote", "apac", "emea", "intl", "international",
+    "group", "tech", "technology", "technologies", "solutions", "services", "labs",
+    "pvt", "ltd", "inc", "llc", "llp", "corp", "limited", "private", "foundation",
+    "trust", "holdings", "ventures", "capital", "energy", "solar", "climate",
+    "green", "sustainability", "consulting", "partners", "careers", "jobs",
+    "asia", "europe", "africa", "americas", "latam", "saas", "esg", "ehs", "hse",
+    "b2b", "b2c",
+})
+
+
+def normalize_published_at(value, today=None):
+    """Validate ISO date/timestamp and clamp future dates to UTC today."""
+    if today is None:
+        today = datetime.now(timezone.utc).date()
+    if value is None or not str(value).strip():
+        raise ValueError("Missing published_at")
+    parsed = date.fromisoformat(str(value).strip()[:10])
+    if parsed > today:
+        return today.isoformat(), True
+    return parsed.isoformat(), False
+
+
+def canonical_job_url(url):
+    if not url or not str(url).strip().startswith(("http://", "https://")):
+        return ""
+    try:
+        parsed = urlparse(str(url).strip())
+        host = (parsed.hostname or "").lower().removeprefix("www.")
+        if not host:
+            return ""
+        path = parsed.path.rstrip("/") or "/"
+        params = [
+            (k.lower(), v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+            if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_QUERY_PARAMS
+        ]
+        params.sort()
+        return urlunparse(("https", host, path, "", urlencode(params), ""))
+    except Exception:
+        return ""
+
+
+def company_domain(url):
+    if not url or not str(url).strip().startswith(("http://", "https://")):
+        return ""
+    try:
+        host = (urlparse(str(url).strip()).hostname or "").lower().removeprefix("www.")
+    except Exception:
+        return ""
+    if not host or "." not in host:
+        return ""
+    if any(host == s or host.endswith("." + s) for s in _NON_COMPANY_HOST_SUFFIXES):
+        return ""
+    return host
+
+
+def _norm_words(text):
+    return re.sub(r"[^a-z0-9]+", " ", str(text).lower()).strip()
+
+
+def company_aliases(name):
+    if not name:
+        return set()
+    raw = str(name).strip()
+    if raw.lower() in _GENERIC_COMPANY_NAMES:
+        return set()
+    aliases = set()
+    parens = re.findall(r"\(([^)]*)\)", raw)
+    base_raw = re.sub(r"\([^)]*\)", " ", raw)
+    for candidate in (raw, base_raw):
+        stripped = _LEGAL_SUFFIX_RE.sub("", candidate).strip(" ,.-")
+        norm = _norm_words(stripped)
+        if len(norm) >= 2 and norm not in _GENERIC_COMPANY_NAMES and norm not in _GENERIC_COMPANY_ALIASES:
+            aliases.add(norm)
+    for group in parens:
+        compact = re.sub(r"[^a-z0-9]+", "", group.lower())
+        if compact in _GENERIC_COMPANY_ALIASES or compact in _GENERIC_COMPANY_NAMES:
+            continue
+        if len(compact) >= 3 or (len(compact) >= 2 and any(ch.isdigit() for ch in compact)):
+            aliases.add(compact)
+    return aliases
+
+
+def normalize_title(title):
+    if not title:
+        return ""
+    return _norm_words(title)
+
+
+_HYPHEN_REMOTE_RE = re.compile(r"^(remote|wfh)\s*-\s*(.+)$|^(.+?)\s*-\s*(remote|wfh)$", re.I)
+
+
+def normalize_dedup_location(location):
+    if not location:
+        return ""
+    cleaned = clean_location(location)
+    if not cleaned:
+        return ""
+    _, allow_india_expand = standardize_location_offline(cleaned)
+    raw_parts = []
+    for part in re.split(r"[,;/|]", cleaned):
+        part = part.strip()
+        if not part:
+            continue
+        match = _HYPHEN_REMOTE_RE.match(part)
+        if match:
+            raw_parts.extend(g.strip() for g in match.groups() if g and g.strip())
+        else:
+            raw_parts.append(part)
+    tokens = set()
+    for part in raw_parts:
+        norm = _norm_words(part)
+        if not norm:
+            continue
+        if norm in ("remote", "wfh", "work from home"):
+            tokens.add("remote")
+        elif allow_india_expand and norm in CITY_STATE_MAP:
+            city, state = CITY_STATE_MAP[norm]
+            tokens.add(_norm_words(city))
+            tokens.add(_norm_words(state))
+            tokens.add("india")
+        else:
+            tokens.add(norm)
+    return "|".join(sorted(tokens))
+
+
+def dedup_keys(row):
+    keys = set()
+    url = canonical_job_url(row.get("job_url"))
+    if url:
+        keys.add(("url", url))
+    title = normalize_title(row.get("title"))
+    if title:
+        loc = normalize_dedup_location(row.get("location"))
+        for alias in company_aliases(row.get("company_name")):
+            keys.add(("ctl", alias, title, loc))
+        dom = company_domain(row.get("company_website"))
+        if dom:
+            keys.add(("dtl", dom, title, loc))
+    return keys
+
+
+def load_dedup_index(db, cutoff, page_size=1000):
+    seen = set()
+    offset = 0
+    while True:
+        page = execute(
+            db.table(TARGET)
+            .select("source_table,job_id,company_name,company_website,title,location,job_url")
+            .gte("published_at", cutoff)
+            .order("source_table")
+            .order("job_id")
+            .range(offset, offset + page_size - 1)
+        )
+        for item in page:
+            seen.update(dedup_keys(item))
+        if len(page) < page_size:
+            break
+        offset += len(page)
+    return seen
 
 
 def execute(query):
@@ -154,25 +394,30 @@ def insert_jobs(db, rows, stats):
         )
         stats["inserted"] += len(inserted)
         stats["already_present"] += len(rows) - len(inserted)
+        return set()
     except Exception as exc:
         if not str(getattr(exc, "code", "")).startswith(("22", "23")):
             raise
         if len(rows) == 1:
             print(f"::error::Database rejected job {rows[0]['job_id']} ({exc.code})")
             stats["rejected"] += 1
-            return
+            return {rows[0]["job_id"]}
         middle = len(rows) // 2
-        insert_jobs(db, rows[:middle], stats)
-        insert_jobs(db, rows[middle:], stats)
+        rejected = insert_jobs(db, rows[:middle], stats)
+        rejected.update(insert_jobs(db, rows[middle:], stats))
+        return rejected
 
 
-def publish(db, source, selection, enrichment, build_row, batch_size=50):
-    cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
+def publish(db, source, selection, enrichment, build_row, batch_size=50, extract_meta=None):
+    today = datetime.now(timezone.utc).date()
+    cutoff = (today - timedelta(days=90)).isoformat()
     # Each workflow owns retention for its own source.
     execute(
         db.table(TARGET).delete().eq("source_table", source).lt("published_at", cutoff)
     )
+    dedup_seen = load_dedup_index(db, cutoff)
     stats = Counter(inserted=0, rejected=0)
+    dept_counts = Counter()
     cursor = None
     while True:
         query = (
@@ -197,38 +442,88 @@ def publish(db, source, selection, enrichment, build_row, batch_size=50):
         )
         seen = {item["job_id"] for item in existing}
         rows = []
+        pending_keys = []
+        batch_dedup = set()
         for row in page:
             if row["id"] in seen:
                 stats["already_present"] += 1
-            elif plain_word_count(row.get("original_description")) < 60:
+                continue
+            url_key = canonical_job_url(row.get("job_url"))
+            if url_key and ("url", url_key) in dedup_seen:
+                stats["duplicate"] += 1
+                print(json.dumps(dict(source=source, job=row["id"], outcome="duplicate", match="url")))
+                continue
+            source_text = plain_text(row.get("original_description"))
+            source_words = len(source_text.split())
+            if source_words < 60:
                 stats["short"] += 1
-            elif not english(BeautifulSoup(row["original_description"], "html.parser").get_text(" ", strip=True)):
+                continue
+            if not english(source_text):
                 stats["non_english"] += 1
-            else:
-                obj = build_row(row)
-                if obj is None:
-                    stats["location_filtered"] += 1
-                else:
-                    issue = description_issue(obj["generated_description"], plain_word_count(row["original_description"]))
-                    if not obj["generated_description"]:
-                        issue = getattr(enrichment, "reason", "empty")
+                continue
+            if extract_meta is not None:
+                meta = extract_meta(row)
+                if dedup_keys(meta) & dedup_seen:
+                    stats["duplicate"] += 1
+                    print(json.dumps(dict(source=source, job=row["id"], outcome="duplicate", match="meta")))
+                    continue
+            if hasattr(enrichment, "department_meta"):
+                enrichment.department_meta = {}
+            obj = build_row(row)
+            if obj is None:
+                stats["location_filtered"] += 1
+                continue
+            issue = description_issue(obj["generated_description"], source_words)
+            if not obj["generated_description"]:
+                issue = getattr(enrichment, "reason", "empty")
+            if not issue and obj.get("published_at") is not None:
+                raw_pub = obj["published_at"]
+                try:
+                    norm_pub, clamped = normalize_published_at(raw_pub, today=today)
+                    obj["published_at"] = norm_pub
+                    if clamped:
+                        stats["clamped_future_date"] += 1
+                        print(f"::warning::Clamped future published_at for {source} job {row['id']}: {raw_pub} -> {norm_pub}")
+                except ValueError:
+                    issue = "invalid_date"
+            keys = set()
+            if not issue:
+                keys = dedup_keys(obj)
+                if keys & (dedup_seen | batch_dedup):
+                    stats["duplicate"] += 1
+                    dept_meta = getattr(enrichment, "department_meta", None) or {}
                     print(json.dumps(dict(source=source, job=row["id"], model=getattr(enrichment, "model", None),
-                                          finish=getattr(enrichment, "finish", None), outcome=issue or "accepted",
-                                          input_words=plain_word_count(row["original_description"]),
+                                          finish=getattr(enrichment, "finish", None), outcome="duplicate",
+                                          input_words=source_words,
                                           output_words=plain_word_count(obj["generated_description"]),
-                                          department=obj.get("department"))))
-                    if issue:
-                        stats["held_" + issue] += 1
-                    else:
-                        rows.append(obj)
+                                          department=obj.get("department"), **dept_meta)))
+                    continue
+            dept_meta = getattr(enrichment, "department_meta", None) or {}
+            print(json.dumps(dict(source=source, job=row["id"], model=getattr(enrichment, "model", None),
+                                  finish=getattr(enrichment, "finish", None), outcome=issue or "accepted",
+                                  input_words=source_words,
+                                  output_words=plain_word_count(obj["generated_description"]),
+                                  department=obj.get("department"), **dept_meta)))
+            if issue:
+                stats["held_" + issue] += 1
+            else:
+                if obj.get("department"):
+                    dept_counts[obj["department"]] += 1
+                rows.append(obj)
+                pending_keys.append((obj["job_id"], keys))
+                batch_dedup.update(keys)
         for start in range(0, len(rows), 10):
-            insert_jobs(db, rows[start : start + 10], stats)
+            chunk = rows[start : start + 10]
+            rejected_ids = insert_jobs(db, chunk, stats) or set()
+            for jid, keys in pending_keys[start : start + 10]:
+                if jid not in rejected_ids:
+                    dedup_seen.update(keys)
         print(f"{source} through ID {cursor}: {dict(stats)}")
     accepted = stats["inserted"]
     held = sum(n for reason, n in stats.items() if reason.startswith("held_"))
     print(json.dumps(dict(event="job_quality", source=source, accepted=accepted, held=held,
                           accepted_pct=round(100 * accepted / (accepted + held), 1) if accepted + held else None,
-                          counts=dict(stats))))
+                          counts=dict(stats), departments=dict(dept_counts))))
     if enrichment.fallbacks:
         print(
             f"::warning::{enrichment.fallbacks} descriptions held for retry. Check model results and quota."
@@ -251,6 +546,10 @@ PLACEHOLDER_BULLET_RE = re.compile(
 )
 
 
+_BOLD_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_BULLET_PREFIX_RE = re.compile(r"^[-*•]\s*")
+
+
 def enforce_structural_rules(text):
     if not text:
         return ""
@@ -263,23 +562,28 @@ def enforce_structural_rules(text):
         if not line:
             continue
 
-        heading = line.upper().rstrip(":")
+        heading = re.sub(r"^[#*\s]+|[#*\s:]+$", "", line).upper()
 
-        if heading in ("ROLE", "RESPONSIBILITIES"):
+        if heading in ("ROLE", "RESPONSIBILITIES", "KEY RESPONSIBILITIES"):
             current_section = "ROLE"
             continue
 
-        if heading in ("REQUIREMENTS", "QUALIFICATIONS"):
+        if heading in ("REQUIREMENTS", "QUALIFICATIONS", "MINIMUM QUALIFICATIONS", "PREFERRED QUALIFICATIONS"):
             current_section = "REQUIREMENTS"
             continue
 
-        if heading in ("BENEFITS", "PERKS"):
+        if heading in ("BENEFITS", "PERKS", "BENEFITS & PERKS", "PERKS & BENEFITS"):
             current_section = "BENEFITS"
             continue
 
-        if current_section and line.startswith("-"):
-            if not PLACEHOLDER_BULLET_RE.match(line):
-                sections[current_section].append(line)
+        if current_section and _BULLET_PREFIX_RE.match(line):
+            item = _BULLET_PREFIX_RE.sub("", line).strip()
+            item = _BOLD_RE.sub(r"\1", item).strip()
+            if not item or re.fullmatch(r"[-*•\s]+", item):
+                continue
+            normalized = "- " + item
+            if not PLACEHOLDER_BULLET_RE.match(normalized):
+                sections[current_section].append(normalized)
 
     # ROLE must always exist
     if not sections["ROLE"]:
@@ -327,8 +631,10 @@ Formatting rules:
 - Use the headings exactly as: ROLE, REQUIREMENTS, BENEFITS
 - In case the job description doesn't list any benefits or perks, have only 2 headings- ROLE and REQUIREMENTS. In such cases don't have a separate section for BENEFITS.
 - Leave a blank line between each section.
-- Do not include company introductions, marketing fluff, culture statements, About company stuff or legal disclaimers.
-- Output only plain text (no commentary or emoticons)
+- Do not include company introductions, marketing fluff, culture statements, About company stuff, cookie/privacy/EEO notices, or legal disclaimers.
+- Retain all substantive responsibilities, requirements, and benefits without truncating or over-summarizing.
+- Write complete bullets in English only; do not leave fragment bullets (at least 3 words per ROLE bullet) or end any bullet with a preposition, comma, colon, or ellipsis.
+- Output only plain text (no markdown headings like #, no **bold**, no HTML, no commentary or emoticons).
 
 Input job posting:
 <<<{text}>>>
@@ -337,7 +643,7 @@ Input job posting:
         prompt,
         system="You are a strict job description cleaner. You never explain, infer, or add content.",
         track_description=True,
-        max_tokens=2200,
+        max_tokens=4096,
         temperature=0.2,
     )
     if not raw_response:

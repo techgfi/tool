@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sys
@@ -11,17 +12,20 @@ from playwright.sync_api import sync_playwright
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
     clean_text,
     create_supabase_from_env,
     fetch_all_rows,
+    inspect_page_issue,
     is_sustainability_title,
     load_existing_urls,
     normalize_job_type,
     parse_experience_range,
     parse_posted_date,
+    record_sustain_scrapes,
     safe_url,
     SustainabilityBatch,
 )
@@ -107,7 +111,7 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
                             "job_url": job["url"],
                             "location": extracted_location or job["location"] or None,
                             "department": department or None,
-                            "published_date": job["posted"],
+                            "published_date": job["posted"] or datetime.now(timezone.utc).date().isoformat(),
                             "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
                             "min_exp": min_exp,
                             "max_exp": max_exp,
@@ -150,6 +154,7 @@ def run():
     existing_urls = load_existing_urls(supabase, "jobs_sustain")
     seen_urls = set()
     discovered = []
+    observations = []
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -158,13 +163,24 @@ def run():
         page = context.new_page()
         try:
             for target in targets:
+                started_at = datetime.now(timezone.utc).isoformat()
+                status = "empty"
                 try:
-                    page.goto(target["url"], timeout=30000, wait_until="domcontentloaded")
+                    response = page.goto(target["url"], timeout=30000, wait_until="domcontentloaded")
+                    if response is None or response.status >= 400:
+                        status = "failed"
+                        continue
                     try:
                         page.wait_for_selector(JOB_CARD_SELECTOR, timeout=15000)
                     except Exception:
+                        reason, _ = inspect_page_issue(page, board=True)
+                        if reason in ACCESS_ISSUE_REASONS:
+                            status = "failed"
                         continue
-                    for card in page.query_selector_all(JOB_CARD_SELECTOR):
+                    cards = page.query_selector_all(JOB_CARD_SELECTOR)
+                    if cards:
+                        status = "success"
+                    for card in cards:
                         try:
                             raw_url = card.get_attribute("href")
                             job_url = safe_url(page.url, raw_url)
@@ -204,12 +220,23 @@ def run():
                         except Exception:
                             continue
                 except Exception as exc:
+                    status = "failed"
                     print(f"  -> Error on {target['company']}: {exc}")
+                finally:
+                    observations.append(
+                        {
+                            "url": target["url"],
+                            "status": status,
+                            "started_at": started_at,
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
         finally:
             browser.close()
 
     print(f"Phase 1: discovered {len(discovered)} sustainability jobs.")
     saved, failed = asyncio.run(_fetch_details(supabase, discovered)) if discovered else (0, 0)
+    record_sustain_scrapes(supabase, observations, label="Keka")
     print(f"Keka done (saved={saved}, failed={failed}).")
     if failed:
         raise RuntimeError(f"{failed} Keka upserts failed")

@@ -97,7 +97,7 @@ class PublishingFixTests(unittest.TestCase):
             self.assertEqual(svc.complete("hi"), "ok")
             first_kwargs = create.call_args_list[0].kwargs
             second_kwargs = create.call_args_list[1].kwargs
-            self.assertNotIn("reasoning_effort", first_kwargs)
+            self.assertEqual(first_kwargs.get("reasoning_effort"), "low")
             self.assertEqual(second_kwargs.get("reasoning_effort"), "none")
 
 

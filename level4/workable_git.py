@@ -22,6 +22,7 @@ from level4.pipeline import (
     resolve_published_date,
 )
 from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
@@ -30,6 +31,7 @@ from scraper_utils import (
     extract_jsonld_jobposting,
     fetch_all_rows,
     html_to_text,
+    inspect_page_issue,
     normalize_job_type,
     parse_posted_date,
     retry_call,
@@ -58,6 +60,10 @@ def scrape_site(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]:
         try:
             page.wait_for_selector('li[data-ui="job"]', timeout=15000)
         except Exception:
+            reason, _ = inspect_page_issue(page, board=True)
+            if reason in ACCESS_ISSUE_REASONS:
+                print(f"::warning::Workable board blocked ({reason}): {url}")
+                return [], "failed"
             return [], "empty"
     except Exception as exc:
         print(f"Error reaching {url}: {exc}")

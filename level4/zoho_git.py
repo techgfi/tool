@@ -23,6 +23,7 @@ from level4.pipeline import (
     resolve_published_date,
 )
 from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
     PageGone,
     USER_AGENT,
     block_non_essential_resources_async,
@@ -30,6 +31,7 @@ from scraper_utils import (
     create_supabase_from_env,
     dedupe_by_url,
     fetch_all_rows,
+    inspect_page_issue_async,
     normalize_job_type,
     parse_experience_range,
     parse_posted_date,
@@ -187,7 +189,7 @@ def _parse_detail_soup(soup: BeautifulSoup) -> dict:
         val = clean_text(value)
         if not val:
             return
-        if any(x in lbl for x in ("closing", "expiry", "expire", "target date", "deadline")):
+        if any(x in lbl for x in ("closing", "expiry", "expire", "target date", "deadline", "valid through", "last date", "end date", "application end")):
             return
         if any(x in lbl for x in ("date opened", "posted on", "date posted", "published")) and not data["posted"]:
             data["posted"] = val
@@ -220,17 +222,28 @@ def _parse_detail_soup(soup: BeautifulSoup) -> dict:
 _thread_local = threading.local()
 
 
-def _http_get_html(url: str, timeout: int = 20) -> str | None:
+def _http_get_html(url: str, timeout: int = 20, retries: int = 2) -> str | None:
     session = getattr(_thread_local, "session", None)
     if session is None:
         session = requests.Session()
         session.headers.update({"User-Agent": USER_AGENT})
         _thread_local.session = session
-    try:
-        resp = session.get(url, timeout=timeout)
-        return resp.text if resp.status_code == 200 else None
-    except Exception:
-        return None
+    last_reason = None
+    for attempt in range(retries):
+        try:
+            resp = session.get(url, timeout=timeout)
+            if resp.status_code == 200:
+                return resp.text
+            last_reason = f"HTTP {resp.status_code}"
+            if resp.status_code not in (429, 500, 502, 503, 504):
+                break
+        except Exception as exc:
+            last_reason = type(exc).__name__
+        if attempt < retries - 1:
+            time.sleep(1.5 * (attempt + 1))
+    if last_reason:
+        print(f"::warning::Zoho HTTP failed for {url.split('?', 1)[0]} ({last_reason})")
+    return None
 
 
 def save_scrapes_and_jobs(supabase, scrapes: list[dict], jobs: list[dict]) -> int:
@@ -247,11 +260,16 @@ async def _fetch_html_pw(context, url: str, wait_ms: int = 2000, *, job_detail=F
         else:
             check_navigation(await page.goto(url, timeout=45000, wait_until="domcontentloaded"))
         await page.wait_for_timeout(wait_ms)
+        if not job_detail:
+            reason, _ = await inspect_page_issue_async(page, board=True)
+            if reason in ACCESS_ISSUE_REASONS:
+                print(f"::warning::Zoho board blocked ({reason}): {url.split('?', 1)[0]}")
+                return None
         return await page.content()
     except PageGone:
         raise
     except Exception as exc:
-        print(f"Playwright error on {url}: {exc}")
+        print(f"Playwright error on {url.split('?', 1)[0]}: {exc}")
         return None
     finally:
         await page.close()
@@ -294,6 +312,8 @@ async def run_discovery(supabase) -> int:
                     if pw_html is not None:
                         jobs = _parse_listing_soup(BeautifulSoup(pw_html, "html.parser"), url, scrape_uuid)
                         status = "success" if jobs else "empty"
+                    else:
+                        status = "failed"
                 elif jobs:
                     status = "success"
                 finish_iso = datetime.now(timezone.utc).isoformat()

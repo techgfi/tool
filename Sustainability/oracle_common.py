@@ -1,6 +1,7 @@
 """Shared runner for Oracle Cloud / Oracle HCM CandidateExperience sites."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sys
@@ -23,6 +24,7 @@ from scraper_utils import (
     load_existing_urls,
     normalize_job_type,
     parse_posted_date,
+    record_sustain_scrapes,
     upsert_jobs_batched,
 )
 
@@ -160,6 +162,9 @@ def _api_get(url: str, api_base: str, site_name: str) -> dict | None:
                 if fallback.status_code == 200:
                     session.cookies.clear()
                 resp = fallback
+            if resp.status_code in (400, 404, 410):
+                print(f"::warning::[Oracle API error] {url.split('?', 1)[0]}: HTTP {resp.status_code}")
+                return None
             resp.raise_for_status()
             data = resp.json()
             if isinstance(data, dict):
@@ -266,7 +271,7 @@ def scrape_company(
     api_errors = 0
     detail_errors = 0
 
-    for _ in range(MAX_PAGES):
+    for page_idx in range(MAX_PAGES):
         list_url = (
             f"{api_base}/hcmRestApi/resources/latest/recruitingCEJobRequisitions"
             f"?onlyData=true"
@@ -349,6 +354,8 @@ def scrape_company(
         offset += len(req_list)
         if isinstance(total_count, int) and total_count > 0 and offset >= total_count:
             break
+        if page_idx == MAX_PAGES - 1 and (not isinstance(total_count, int) or offset < total_count):
+            print(f"::warning::[Oracle] Reached MAX_PAGES ({MAX_PAGES}) for {company_name} at offset {offset}/{total_count}")
         time.sleep(DELAY_SEC)
 
     print(f"  -> Phase 1: {len(discovered)} India sustainability jobs (total_seen={len(seen_page_ids)}).")
@@ -378,7 +385,7 @@ def scrape_company(
             "location": job["location"] or clean_text(d.get("PrimaryLocation")) or None,
             "department": dept,
             "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
-            "published_date": job["posted_date"],
+            "published_date": job["posted_date"] or datetime.now(timezone.utc).date().isoformat(),
             "original_description": description,
             "is_active": True,
         }
@@ -394,7 +401,10 @@ def scrape_company(
             except Exception as exc:
                 detail_errors += 1
                 print(f"::warning::[Oracle] Detail worker failed for {company_name}: {exc}")
-    _mark("ok", api_err=api_errors, detail_err=detail_errors)
+    if discovered and not records and detail_errors == len(discovered):
+        _mark("failed", api_err=api_errors, detail_err=detail_errors)
+    else:
+        _mark("ok", api_err=api_errors, detail_err=detail_errors)
     return records
 
 
@@ -427,8 +437,10 @@ def run_oracle(ats_matcher, label: str, allow_ocs_fallback: bool = False):
     boards_failed = 0
     api_errors_total = 0
     detail_errors_total = 0
+    observations = []
     for target in targets:
         info = {}
+        started_at = datetime.now(timezone.utc).isoformat()
         try:
             company_records = scrape_company(
                 target, existing_urls, allow_ocs_fallback=allow_ocs_fallback, stats=info
@@ -437,13 +449,20 @@ def run_oracle(ats_matcher, label: str, allow_ocs_fallback: bool = False):
             print(f"::warning::[Oracle] Unexpected error on {target['company']}: {exc}")
             company_records = []
             info = {"status": "failed", "api_errors": 1, "detail_errors": 0}
+        finished_at = datetime.now(timezone.utc).isoformat()
         status = info.get("status", "failed")
         if status == "ok":
             boards_ok += 1
+            scrape_status = "success"
         elif status == "empty":
             boards_empty += 1
+            scrape_status = "empty"
         else:
             boards_failed += 1
+            scrape_status = "failed"
+        observations.append(
+            {"url": target["url"], "status": scrape_status, "started_at": started_at, "finished_at": finished_at}
+        )
         api_errors_total += info.get("api_errors", 0)
         detail_errors_total += info.get("detail_errors", 0)
         if company_records:
@@ -451,6 +470,7 @@ def run_oracle(ats_matcher, label: str, allow_ocs_fallback: bool = False):
             saved_total += s
             failed_total += fl
 
+    record_sustain_scrapes(supabase, observations, label=label)
     print(
         f"{label} done (boards_ok={boards_ok}, boards_empty={boards_empty}, boards_failed={boards_failed}, "
         f"api_errors={api_errors_total}, detail_errors={detail_errors_total}, saved={saved_total}, failed={failed_total})."

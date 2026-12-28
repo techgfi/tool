@@ -1,6 +1,7 @@
 import asyncio
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sys
@@ -16,6 +17,7 @@ import requests
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
@@ -23,10 +25,12 @@ from scraper_utils import (
     create_supabase_from_env,
     fetch_all_rows,
     html_to_text,
+    inspect_page_issue,
     is_sustainability_title,
     load_existing_urls,
     normalize_job_type,
     parse_posted_date,
+    record_sustain_scrapes,
     safe_url,
     SustainabilityBatch,
     upsert_jobs_batched,
@@ -118,7 +122,7 @@ def _discover_via_cxs(
     discovered = []
     offset = 0
     total_seen = 0
-    for _ in range(MAX_PAGES):
+    for page_idx in range(MAX_PAGES):
         data = _cxs_request("POST", list_url, {"limit": CXS_LIMIT, "offset": offset, "searchText": SEARCH_KEYWORD})
         if data is None or not isinstance(data.get("jobPostings"), list):
             if offset == 0:
@@ -159,6 +163,8 @@ def _discover_via_cxs(
         offset += len(postings)
         if isinstance(total, int) and offset >= total:
             break
+        if page_idx == MAX_PAGES - 1 and (not isinstance(total, int) or offset < total):
+            print(f"::warning::[Workday CXS] Reached MAX_PAGES ({MAX_PAGES}) for {target['company']} at offset {offset}/{total}")
     return ("ok" if total_seen else "empty"), discovered
 
 
@@ -173,14 +179,19 @@ def _fetch_detail_cxs(job: dict) -> dict | None:
     if not description:
         return None
     raw_jt = clean_text(info.get("timeType"))
-    posted_raw = info.get("startDate") or info.get("postedOn") or job.get("posted_raw")
+    published_date = (
+        parse_posted_date(info.get("startDate"), prefer_day_first=False)
+        or parse_posted_date(info.get("postedOn"), prefer_day_first=False)
+        or parse_posted_date(job.get("posted_raw"), prefer_day_first=False)
+        or datetime.now(timezone.utc).date().isoformat()
+    )
     return {
         "company_sustain_id": job["company_sustain_id"],
         "title": clean_text(info.get("title")) or job["title"],
         "job_url": job["url"],
         "location": clean_text(info.get("location")) or job.get("location") or None,
         "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
-        "published_date": parse_posted_date(posted_raw, prefer_day_first=False),
+        "published_date": published_date,
         "original_description": description,
         "is_active": True,
     }
@@ -236,6 +247,10 @@ def discover_jobs_for_company(
     try:
         page.wait_for_selector('[data-automation-id="jobTitle"]', timeout=10000)
     except Exception:
+        reason, _ = inspect_page_issue(page, board=True)
+        if reason in ACCESS_ISSUE_REASONS:
+            print(f"::warning::[Workday] Board blocked ({reason}) for {target['company']}")
+            return "failed"
         return "empty"
 
     seen_sigs = set()
@@ -326,9 +341,12 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int, in
                             "job_url": job["url"],
                             "location": await safe_async('[data-automation-id="locations"] dd') or None,
                             "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
-                            "published_date": parse_posted_date(
-                                await safe_async('[data-automation-id="postedOn"] dd'),
-                                prefer_day_first=False,
+                            "published_date": (
+                                parse_posted_date(
+                                    await safe_async('[data-automation-id="postedOn"] dd'),
+                                    prefer_day_first=False,
+                                )
+                                or datetime.now(timezone.utc).date().isoformat()
                             ),
                             "original_description": description,
                             "is_active": True,
@@ -376,21 +394,30 @@ def run():
     pw_targets: list[dict] = []
     pw_discovered: list[dict] = []
     counts = Counter()
+    observations = {}
 
     for target in targets:
+        started_at = datetime.now(timezone.utc).isoformat()
         status, jobs = _discover_via_cxs(target, seen_keys, existing_urls, existing_keys)
         if status == "unavailable":
-            pw_targets.append(target)
+            pw_targets.append((target, started_at))
         else:
+            finished_at = datetime.now(timezone.utc).isoformat()
             counts[status] += 1
             counts["cxs"] += 1
+            observations[target["company_sustain_id"]] = {
+                "url": target["url"],
+                "status": "success" if status == "ok" else "empty",
+                "started_at": started_at,
+                "finished_at": finished_at,
+            }
             cxs_discovered.extend(jobs)
 
     if pw_targets:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             try:
-                for target in pw_targets:
+                for target, started_at in pw_targets:
                     # Isolate each board in its own context so one failed navigation
                     # cannot interrupt subsequent companies.
                     context = browser.new_context(user_agent=USER_AGENT)
@@ -404,10 +431,17 @@ def run():
                         if status != "failed":
                             counts["pw"] += 1
                     except Exception as exc:
+                        status = "failed"
                         counts["failed"] += 1
                         print(f"::warning::[Workday] Aborting {target['company']}: {exc}")
                     finally:
                         context.close()
+                    observations[target["company_sustain_id"]] = {
+                        "url": target["url"],
+                        "status": "success" if status == "ok" else status,
+                        "started_at": started_at,
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                    }
             finally:
                 browser.close()
 
@@ -419,6 +453,9 @@ def run():
     saved_total = 0
     failed_total = 0
     detail_failed_total = 0
+    cxs_attempted = Counter(j["company_sustain_id"] for j in cxs_discovered)
+    cxs_ok = Counter()
+    cxs_failed = Counter()
     if cxs_discovered:
         records = []
         with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
@@ -429,8 +466,10 @@ def run():
                     rec = fut.result()
                     if rec:
                         records.append(rec)
+                        cxs_ok[job["company_sustain_id"]] += 1
                 except Exception as exc:
                     detail_failed_total += 1
+                    cxs_failed[job["company_sustain_id"]] += 1
                     print(f"::warning::[Workday CXS] Detail failed {job['url']}: {exc}")
         if records:
             s, fl = upsert_jobs_batched(
@@ -438,6 +477,9 @@ def run():
             )
             saved_total += s
             failed_total += fl
+        for cid, attempted in cxs_attempted.items():
+            if attempted and cxs_ok[cid] == 0 and cxs_failed[cid] > 0 and cid in observations:
+                observations[cid]["status"] = "failed"
 
     if pw_discovered:
         s, fl, df = asyncio.run(_fetch_details(supabase, pw_discovered))
@@ -445,13 +487,17 @@ def run():
         failed_total += fl
         detail_failed_total += df
 
+    record_sustain_scrapes(supabase, list(observations.values()), label="Workday")
     print(
         f"Workday done (boards_ok={counts['ok']}, boards_empty={counts['empty']}, "
         f"boards_failed={counts['failed']}, detail_failed={detail_failed_total}, "
         f"saved={saved_total}, failed={failed_total})."
     )
+    total_discovered = len(cxs_discovered) + len(pw_discovered)
     if failed_total:
         raise RuntimeError(f"{failed_total} Workday upserts failed")
+    if total_discovered and not saved_total and detail_failed_total == total_discovered:
+        raise RuntimeError(f"All {detail_failed_total} Workday detail fetches failed")
     if counts["failed"] == len(targets):
         raise RuntimeError(f"All {counts['failed']} Workday boards failed")
     if counts["failed"]:

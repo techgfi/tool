@@ -19,10 +19,12 @@ from level4.pipeline import (
     check_navigation,
     filter_boards_to_poll,
     insert_new_jobs,
+    normalize_scrape_rows,
     open_pending_job,
     resolve_published_date,
 )
 from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
@@ -31,6 +33,7 @@ from scraper_utils import (
     extract_jsonld_jobposting,
     fetch_all_rows,
     html_to_text,
+    inspect_page_issue,
     normalize_job_type,
     parse_posted_date,
     retry_call,
@@ -79,18 +82,22 @@ def _format_lever_description(posting: dict) -> str | None:
 
 
 def _get_json_list(session: requests.Session, url: str, params: dict, retries: int = 3):
+    last_reason = None
     for attempt in range(retries):
         try:
             resp = session.get(url, params=params, timeout=25)
             if resp.status_code == 200:
                 data = resp.json()
                 return data if isinstance(data, list) else None
+            last_reason = f"HTTP {resp.status_code}"
             if resp.status_code not in (429, 500, 502, 503, 504):
-                return None
-        except Exception:
-            pass
+                break
+        except Exception as exc:
+            last_reason = type(exc).__name__
         if attempt < retries - 1:
             time.sleep(2**attempt)
+    if last_reason:
+        print(f"::warning::Lever API request failed for {url.split('?', 1)[0]} ({last_reason})")
     return None
 
 
@@ -117,7 +124,7 @@ def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str) -
     truncated = False
     skip = len(postings)
     if len(postings) == API_LIMIT:
-        for _ in range(MAX_API_PAGES - 1):
+        for page_idx in range(MAX_API_PAGES - 1):
             page = _get_json_list(
                 session,
                 f"https://{chosen_host}/v0/postings/{slug}",
@@ -133,8 +140,14 @@ def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str) -
             if len(page) < API_LIMIT:
                 break
             skip += len(page)
+            if page_idx == MAX_API_PAGES - 2:
+                print(f"::warning::Lever API reached MAX_API_PAGES ({MAX_API_PAGES}) for {slug} at skip {skip}")
+                truncated = True
 
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_dt = datetime.now(timezone.utc)
+    today_date = now_dt.date()
+    today_iso = today_date.isoformat()
+    now_iso = now_dt.isoformat()
     jobs = []
     for post in postings:
         if not isinstance(post, dict):
@@ -147,7 +160,15 @@ def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str) -
         created_ms = post.get("createdAt")
         published_date = None
         if isinstance(created_ms, (int, float)):
-            published_date = datetime.fromtimestamp(created_ms / 1000, tz=timezone.utc).date().isoformat()
+            try:
+                dt = datetime.fromtimestamp(created_ms / 1000, tz=timezone.utc).date()
+                if dt <= today_date:
+                    published_date = dt.isoformat()
+            except (OverflowError, OSError, ValueError):
+                published_date = None
+        description = _format_lever_description(post)
+        if not published_date and description:
+            published_date = today_iso
 
         location = cats.get("location")
         if not location and isinstance(cats.get("allLocations"), list):
@@ -171,7 +192,7 @@ def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str) -
                 "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
                 "department": clean_text(cats.get("department") or cats.get("team")) or None,
                 "location": clean_text(location) or None,
-                "original_description": _format_lever_description(post),
+                "original_description": description,
             }
         )
     return jobs, ("partial" if truncated else ("success" if jobs else "empty"))
@@ -183,6 +204,10 @@ def _scrape_site_playwright(page, url: str, scrape_uuid: str) -> tuple[list[dict
         try:
             page.wait_for_selector("div.posting a.posting-title", timeout=15000)
         except Exception:
+            reason, _ = inspect_page_issue(page, board=True)
+            if reason in ACCESS_ISSUE_REASONS:
+                print(f"::warning::Lever board blocked ({reason}): {url}")
+                return [], "failed"
             return [], "empty"
         jobs = []
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -223,7 +248,8 @@ def _scrape_site_playwright(page, url: str, scrape_uuid: str) -> tuple[list[dict
 
 def save_scrapes_and_jobs(supabase, scrapes: list[dict], jobs: list[dict]) -> int:
     if scrapes:
-        retry_call(lambda: supabase.table(SCRAPES_TABLE).upsert(scrapes).execute())
+        rows = normalize_scrape_rows(scrapes)
+        retry_call(lambda: supabase.table(SCRAPES_TABLE).upsert(rows).execute())
     return insert_new_jobs(supabase, jobs)
 
 
