@@ -77,6 +77,7 @@ class PublishingFixTests(unittest.TestCase):
             err = Exception("gone")
             err.status_code = 404
             reply = MagicMock()
+            reply.choices[0].finish_reason = "stop"
             reply.choices[0].message.content = "ok"
             groq.return_value.chat.completions.create.side_effect = [err, reply]
             svc = Enrichment()
@@ -88,6 +89,7 @@ class PublishingFixTests(unittest.TestCase):
             err = Exception("gone")
             err.status_code = 404
             reply = MagicMock()
+            reply.choices[0].finish_reason = "stop"
             reply.choices[0].message.content = "ok"
             create = groq.return_value.chat.completions.create
             create.side_effect = [err, reply]

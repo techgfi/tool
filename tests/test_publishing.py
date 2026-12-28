@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 from postgrest import SyncPostgrestClient
 
-from publishing import Enrichment, publish, source_description
+from publishing import Enrichment, publish, description_issue
 
 TEXT = "Design and maintain solar systems for residential customers. " * 8
 
@@ -29,12 +29,13 @@ class EnrichmentTests(unittest.TestCase):
         error = Exception("private provider response")
         error.status_code = 401
         first.chat.completions.create.side_effect = error
+        second.chat.completions.create.return_value.choices[0].finish_reason = "stop"
         second.chat.completions.create.return_value.choices[
             0
         ].message.content = "ROLE\n- Build systems"
         service = Enrichment()
         with patch("builtins.print") as log:
-            self.assertEqual(service.description(TEXT), "ROLE\n- Build systems")
+            self.assertEqual(service.complete(TEXT), "ROLE\n- Build systems")
             service.complete("location")
             self.assertNotIn("private", str(log.call_args_list))
         self.assertEqual(first.chat.completions.create.call_count, 1)
@@ -42,14 +43,14 @@ class EnrichmentTests(unittest.TestCase):
 
     @patch.dict(os.environ, {"API_KEY1": "bad"}, clear=True)
     @patch("publishing.Groq")
-    def test_all_unauthorized_does_not_drop_jobs(self, groq):
+    def test_all_unauthorized_holds_jobs(self, groq):
         error = Exception()
         error.status_code = 401
         create = groq.return_value.chat.completions.create
         create.side_effect = error
         service = Enrichment()
         for _ in range(2):
-            self.assertTrue(service.description(TEXT).startswith("ROLE\n- Design"))
+            self.assertEqual(service.description(TEXT), "")
         self.assertEqual(create.call_count, 1)
         self.assertEqual(service.fallbacks, 2)
 
@@ -60,6 +61,7 @@ class EnrichmentTests(unittest.TestCase):
         error.status_code = 429
         create = groq.return_value.chat.completions.create
         reply = MagicMock()
+        reply.choices[0].finish_reason = "stop"
         reply.choices[0].message.content = "Mumbai"
         create.side_effect = [error, reply, reply]
         service = Enrichment()
@@ -69,19 +71,26 @@ class EnrichmentTests(unittest.TestCase):
         self.assertNotEqual(models[0], models[1])
         self.assertEqual(models[1], models[2])
 
-    def test_source_formatting(self):
-        result = source_description(
-            f"<p>{TEXT}</p><script>secret()</script><h2>Qualifications</h2><li>CAD [embed]</li>"
-        )
-        self.assertIn("REQUIREMENTS\n- CAD &#91;embed]", result)
-        self.assertNotIn("secret", result)
-        self.assertFalse(source_description("<script>" + TEXT + "</script>"))
+    def test_quality(self):
+        self.assertEqual(description_issue("ROLE\n- Develop multi-year strategy for"), "unfinished")
+        self.assertEqual(description_issue("ROLE\n- " + TEXT + "\n- ### Company Description"), "boilerplate")
+        self.assertEqual(description_issue("ROLE\n- " + TEXT, 1275), "thin")
+        self.assertEqual(description_issue("ROLE\n- " + "Vi söker dig som har erfarenhet av att arbeta med oss. " * 10), "language")
+        self.assertIsNone(description_issue("ROLE\n- " + TEXT))
+
+    @patch.dict(os.environ, {"API_KEY1":"test"}, clear=True)
+    @patch("publishing.Groq")
+    def test_truncated_completion_never_published(self, groq):
+        response = groq.return_value.chat.completions.create.return_value
+        response.choices[0].message.content = "ROLE\n- " + TEXT
+        response.choices[0].finish_reason = "length"
+        self.assertEqual(Enrichment().description(TEXT), "")
 
     @patch.dict(os.environ, {}, clear=True)
     def test_invalid_output(self):
         service = Enrichment()
         service.complete = lambda *a, **kw: "No role provided"
-        self.assertEqual(service.description(TEXT), source_description(TEXT))
+        self.assertEqual(service.description(TEXT), "")
 
 
 @patch.dict(os.environ, {}, clear=True)
@@ -138,7 +147,8 @@ class TransferTests(unittest.TestCase):
                 patch("dotenv.load_dotenv"),
             ):
                 script = importlib.import_module(module)
-                stats = script.run_pipeline()
+                with patch.object(script.enrichment, "description", return_value="ROLE\n- " + TEXT):
+                    stats = script.run_pipeline()
             self.assertEqual(stats["inserted"], 1)
             self.assertEqual(posted[0]["job_id"], 3)
             self.assertEqual(posted[0]["source_table"], source)
@@ -186,6 +196,6 @@ class TransferTests(unittest.TestCase):
                 "jobs",
                 "*",
                 Enrichment(),
-                lambda r: dict(job_id=r["id"], generated_description=TEXT),
+                lambda r: dict(job_id=r["id"], generated_description="ROLE\n- " + TEXT),
             )
         self.assertEqual([r["job_id"] for r in saved], [2])

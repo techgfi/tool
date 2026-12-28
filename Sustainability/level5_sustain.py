@@ -83,7 +83,7 @@ def _get_embedder():
 
 def map_department(text):
     if text is None or (isinstance(text, float) and text != text) or not str(text).strip():
-        return "Environmental, ESG & Sustainability"
+        return "Unclassified"
 
     text_clean = str(text).strip().lower()
     for pattern, category in KEYWORD_RULES:
@@ -97,9 +97,9 @@ def map_department(text):
     emb = embedder.encode(text_clean, convert_to_tensor=True)
     scores = util.cos_sim(emb, category_embeddings)[0]
     idx = torch.argmax(scores).item()
-    if scores[idx].item() >= 0.30:
+    if scores[idx].item() >= 0.40 and scores[idx].item() - torch.topk(scores, 2).values[1].item() >= 0.04:
         return CATEGORIES[idx]
-    return "Environmental, ESG & Sustainability"
+    return "Unclassified"
 
 
 def _to_int_or_none(val):
@@ -150,6 +150,8 @@ def build_row(row):
         raw_location, llm_complete=enrichment.complete, cache=LOCATION_CACHE
     )
     generated_description = enrichment.description(row["original_description"])
+    if not generated_description:
+        return {"generated_description": ""}
     mapped_department = map_department(_pick_dept_text(row))
     comp_data = extract_company_data(row)
     company_name = comp_data["name"]

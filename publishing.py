@@ -1,17 +1,19 @@
 """Shared Level 5 delivery logic for regular and sustainability jobs."""
 
+import json
 import os
 import re
 import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from html import escape
 
 from bs4 import BeautifulSoup
 from groq import Groq
+from langdetect import DetectorFactory, LangDetectException, detect
 from httpx import TransportError
 from postgrest.exceptions import APIError
 
+DetectorFactory.seed = 0
 TARGET = "jobs_uploadable_wp"
 MODELS = ("openai/gpt-oss-120b", "qwen/qwen3.8-27b")
 
@@ -26,10 +28,11 @@ class Enrichment:
         self.fallbacks = 0
         if not self.clients:
             print(
-                "::warning::No Groq credentials configured. Using source descriptions."
+                "::warning::No Groq credentials configured. Holding jobs until credentials are available."
             )
 
-    def complete(self, prompt, system=None, max_tokens=300, temperature=0):
+    def complete(self, prompt, system=None, max_tokens=300, temperature=0, track_description=False):
+        # Location lookups share this client. Keep description telemetry separate.
         messages = [{"role": "user", "content": prompt}]
         if system:
             messages.insert(0, {"role": "system", "content": system})
@@ -48,7 +51,14 @@ class Enrichment:
                     if model.startswith("qwen/"):
                         kwargs["reasoning_effort"] = "none"
                     response = client.chat.completions.create(**kwargs)
-                    content = response.choices[0].message.content
+                    choice = response.choices[0]
+                    if track_description:
+                        self.model = model
+                        self.finish = choice.finish_reason
+                    if choice.finish_reason != "stop":
+                        # Other keys would return the same truncated completion.
+                        break
+                    content = choice.message.content
                     if content and content.strip():
                         return content.strip()
                 except Exception as exc:
@@ -69,11 +79,46 @@ class Enrichment:
         return None
 
     def description(self, text):
-        result = clean_description(self, text)
-        if result:
-            return result
+        self.model = self.finish = None
+        self.reason = "provider_unavailable"
+        for _ in range(2):
+            result = clean_description(self, text)
+            if not result:
+                self.reason = "invalid_structure" if self.model else "provider_unavailable"
+                if not self.model:
+                    break
+                continue
+            self.reason = description_issue(result, plain_word_count(text))
+            if not self.reason:
+                return result
         self.fallbacks += 1
-        return source_description(text)
+        return ""
+
+
+def english(text):
+    try:
+        return detect(text) == "en"
+    except LangDetectException:
+        return False
+
+
+def description_issue(text, source_words=0):
+    if not text or not text.startswith("ROLE\n- "):
+        return "structure"
+    if re.search(r"##|<[^>]+>|cookie policy|privacy policy|equal opportunity employer|company description|about (us|the company)", text, re.I):
+        return "boilerplate"
+    bullets = [line[2:].strip() for line in text.splitlines() if line.startswith("- ")]
+    if not bullets or len(bullets[0].split()) < 3 or any(
+        re.search(r"(?:\b(?:and|or|to|for|with|of|the|in|a|an|including|by|from)|\.{3}|…|[:,])$", line, re.I)
+        for line in bullets
+    ):
+        return "unfinished"
+    body = " ".join(bullets)
+    if len(body.split()) < max(60, min(150, source_words // 8)):
+        return "thin"
+    if not english(body) or not english(body[-600:]):
+        return "language"
+    return None
 
 
 def plain_word_count(text):
@@ -83,47 +128,6 @@ def plain_word_count(text):
     for tag in soup(["script", "style", "noscript", "template"]):
         tag.decompose()
     return len(soup.get_text(" ", strip=True).split())
-
-
-def source_description(text):
-    """Keep employer wording and paragraph boundaries when generation fails."""
-    soup = BeautifulSoup(text, "html.parser")
-    for tag in soup(["script", "style", "noscript", "template"]):
-        tag.decompose()
-    for tag in soup.find_all(["p", "div", "br", "li", "h1", "h2", "h3", "h4"]):
-        tag.insert_before("\n")
-        tag.insert_after("\n")
-    plain = soup.get_text(" ")
-    if len(plain.split()) <= 50:
-        return ""
-    sections = {"ROLE": [], "REQUIREMENTS": [], "BENEFITS": []}
-    headings = {
-        "job description": "ROLE",
-        "role": "ROLE",
-        "responsibilities": "ROLE",
-        "key responsibilities": "ROLE",
-        "requirements": "REQUIREMENTS",
-        "qualifications": "REQUIREMENTS",
-        "skills": "REQUIREMENTS",
-        "benefits": "BENEFITS",
-        "perks": "BENEFITS",
-    }
-    section = "ROLE"
-    for line in re.split(r"\n|\s+\|\s+|•", plain):
-        line = " ".join(line.split()).lstrip("-* ")
-        if not line:
-            continue
-        heading = line.lower().rstrip(":")
-        if heading in headings:
-            section = headings[heading]
-        else:
-            safe = escape(line, quote=False).replace("[", "&#91;")
-            sections[section].append("- " + safe)
-    if not sections["ROLE"]:
-        return ""
-    return "\n\n".join(
-        key + "\n" + "\n".join(lines) for key, lines in sections.items() if lines
-    )
 
 
 def execute(query):
@@ -196,24 +200,41 @@ def publish(db, source, selection, enrichment, build_row, batch_size=50):
         for row in page:
             if row["id"] in seen:
                 stats["already_present"] += 1
-            elif plain_word_count(row.get("original_description")) <= 50:
+            elif plain_word_count(row.get("original_description")) < 60:
                 stats["short"] += 1
+            elif not english(BeautifulSoup(row["original_description"], "html.parser").get_text(" ", strip=True)):
+                stats["non_english"] += 1
             else:
                 obj = build_row(row)
                 if obj is None:
                     stats["location_filtered"] += 1
-                elif not obj["generated_description"]:
-                    stats["rejected"] += 1
-                    print(f"::error::No usable description for job {row['id']}")
                 else:
-                    rows.append(obj)
+                    issue = description_issue(obj["generated_description"], plain_word_count(row["original_description"]))
+                    if not obj["generated_description"]:
+                        issue = getattr(enrichment, "reason", "empty")
+                    print(json.dumps(dict(source=source, job=row["id"], model=getattr(enrichment, "model", None),
+                                          finish=getattr(enrichment, "finish", None), outcome=issue or "accepted",
+                                          input_words=plain_word_count(row["original_description"]),
+                                          output_words=plain_word_count(obj["generated_description"]),
+                                          department=obj.get("department"))))
+                    if issue:
+                        stats["held_" + issue] += 1
+                    else:
+                        rows.append(obj)
         for start in range(0, len(rows), 10):
             insert_jobs(db, rows[start : start + 10], stats)
         print(f"{source} through ID {cursor}: {dict(stats)}")
+    accepted = stats["inserted"]
+    held = sum(n for reason, n in stats.items() if reason.startswith("held_"))
+    print(json.dumps(dict(event="job_quality", source=source, accepted=accepted, held=held,
+                          accepted_pct=round(100 * accepted / (accepted + held), 1) if accepted + held else None,
+                          counts=dict(stats))))
     if enrichment.fallbacks:
         print(
-            f"::warning::{enrichment.fallbacks} descriptions needed local formatting. Check Groq credentials and quota."
+            f"::warning::{enrichment.fallbacks} descriptions held for retry. Check model results and quota."
         )
+    if stats["held_provider_unavailable"] and not stats["inserted"]:
+        raise RuntimeError("No working description provider")
     if stats["rejected"]:
         raise RuntimeError(f"{stats['rejected']} jobs could not be published")
     return stats
@@ -284,7 +305,7 @@ def enforce_structural_rules(text):
 
 
 def clean_description(enrichment, text):
-    if plain_word_count(text) <= 50:
+    if plain_word_count(text) < 60:
         return ""
 
     prompt = f"""
@@ -315,7 +336,8 @@ Input job posting:
     raw_response = enrichment.complete(
         prompt,
         system="You are a strict job description cleaner. You never explain, infer, or add content.",
-        max_tokens=1000,
+        track_description=True,
+        max_tokens=2200,
         temperature=0.2,
     )
     if not raw_response:
