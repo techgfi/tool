@@ -196,9 +196,10 @@ def _fetch_detail_api(job: dict) -> dict | None:
 def _scrape_pw_fallback(
     supabase, targets: list[dict], existing_urls: set[str], existing_ids: set[str],
     seen_ids: set[str], pending_details: list[dict],
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     saved_total = 0
     failed_total = 0
+    pw_failed = 0
     discovered = list(pending_details)
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -245,7 +246,8 @@ def _scrape_pw_fallback(
                             seen_ids.add(pid)
                         discovered.append({"company_sustain_id": target["company_sustain_id"], "title": title, "job_url": job_url})
                 except Exception as exc:
-                    print(f"  -> Playwright fallback error on {target['company']}: {exc}")
+                    pw_failed += 1
+                    print(f"::warning::[SmartRecruiters] Playwright fallback error on {target['company']}: {exc}")
 
             batch = []
             for job in discovered:
@@ -316,7 +318,7 @@ def _scrape_pw_fallback(
                 failed_total += f
         finally:
             browser.close()
-    return saved_total, failed_total
+    return saved_total, failed_total, pw_failed
 
 
 def run():
@@ -383,12 +385,18 @@ def run():
             s, fl = upsert_jobs_batched(supabase, "jobs_sustain", batch, batch_size=BATCH_SIZE)
             saved_total += s
             failed_total += fl
+    pw_boards_failed = 0
     if pw_targets or pending_details:
-        s, fl = _scrape_pw_fallback(supabase, pw_targets, existing_urls, existing_ids, seen_ids, pending_details)
+        s, fl, pw_boards_failed = _scrape_pw_fallback(supabase, pw_targets, existing_urls, existing_ids, seen_ids, pending_details)
         saved_total += s
         failed_total += fl
 
-    print(f"SmartRecruiters done (saved={saved_total}, failed={failed_total}).")
+    print(
+        f"SmartRecruiters done (targets={len(targets)}, pw_fallback={len(pw_targets)}, "
+        f"pw_boards_failed={pw_boards_failed}, saved={saved_total}, failed={failed_total})."
+    )
+    if pw_boards_failed == len(targets):
+        raise RuntimeError(f"All {pw_boards_failed} SmartRecruiters boards failed")
     if pending_details and not saved_total and not failed_total:
         raise RuntimeError("No SmartRecruiters descriptions recovered after API failures")
     if failed_total:

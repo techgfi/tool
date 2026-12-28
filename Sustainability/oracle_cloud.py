@@ -9,7 +9,7 @@ load_dotenv()
 
 
 def _matches(ats: str) -> bool:
-    return ("oraclecloud" in ats or "oracle cloud" in ats) and "oracle hcm" not in ats
+    return "oracle" in ats and not any(tok in ats for tok in ("oracle hcm", "oraclehcm", "oracle_hcm"))
 
 
 def run():

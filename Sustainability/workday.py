@@ -1,10 +1,17 @@
 import asyncio
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+import re
 import sys
+import threading
+import time
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from playwright.async_api import async_playwright
 from playwright.sync_api import sync_playwright
+import requests
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -15,12 +22,14 @@ from scraper_utils import (
     clean_text,
     create_supabase_from_env,
     fetch_all_rows,
+    html_to_text,
     is_sustainability_title,
     load_existing_urls,
     normalize_job_type,
     parse_posted_date,
     safe_url,
     SustainabilityBatch,
+    upsert_jobs_batched,
 )
 
 load_dotenv()
@@ -29,6 +38,152 @@ SEARCH_KEYWORD = "india"
 CONCURRENCY = 5
 BATCH_SIZE = 20
 MAX_PAGES = 40
+CXS_LIMIT = 20
+CXS_TIMEOUT = 20
+CXS_RETRIES = 3
+_LOCALE_PREFIX_RE = re.compile(r"^/[a-z]{2}(?:-[A-Za-z]{2})?(?=/|$)")
+_THREAD_LOCAL = threading.local()
+
+
+def _canonical_workday_key(url: str) -> tuple[str, str] | None:
+    """Normalize Workday URLs so CXS and Playwright paths dedupe identically."""
+    try:
+        parsed = urlparse((url or "").strip())
+    except Exception:
+        return None
+    if not parsed.netloc:
+        return None
+    path = _LOCALE_PREFIX_RE.sub("", parsed.path or "").rstrip("/").lower()
+    return parsed.netloc.lower(), path
+
+
+def _parse_workday_url(url: str) -> tuple[str, str, str] | None:
+    try:
+        parsed = urlparse((url or "").strip())
+    except Exception:
+        return None
+    host = (parsed.netloc or "").lower()
+    if not host.endswith(".myworkdayjobs.com") or parsed.scheme not in ("http", "https"):
+        return None
+    tenant = host.split(".", 1)[0]
+    parts = [p for p in parsed.path.split("/") if p]
+    if parts and re.fullmatch(r"[a-z]{2}(?:-[A-Za-z]{2})?", parts[0]):
+        parts = parts[1:]
+    if not tenant or not parts:
+        return None
+    return f"{parsed.scheme}://{host}", tenant, parts[0]
+
+
+def _cxs_session() -> requests.Session:
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        session.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
+        _THREAD_LOCAL.session = session
+    return session
+
+
+def _cxs_request(method: str, url: str, payload: dict | None = None) -> dict | None:
+    session = _cxs_session()
+    for attempt in range(CXS_RETRIES):
+        try:
+            if method == "POST":
+                resp = session.post(url, json=payload, timeout=CXS_TIMEOUT)
+            else:
+                resp = session.get(url, timeout=CXS_TIMEOUT)
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, dict) else None
+            if resp.status_code not in (429, 500, 502, 503, 504):
+                return None
+        except Exception:
+            pass
+        if attempt < CXS_RETRIES - 1:
+            time.sleep(2**attempt)
+    return None
+
+
+def _discover_via_cxs(
+    target: dict,
+    seen_keys: set[tuple[str, str]],
+    existing_urls: set[str],
+    existing_keys: set[tuple[str, str]],
+) -> tuple[str, list[dict]]:
+    """Return (status, jobs) where status is 'ok', 'empty', or 'unavailable'."""
+    parsed = _parse_workday_url(target["url"])
+    if not parsed:
+        return "unavailable", []
+    origin, tenant, site = parsed
+    list_url = f"{origin}/wday/cxs/{tenant}/{site}/jobs"
+    discovered = []
+    offset = 0
+    total_seen = 0
+    for _ in range(MAX_PAGES):
+        data = _cxs_request("POST", list_url, {"limit": CXS_LIMIT, "offset": offset, "searchText": SEARCH_KEYWORD})
+        if data is None or not isinstance(data.get("jobPostings"), list):
+            if offset == 0:
+                return "unavailable", []
+            print(f"::warning::[Workday CXS] Truncated for {target['company']} at offset {offset}")
+            break
+        postings = data["jobPostings"]
+        total = data.get("total")
+        if not postings:
+            break
+        total_seen += len(postings)
+        for item in postings:
+            if not isinstance(item, dict):
+                continue
+            title = clean_text(item.get("title"))
+            ext_path = (item.get("externalPath") or "").strip()
+            if not title or not ext_path or not is_sustainability_title(title):
+                continue
+            job_url = safe_url(f"{origin}/{site}", f"/{site}{ext_path}")
+            if not job_url:
+                continue
+            key = _canonical_workday_key(job_url)
+            if job_url in existing_urls or (key and (key in seen_keys or key in existing_keys)):
+                continue
+            if key:
+                seen_keys.add(key)
+            discovered.append(
+                {
+                    "company": target["company"],
+                    "company_sustain_id": target["company_sustain_id"],
+                    "title": title,
+                    "url": job_url,
+                    "detail_url": f"{origin}/wday/cxs/{tenant}/{site}{ext_path}",
+                    "location": clean_text(item.get("locationsText")) or None,
+                    "posted_raw": item.get("postedOn") or "",
+                }
+            )
+        offset += len(postings)
+        if isinstance(total, int) and offset >= total:
+            break
+    return ("ok" if total_seen else "empty"), discovered
+
+
+def _fetch_detail_cxs(job: dict) -> dict | None:
+    data = _cxs_request("GET", job["detail_url"])
+    if not data:
+        raise RuntimeError(f"CXS detail unavailable for {job['url']}")
+    info = data.get("jobPostingInfo")
+    if not isinstance(info, dict):
+        raise RuntimeError(f"Missing jobPostingInfo for {job['url']}")
+    description = html_to_text(info.get("jobDescription"))
+    if not description:
+        return None
+    raw_jt = clean_text(info.get("timeType"))
+    posted_raw = info.get("startDate") or info.get("postedOn") or job.get("posted_raw")
+    return {
+        "company_sustain_id": job["company_sustain_id"],
+        "title": clean_text(info.get("title")) or job["title"],
+        "job_url": job["url"],
+        "location": clean_text(info.get("location")) or job.get("location") or None,
+        "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
+        "published_date": parse_posted_date(posted_raw, prefer_day_first=False),
+        "original_description": description,
+        "is_active": True,
+    }
 
 
 def safe_inner_text(locator, timeout=3000, default=""):
@@ -49,14 +204,25 @@ def safe_get_attribute(locator, attr, timeout=3000, default=None):
         return default
 
 
-def discover_jobs_for_company(page, target: dict, seen: set[str], existing_urls: set[str], jobs: list[dict]):
+def discover_jobs_for_company(
+    page,
+    target: dict,
+    seen_keys: set[tuple[str, str]],
+    existing_urls: set[str],
+    existing_keys: set[tuple[str, str]],
+    jobs: list[dict],
+) -> str:
     base = target["url"]
-    print(f"Scanning: {target['company']}")
+    print(f"Scanning (PW): {target['company']}")
     try:
-        page.goto(base, timeout=45000, wait_until="domcontentloaded")
+        response = page.goto(base, timeout=45000, wait_until="domcontentloaded")
+        if response is None or response.status >= 400:
+            status = response.status if response is not None else "no response"
+            print(f"::warning::[Workday] Failed to load {target['company']}: HTTP {status}")
+            return "failed"
     except Exception as exc:
-        print(f"  -> Failed to load {target['company']}: {exc}")
-        return
+        print(f"::warning::[Workday] Failed to load {target['company']}: {exc}")
+        return "failed"
 
     try:
         search = page.get_by_placeholder("Search").first
@@ -70,9 +236,10 @@ def discover_jobs_for_company(page, target: dict, seen: set[str], existing_urls:
     try:
         page.wait_for_selector('[data-automation-id="jobTitle"]', timeout=10000)
     except Exception:
-        return
+        return "empty"
 
     seen_sigs = set()
+    total_seen = 0
     for _ in range(MAX_PAGES):
         cards = page.locator('//li[.//*[@data-automation-id="jobTitle"]]')
         count = cards.count()
@@ -83,6 +250,7 @@ def discover_jobs_for_company(page, target: dict, seen: set[str], existing_urls:
         if first_sig in seen_sigs:
             break
         seen_sigs.add(first_sig)
+        total_seen += count
 
         for i in range(count):
             try:
@@ -92,11 +260,16 @@ def discover_jobs_for_company(page, target: dict, seen: set[str], existing_urls:
                 if not title or not is_sustainability_title(title):
                     continue
                 job_url = safe_url(page.url, safe_get_attribute(t, "href"))
-                if not job_url or job_url in seen or job_url in existing_urls:
+                if not job_url:
                     continue
-                seen.add(job_url)
+                key = _canonical_workday_key(job_url)
+                if job_url in existing_urls or (key and (key in seen_keys or key in existing_keys)):
+                    continue
+                if key:
+                    seen_keys.add(key)
                 jobs.append(
                     {
+                        "company": target["company"],
                         "company_sustain_id": target["company_sustain_id"],
                         "title": title,
                         "url": job_url,
@@ -115,11 +288,13 @@ def discover_jobs_for_company(page, target: dict, seen: set[str], existing_urls:
             page.wait_for_timeout(2000)
         except Exception:
             break
+    return "ok" if total_seen else "empty"
 
 
-async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
+async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int, int]:
     sem = asyncio.Semaphore(CONCURRENCY)
-    batch = SustainabilityBatch(supabase, BATCH_SIZE)
+    batch = SustainabilityBatch(supabase, BATCH_SIZE, ignore_duplicates=True)
+    detail_failed = 0
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -127,6 +302,7 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
         await context.route("**/*", block_non_essential_resources_async)
 
         async def worker(job: dict):
+            nonlocal detail_failed
             async with sem:
                 page = await context.new_page()
                 try:
@@ -159,7 +335,8 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
                         }
                     )
                 except Exception as exc:
-                    print(f"Detail failed {job['url']}: {exc}")
+                    detail_failed += 1
+                    print(f"::warning::[Workday] Detail failed {job['url']}: {exc}")
                 finally:
                     await page.close()
 
@@ -167,7 +344,8 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
             await asyncio.gather(*(worker(j) for j in discovered))
         finally:
             await browser.close()
-    return await batch.finish()
+    saved, failed = await batch.finish()
+    return saved, failed, detail_failed
 
 
 def run():
@@ -189,30 +367,95 @@ def run():
     if not targets:
         print("No Workday companies found.")
         return
+    print(f"Found {len(targets)} Workday companies.")
 
     existing_urls = load_existing_urls(supabase, "jobs_sustain")
-    seen = set()
-    discovered = []
+    existing_keys = {k for u in existing_urls if (k := _canonical_workday_key(u))}
+    seen_keys: set[tuple[str, str]] = set()
+    cxs_discovered: list[dict] = []
+    pw_targets: list[dict] = []
+    pw_discovered: list[dict] = []
+    counts = Counter()
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(user_agent=USER_AGENT)
-        context.route("**/*", block_non_essential_resources)
-        page = context.new_page()
-        try:
-            for target in targets:
+    for target in targets:
+        status, jobs = _discover_via_cxs(target, seen_keys, existing_urls, existing_keys)
+        if status == "unavailable":
+            pw_targets.append(target)
+        else:
+            counts[status] += 1
+            counts["cxs"] += 1
+            cxs_discovered.extend(jobs)
+
+    if pw_targets:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                for target in pw_targets:
+                    # Isolate each board in its own context so one failed navigation
+                    # cannot interrupt subsequent companies.
+                    context = browser.new_context(user_agent=USER_AGENT)
+                    context.route("**/*", block_non_essential_resources)
+                    page = context.new_page()
+                    try:
+                        status = discover_jobs_for_company(
+                            page, target, seen_keys, existing_urls, existing_keys, pw_discovered
+                        )
+                        counts[status] += 1
+                        if status != "failed":
+                            counts["pw"] += 1
+                    except Exception as exc:
+                        counts["failed"] += 1
+                        print(f"::warning::[Workday] Aborting {target['company']}: {exc}")
+                    finally:
+                        context.close()
+            finally:
+                browser.close()
+
+    print(
+        f"Phase 1: discovered {len(cxs_discovered) + len(pw_discovered)} sustainability jobs "
+        f"(cxs_boards={counts['cxs']}, pw_boards={counts['pw']}, fallback_attempted={len(pw_targets)})."
+    )
+
+    saved_total = 0
+    failed_total = 0
+    detail_failed_total = 0
+    if cxs_discovered:
+        records = []
+        with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
+            fmap = {pool.submit(_fetch_detail_cxs, j): j for j in cxs_discovered}
+            for fut in as_completed(fmap):
+                job = fmap[fut]
                 try:
-                    discover_jobs_for_company(page, target, seen, existing_urls, discovered)
+                    rec = fut.result()
+                    if rec:
+                        records.append(rec)
                 except Exception as exc:
-                    print(f"  -> Aborting {target['company']}: {exc}")
-        finally:
-            browser.close()
+                    detail_failed_total += 1
+                    print(f"::warning::[Workday CXS] Detail failed {job['url']}: {exc}")
+        if records:
+            s, fl = upsert_jobs_batched(
+                supabase, "jobs_sustain", records, batch_size=BATCH_SIZE, ignore_duplicates=True
+            )
+            saved_total += s
+            failed_total += fl
 
-    print(f"Phase 1: discovered {len(discovered)} sustainability jobs.")
-    saved, failed = asyncio.run(_fetch_details(supabase, discovered)) if discovered else (0, 0)
-    print(f"Workday done (saved={saved}, failed={failed}).")
-    if failed:
-        raise RuntimeError(f"{failed} Workday upserts failed")
+    if pw_discovered:
+        s, fl, df = asyncio.run(_fetch_details(supabase, pw_discovered))
+        saved_total += s
+        failed_total += fl
+        detail_failed_total += df
+
+    print(
+        f"Workday done (boards_ok={counts['ok']}, boards_empty={counts['empty']}, "
+        f"boards_failed={counts['failed']}, detail_failed={detail_failed_total}, "
+        f"saved={saved_total}, failed={failed_total})."
+    )
+    if failed_total:
+        raise RuntimeError(f"{failed_total} Workday upserts failed")
+    if counts["failed"] == len(targets):
+        raise RuntimeError(f"All {counts['failed']} Workday boards failed")
+    if counts["failed"]:
+        print(f"::warning::{counts['failed']} of {len(targets)} Workday boards failed")
 
 
 if __name__ == "__main__":
