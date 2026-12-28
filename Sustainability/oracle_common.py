@@ -97,6 +97,12 @@ def _seed_cookies(api_base: str, site_name: str) -> bool:
         if cache_key in _COOKIE_JAR_CACHE:
             return True
 
+    # Try the direct JSON API first so healthy tenants skip launching Chromium.
+    if _probe_plain_api(api_base, site_name):
+        with _CACHE_LOCK:
+            _COOKIE_JAR_CACHE[cache_key] = []
+        return True
+
     cookies: list[dict] = []
     try:
         with sync_playwright() as pw:
@@ -133,20 +139,16 @@ def _seed_cookies(api_base: str, site_name: str) -> bool:
             finally:
                 browser.close()
     except Exception as exc:
-        print(f"    [Playwright] Seed failed for {host}: {exc}")
+        print(f"::warning::[Playwright] Oracle seed failed for {host}: {exc}")
 
     if cookies:
         with _CACHE_LOCK:
             _COOKIE_JAR_CACHE[cache_key] = cookies
         return True
-    if _probe_plain_api(api_base, site_name):
-        with _CACHE_LOCK:
-            _COOKIE_JAR_CACHE[cache_key] = []
-        return True
     return False
 
 
-def _api_get(url: str, api_base: str, site_name: str) -> dict:
+def _api_get(url: str, api_base: str, site_name: str) -> dict | None:
     cache_key = (urlparse(api_base).netloc, site_name)
     session = _thread_session(cache_key)
     last_err = None
@@ -167,8 +169,8 @@ def _api_get(url: str, api_base: str, site_name: str) -> dict:
             last_err = exc
             if attempt < API_RETRIES - 1:
                 time.sleep(2 ** (attempt + 1))
-    print(f"    [API error] {url}: {last_err}")
-    return {}
+    print(f"::warning::[Oracle API error] {url.split('?', 1)[0]}: {type(last_err).__name__}: {str(last_err)[:160]}")
+    return None
 
 
 def _is_india_req(req: dict) -> bool:
@@ -211,23 +213,49 @@ def _replace_netloc_us2_to_ocs(api_base: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc.lower().replace('.us2.', '.ocs.')}"
 
 
-def scrape_company(target: dict, existing_urls: set[str], allow_ocs_fallback: bool = False) -> list[dict]:
+def scrape_company(
+    target: dict,
+    existing_urls: set[str],
+    allow_ocs_fallback: bool = False,
+    stats: dict | None = None,
+) -> list[dict]:
     company_name = target["company"]
     jobs_page_url = target["url"]
     company_sustain_id = target["company_sustain_id"]
     print(f"\nProcessing: {company_name} ({jobs_page_url})")
 
+    def _mark(status: str, api_err: int = 0, detail_err: int = 0):
+        if stats is not None:
+            stats["status"] = status
+            stats["api_errors"] = api_err
+            stats["detail_errors"] = detail_err
+
     api_base, site_name = extract_site_info(jobs_page_url)
     if not api_base or not site_name:
-        print("  -> Cannot parse Oracle URL, skipping.")
+        print(f"::warning::[Oracle] Cannot parse Oracle URL for {company_name}: {jobs_page_url}")
+        _mark("failed", api_err=1)
         return []
 
-    alive = _seed_cookies(api_base, site_name)
-    if not alive and allow_ocs_fallback and ".us2.oraclecloud" in urlparse(api_base).netloc.lower():
-        api_base = _replace_netloc_us2_to_ocs(api_base)
+    can_ocs = allow_ocs_fallback and ".us2.oraclecloud" in urlparse(api_base).netloc.lower()
+    ocs_base = _replace_netloc_us2_to_ocs(api_base) if can_ocs else None
+    alive = False
+    if _probe_plain_api(api_base, site_name):
+        with _CACHE_LOCK:
+            _COOKIE_JAR_CACHE[(urlparse(api_base).netloc, site_name)] = []
+        alive = True
+    elif ocs_base and _probe_plain_api(ocs_base, site_name):
+        api_base = ocs_base
+        with _CACHE_LOCK:
+            _COOKIE_JAR_CACHE[(urlparse(api_base).netloc, site_name)] = []
+        alive = True
+    else:
         alive = _seed_cookies(api_base, site_name)
+        if not alive and ocs_base:
+            api_base = ocs_base
+            alive = _seed_cookies(api_base, site_name)
     if not alive:
-        print("  -> Oracle endpoint unresponsive, skipping.")
+        print(f"::warning::[Oracle] Endpoint unresponsive for {company_name} ({jobs_page_url})")
+        _mark("failed", api_err=1)
         return []
 
     site_number = site_name
@@ -235,6 +263,8 @@ def scrape_company(target: dict, existing_urls: set[str], allow_ocs_fallback: bo
     seen_urls = set()
     seen_page_ids = set()
     offset = 0
+    api_errors = 0
+    detail_errors = 0
 
     for _ in range(MAX_PAGES):
         list_url = (
@@ -247,6 +277,14 @@ def scrape_company(target: dict, existing_urls: set[str], allow_ocs_fallback: bo
             f"limit={API_LIMIT},offset={offset},sortBy=POSTING_DATES_DESC"
         )
         data = _api_get(list_url, api_base, site_name)
+        if data is None:
+            api_errors += 1
+            if offset == 0:
+                print(f"::warning::Oracle API failed for {company_name} at offset 0")
+                _mark("failed", api_err=api_errors)
+                return []
+            print(f"::warning::Oracle API truncated for {company_name} at offset {offset}")
+            break
         items = data.get("items") or []
         if not items:
             if offset > 0:
@@ -313,8 +351,9 @@ def scrape_company(target: dict, existing_urls: set[str], allow_ocs_fallback: bo
             break
         time.sleep(DELAY_SEC)
 
-    print(f"  -> Phase 1: {len(discovered)} India sustainability jobs.")
+    print(f"  -> Phase 1: {len(discovered)} India sustainability jobs (total_seen={len(seen_page_ids)}).")
     if not discovered:
+        _mark("ok" if seen_page_ids else "empty", api_err=api_errors)
         return []
 
     def fetch_detail(job: dict) -> dict | None:
@@ -323,6 +362,8 @@ def scrape_company(target: dict, existing_urls: set[str], allow_ocs_fallback: bo
             f'?expand=all&onlyData=true&finder=ById;Id="{job["job_id"]}",siteNumber={site_number}'
         )
         detail_data = _api_get(detail_url, api_base, site_name)
+        if detail_data is None:
+            raise RuntimeError(f"Detail API failed for {job['job_url']}")
         items = detail_data.get("items") or []
         d = items[0] if items else {}
         description = _combine_description(d, job["short_description"])
@@ -351,7 +392,9 @@ def scrape_company(target: dict, existing_urls: set[str], allow_ocs_fallback: bo
                 if rec:
                     records.append(rec)
             except Exception as exc:
-                print(f"  -> Detail worker failed: {exc}")
+                detail_errors += 1
+                print(f"::warning::[Oracle] Detail worker failed for {company_name}: {exc}")
+    _mark("ok", api_err=api_errors, detail_err=detail_errors)
     return records
 
 
@@ -379,13 +422,42 @@ def run_oracle(ats_matcher, label: str, allow_ocs_fallback: bool = False):
     existing_urls = load_existing_urls(supabase, "jobs_sustain")
     saved_total = 0
     failed_total = 0
+    boards_ok = 0
+    boards_empty = 0
+    boards_failed = 0
+    api_errors_total = 0
+    detail_errors_total = 0
     for target in targets:
-        company_records = scrape_company(target, existing_urls, allow_ocs_fallback=allow_ocs_fallback)
+        info = {}
+        try:
+            company_records = scrape_company(
+                target, existing_urls, allow_ocs_fallback=allow_ocs_fallback, stats=info
+            )
+        except Exception as exc:
+            print(f"::warning::[Oracle] Unexpected error on {target['company']}: {exc}")
+            company_records = []
+            info = {"status": "failed", "api_errors": 1, "detail_errors": 0}
+        status = info.get("status", "failed")
+        if status == "ok":
+            boards_ok += 1
+        elif status == "empty":
+            boards_empty += 1
+        else:
+            boards_failed += 1
+        api_errors_total += info.get("api_errors", 0)
+        detail_errors_total += info.get("detail_errors", 0)
         if company_records:
             s, fl = upsert_jobs_batched(supabase, "jobs_sustain", company_records, batch_size=BATCH_SIZE)
             saved_total += s
             failed_total += fl
 
-    print(f"{label} done (saved={saved_total}, failed={failed_total}).")
+    print(
+        f"{label} done (boards_ok={boards_ok}, boards_empty={boards_empty}, boards_failed={boards_failed}, "
+        f"api_errors={api_errors_total}, detail_errors={detail_errors_total}, saved={saved_total}, failed={failed_total})."
+    )
     if failed_total:
         raise RuntimeError(f"{failed_total} {label} upserts failed")
+    if boards_failed == len(targets):
+        raise RuntimeError(f"All {boards_failed} {label} boards failed")
+    if boards_failed:
+        print(f"::warning::{boards_failed} of {len(targets)} {label} boards failed")

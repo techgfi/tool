@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 from pathlib import Path
 import sys
 import threading
@@ -217,10 +218,11 @@ async def _fetch_html_pw(context, url: str, wait_ms: int = 2000) -> str | None:
         await page.close()
 
 
-async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> tuple[int, int]:
+async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> tuple[int, int, Counter]:
     sem = asyncio.Semaphore(CONCURRENCY)
     discovered = []
     seen_urls = set()
+    counts = Counter()
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -230,13 +232,21 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
         async def discover(target: dict):
             async with sem:
                 jobs = []
+                got_page = False
                 html = await asyncio.to_thread(_http_get_html, target["url"], 15)
                 if html:
+                    got_page = True
                     jobs = _parse_listing_soup(BeautifulSoup(html, "html.parser"), target["url"], target["company_sustain_id"])
                 if not jobs:
                     pw_html = await _fetch_html_pw(context, target["url"], wait_ms=2500)
                     if pw_html:
+                        got_page = True
                         jobs = _parse_listing_soup(BeautifulSoup(pw_html, "html.parser"), target["url"], target["company_sustain_id"])
+                if not got_page:
+                    counts["boards_failed"] += 1
+                    print(f"::warning::[Zoho] Failed to load {target['company']} ({target['url'].split('?', 1)[0]})")
+                    return
+                counts["boards_ok" if jobs else "boards_empty"] += 1
                 for job in jobs:
                     url = job["job_url"]
                     if url not in seen_urls and url not in existing_urls:
@@ -261,6 +271,8 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
                         if pw_html:
                             details = _parse_detail_soup(BeautifulSoup(pw_html, "html.parser"))
                     if not details or not details["description"]:
+                        counts["detail_failed"] += 1
+                        print(f"::warning::[Zoho] Missing description for {url.split('?', 1)[0]}")
                         return
                     min_exp, max_exp = parse_experience_range(details["experience"])
                     posted = parse_posted_date(details["posted"], prefer_day_first=_prefer_day_first(url))
@@ -282,7 +294,8 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
                     )
 
             await asyncio.gather(*(enrich(j) for j in discovered))
-            return await batch.finish()
+            saved, failed = await batch.finish()
+            return saved, failed, counts
         finally:
             await browser.close()
 
@@ -308,10 +321,18 @@ def run():
         return
 
     existing_urls = load_existing_urls(supabase, "jobs_sustain")
-    saved, failed = asyncio.run(_run_async(supabase, targets, existing_urls))
-    print(f"Zoho done (saved={saved}, failed={failed}).")
+    saved, failed, counts = asyncio.run(_run_async(supabase, targets, existing_urls))
+    print(
+        f"Zoho done (boards_ok={counts['boards_ok']}, boards_empty={counts['boards_empty']}, "
+        f"boards_failed={counts['boards_failed']}, detail_failed={counts['detail_failed']}, "
+        f"saved={saved}, failed={failed})."
+    )
     if failed:
         raise RuntimeError(f"{failed} Zoho upserts failed")
+    if counts["boards_failed"] == len(targets):
+        raise RuntimeError(f"All {counts['boards_failed']} Zoho boards failed")
+    if counts["boards_failed"]:
+        print(f"::warning::{counts['boards_failed']} of {len(targets)} Zoho boards failed")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 from pathlib import Path
 import re
 import sys
@@ -32,9 +33,10 @@ MAX_PAGES = 40
 CONCURRENCY = 5
 
 
-async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
+async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int, int]:
     sem = asyncio.Semaphore(CONCURRENCY)
     batch = SustainabilityBatch(supabase, BATCH_SIZE)
+    detail_failed = 0
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
@@ -42,6 +44,7 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
         await context.route("**/*", block_non_essential_resources_async)
 
         async def worker(job: dict):
+            nonlocal detail_failed
             async with sem:
                 page = await context.new_page()
                 try:
@@ -74,7 +77,8 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
                         }
                     )
                 except Exception as exc:
-                    print(f"  -> Detail failed {job['url']}: {exc}")
+                    detail_failed += 1
+                    print(f"::warning::[Eightfold] Detail failed {job['url']}: {exc}")
                 finally:
                     await page.close()
 
@@ -82,7 +86,8 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
             await asyncio.gather(*(worker(j) for j in discovered))
         finally:
             await browser.close()
-    return await batch.finish()
+    saved, failed = await batch.finish()
+    return saved, failed, detail_failed
 
 
 def run():
@@ -108,16 +113,22 @@ def run():
     existing_urls = load_existing_urls(supabase, "jobs_sustain")
     seen_urls = set()
     discovered = []
+    counts = Counter()
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context(user_agent=USER_AGENT)
-        context.route("**/*", block_non_essential_resources)
-        page = context.new_page()
         try:
             for target in targets:
+                context = browser.new_context(user_agent=USER_AGENT)
+                context.route("**/*", block_non_essential_resources)
+                page = context.new_page()
                 try:
-                    page.goto(target["url"], timeout=45000, wait_until="domcontentloaded")
+                    response = page.goto(target["url"], timeout=45000, wait_until="domcontentloaded")
+                    if response is None or response.status >= 400:
+                        status = response.status if response is not None else "no response"
+                        counts["failed"] += 1
+                        print(f"::warning::[Eightfold] Failed to load {target['company']}: HTTP {status}")
+                        continue
                     try:
                         search = page.locator('[data-testid="position-location-search-search"]').first
                         search.wait_for(timeout=8000)
@@ -128,6 +139,7 @@ def run():
                         pass
 
                     seen_sigs = set()
+                    total_seen = 0
                     for _ in range(MAX_PAGES):
                         try:
                             page.wait_for_selector('[data-test-id="job-listing"]', timeout=10000)
@@ -141,6 +153,7 @@ def run():
                         if first_sig in seen_sigs:
                             break
                         seen_sigs.add(first_sig)
+                        total_seen += count
 
                         for i in range(count):
                             try:
@@ -191,16 +204,28 @@ def run():
                             page.wait_for_timeout(2000)
                         except Exception:
                             break
+                    counts["ok" if total_seen else "empty"] += 1
                 except Exception as exc:
-                    print(f"  -> Error on {target['company']}: {exc}")
+                    counts["failed"] += 1
+                    print(f"::warning::[Eightfold] Error on {target['company']}: {exc}")
+                finally:
+                    context.close()
         finally:
             browser.close()
 
     print(f"Phase 1: discovered {len(discovered)} sustainability jobs.")
-    saved, failed = asyncio.run(_fetch_details(supabase, discovered)) if discovered else (0, 0)
-    print(f"Eightfold done (saved={saved}, failed={failed}).")
+    saved, failed, detail_failed = asyncio.run(_fetch_details(supabase, discovered)) if discovered else (0, 0, 0)
+    print(
+        f"Eightfold done (boards_ok={counts['ok']}, boards_empty={counts['empty']}, "
+        f"boards_failed={counts['failed']}, detail_failed={detail_failed}, "
+        f"saved={saved}, failed={failed})."
+    )
     if failed:
         raise RuntimeError(f"{failed} Eightfold upserts failed")
+    if counts["failed"] == len(targets):
+        raise RuntimeError(f"All {counts['failed']} Eightfold boards failed")
+    if counts["failed"]:
+        print(f"::warning::{counts['failed']} of {len(targets)} Eightfold boards failed")
 
 
 if __name__ == "__main__":
