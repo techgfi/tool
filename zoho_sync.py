@@ -2,13 +2,15 @@
 
 import argparse
 import csv
+import io
 import json
 import math
 import os
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timezone
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -47,18 +49,69 @@ _SUPABASE_SELECT_FIELDS = ",".join(
 )
 
 DEFAULT_WORKSHEET_NAME = "Contacts"
+DEFAULT_JOBS_WORKSHEET_NAME = "Job Outreach"
 DEFAULT_DC = "in"
 MAX_BATCH_SIZE = 1000
+JOBS_BATCH_SIZE = 500
 SUPABASE_PAGE_SIZE = 1000
 SUPABASE_UPDATE_CHUNK = 100
 DEFAULT_MIN_INTERVAL_SEC = 0.6  # <= 100 req/min, safely under Zoho's 120 req/min cap.
 DEFAULT_MAX_RETRIES = 3
-DEFAULT_TIMEOUT_SEC = 30
+DEFAULT_TIMEOUT_SEC = 60
 TOKEN_EXPIRY_SKEW_SEC = 60
 RETRY_STATUSES = {429, 500, 502, 503, 504}
+RETRY_ERROR_CODES = {"2873"}  # Rare Zoho "too many actions" transient lock.
 INVALID_TOKEN_CODES = {"2401", "2402"}
 AUTH_ERROR_CODES = {"2401", "2402", "2403", "2404"}
 MAX_TOKEN_REFRESHES_PER_RUN = 2  # Zoho throttles refresh_token calls to 10 / 10 min.
+
+JOB_SHEET_COLUMNS = [
+    ("Job Key", "job_key"),
+    ("Live", "live"),
+    ("Queue", "queue"),
+    ("Company", "company_name"),
+    ("Job Title", "title"),
+    ("Department", "department"),
+    ("Location", "location"),
+    ("Employees", "employee_count"),
+    ("Target Role", "target_role"),
+    ("Target Email", "best_email"),
+    ("Contact Name", "best_contact_name"),
+    ("Contact Title", "best_contact_title"),
+    ("Email Status", "email_status"),
+    ("Confidence", "confidence"),
+    ("Source", "best_email_source"),
+    ("LinkedIn", "best_linkedin_url"),
+    ("Restricted", "restricted_label"),
+    ("Review Email", "review_email"),
+    ("Review Name", "review_name"),
+    ("Review Title", "review_title"),
+    ("Match Status", "match_status"),
+    ("Evidence", "evidence"),
+    ("Job URL", "job_url"),
+    ("Published At", "published_at"),
+    ("Domain", "domain"),
+    ("Company LinkedIn", "company_linkedin_url"),
+    ("Synced At", "synced_at"),
+]
+_JOB_INT_FIELDS = {"employee_count"}
+_JOB_URL_FIELDS = {"job_url", "best_linkedin_url", "company_linkedin_url"}
+_JOB_VOLATILE_COLUMNS = {"Synced At"}
+_JOB_QUEUE_ORDER = {
+    "Verified": 0,
+    "Check mailbox": 1,
+    "Check role": 2,
+    "Restricted": 3,
+    "Needs research": 4,
+}
+_VIEW_SELECT_FIELDS = ",".join((
+    "source_table", "job_id", "published_at", "company_name", "domain", "title",
+    "department", "location", "job_url", "employee_count", "size_bucket", "target_role",
+    "best_email", "best_email_source", "best_contact_name", "best_contact_title",
+    "best_linkedin_url", "company_linkedin_url", "email_status", "confidence",
+    "hiring_clue", "enriched_at", "match_status", "match_evidence", "review_email",
+    "outreach_restricted", "review_name", "review_title",
+))
 
 _REQUIRED_ZOHO_ENV = (
     "ZOHO_CLIENT_ID",
@@ -136,9 +189,28 @@ def _sanitize_cell(value, is_int=False, neutralize_formula=True):
                 pass
             return text
     text = str(value).strip()
-    if neutralize_formula and text.startswith("="):
+    if neutralize_formula and text.lstrip().startswith(("=", "+", "-", "@")):
         return f"'{text}"
     return text
+
+
+def _safe_http_url(value):
+    text = str(value or "").strip()
+    if not text or any(ch in text for ch in ("\r", "\n", "\t", "\x00")):
+        return ""
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname or parsed.username:
+        return ""
+    return text
+
+
+def _is_truthy(value):
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"true", "1", "yes", "y"}
 
 
 def map_contact_to_sheet_row(row):
@@ -371,7 +443,7 @@ class ZohoSheetClient:
                     error_code=error_code,
                 )
 
-            if status in RETRY_STATUSES:
+            if status in RETRY_STATUSES or error_code in RETRY_ERROR_CODES:
                 if attempt < self.max_retries:
                     delay = _parse_retry_after(getattr(resp, "headers", None), 2.0 ** attempt)
                     self._sleep(delay)
@@ -400,8 +472,46 @@ class ZohoSheetClient:
                 )
             return data
 
-    def fetch_headers(self):
-        """Return Row 1 header values (1..len(SHEET_COLUMNS)), or [] when Row 1 is blank."""
+    def list_worksheets(self):
+        """Return existing worksheet names in workbook order."""
+        data = self._sheet_request("GET", "worksheet.list")
+        out = []
+        for entry in data.get("worksheet_names") or []:
+            if isinstance(entry, dict):
+                name = str(entry.get("worksheet_name") or "").strip()
+                if name:
+                    out.append(name)
+        return out
+
+    def create_worksheet(self, worksheet_name=None):
+        """Create a new worksheet tab in the workbook without modifying existing tabs."""
+        target = (worksheet_name or self.worksheet_name).strip()
+        if not target:
+            raise ValueError("Worksheet name must not be empty")
+        return self._sheet_request(
+            "POST",
+            "worksheet.insert",
+            form_data={"worksheet_name": target},
+        )
+
+    def set_headers(self, headers):
+        """Write Row 1 header labels via worksheet.csvdata.set (required before records.add)."""
+        buf = io.StringIO()
+        csv.writer(buf, lineterminator="").writerow(headers)
+        return self._sheet_request(
+            "POST",
+            "worksheet.csvdata.set",
+            form_data={
+                "worksheet_name": self.worksheet_name,
+                "row": "1",
+                "column": "1",
+                "data": buf.getvalue(),
+            },
+        )
+
+    def fetch_headers(self, end_column=None):
+        """Return Row 1 header values (1..end_column), or [] when Row 1 is blank."""
+        col_count = int(end_column) if end_column is not None else len(SHEET_COLUMNS)
         try:
             data = self._sheet_request(
                 "GET",
@@ -411,7 +521,7 @@ class ZohoSheetClient:
                     "start_row": "1",
                     "end_row": "1",
                     "start_column": "1",
-                    "end_column": str(len(SHEET_COLUMNS)),
+                    "end_column": str(col_count),
                 },
             )
         except ZohoAPIError as exc:
@@ -422,7 +532,9 @@ class ZohoSheetClient:
                 or ("worksheet" in msg and "not found" in msg)
             ):
                 raise
-            if any(hint in msg for hint in ("no record", "empty", "no data", "no content", "blank")):
+            if exc.error_code == "2884" or any(
+                hint in msg for hint in ("no record", "empty", "no data", "no content", "blank")
+            ):
                 return []
             raise
 
@@ -451,11 +563,12 @@ class ZohoSheetClient:
             return []
         return [by_col.get(i, "") for i in range(1, max(by_col) + 1)]
 
-    def fetch_existing_rows(self):
-        """Return mapping of lowercased Domain -> 1-based row_index across all pages."""
+    def fetch_existing_records(self, key_column="Domain"):
+        """Return mapping of lowercased key_column -> record dict (with int row_index)."""
         index = {}
         seen_row_indices = set()
         start_index = 1
+        key_lower = key_column.lower()
 
         while True:
             try:
@@ -477,7 +590,9 @@ class ZohoSheetClient:
                     or ("worksheet" in msg and "not found" in msg)
                 ):
                     raise
-                if any(hint in msg for hint in ("no record", "empty", "no data", "no header")):
+                if exc.error_code == "2884" or any(
+                    hint in msg for hint in ("no record", "empty", "no data", "no header")
+                ):
                     if start_index == 1:
                         return {}
                     break
@@ -504,15 +619,27 @@ class ZohoSheetClient:
                     seen_row_indices.add(row_idx)
                     new_rows_seen += 1
 
-                dom = str(rec.get("Domain") or rec.get("domain") or "").strip().lower()
-                if dom and row_idx is not None:
-                    index[dom] = row_idx
+                raw_key = rec.get(key_column)
+                if raw_key is None:
+                    raw_key = rec.get(key_lower)
+                key = str(raw_key or "").strip().lower()
+                if key and row_idx is not None:
+                    norm_rec = dict(rec)
+                    norm_rec["row_index"] = row_idx
+                    index[key] = norm_rec
 
             if len(records) < MAX_BATCH_SIZE or new_rows_seen == 0:
                 break
             start_index += len(records)
 
         return index
+
+    def fetch_existing_rows(self):
+        """Return mapping of lowercased Domain -> 1-based row_index across all pages."""
+        return {
+            dom: rec["row_index"]
+            for dom, rec in self.fetch_existing_records("Domain").items()
+        }
 
     def add_records(self, sheet_rows):
         """Append <= 1,000 mapped row dicts via worksheet.records.add."""
@@ -584,6 +711,175 @@ def fetch_pending_contacts(db, page_size=SUPABASE_PAGE_SIZE):
     return [row for row in all_rows if needs_zoho_sync(row)]
 
 
+def fetch_live_job_outreach(db, page_size=SUPABASE_PAGE_SIZE):
+    """Fetch all live job-level outreach decisions from public.v_job_outreach_contacts."""
+    all_rows = []
+    offset = 0
+    while True:
+        resp = (
+            db.table("v_job_outreach_contacts")
+            .select(_VIEW_SELECT_FIELDS)
+            .order("source_table")
+            .order("job_id")
+            .range(offset, offset + page_size - 1)
+            .execute()
+        )
+        batch = getattr(resp, "data", None) or []
+        all_rows.extend(batch)
+        if len(batch) < page_size:
+            break
+        offset += page_size
+    return all_rows
+
+
+def _prepare_job_rows(raw_rows, synced_at_iso):
+    """Dedupe by source_table/job_id, propagate shared restrictions, compute Queue, sort."""
+    by_key = {}
+    for raw in raw_rows or []:
+        source_table = str(raw.get("source_table") or "").strip()
+        job_id = str(raw.get("job_id") or "").strip()
+        if not source_table or not job_id:
+            continue
+        key = f"{source_table}/{job_id}"
+        by_key[key] = dict(raw, job_key=key)
+
+    def _row_email(r):
+        return str(r.get("best_email") or r.get("primary_email") or r.get("review_email") or "").strip().lower()
+
+    restricted_emails = {
+        _row_email(r)
+        for r in by_key.values()
+        if _is_truthy(r.get("outreach_restricted")) or _is_truthy(r.get("restricted"))
+    }
+    restricted_emails.discard("")
+
+    prepared = []
+    for row in by_key.values():
+        addr = _row_email(row)
+        is_restricted = (
+            _is_truthy(row.get("outreach_restricted"))
+            or _is_truthy(row.get("restricted"))
+            or (bool(addr) and addr in restricted_emails)
+        )
+        best_email = str(row.get("best_email") or row.get("primary_email") or "").strip()
+        review_email = str(row.get("review_email") or "").strip()
+        match_status = str(row.get("match_status") or "pending").strip()
+        email_status = str(row.get("email_status") or row.get("primary_email_verified") or "unknown").strip()
+        target_role = str(row.get("target_role") or "unknown").strip()
+
+        if is_restricted:
+            queue = "Restricted"
+        elif match_status == "matched" and best_email and email_status == "verified":
+            queue = "Verified"
+        elif match_status == "matched" and best_email and email_status == "mx_valid":
+            queue = "Check mailbox"
+        elif match_status == "verify_email" and review_email:
+            queue = "Check mailbox"
+        elif match_status in {"job_lead", "department_lead"} and review_email:
+            queue = "Check role"
+        else:
+            queue = "Needs research"
+
+        title = str(row.get("title") or row.get("job_title") or "").strip()
+        evidence = str(row.get("match_evidence") or row.get("hiring_clue") or "").strip()
+        best_source = str(row.get("best_email_source") or row.get("source_provider") or "").strip()
+        if best_source == "none" and not best_email:
+            best_source = ""
+        if email_status == "unknown" and not best_email and not review_email:
+            email_status = ""
+        confidence = str(row.get("confidence") or "").strip()
+        if confidence == "none" and not best_email:
+            confidence = ""
+
+        prepared.append({
+            "job_key": row["job_key"],
+            "live": "Yes",
+            "queue": queue,
+            "company_name": row.get("company_name"),
+            "title": title,
+            "department": row.get("department"),
+            "location": row.get("location"),
+            "employee_count": row.get("employee_count"),
+            "target_role": target_role,
+            "best_email": best_email,
+            "best_email_source": best_source if best_email else "",
+            "best_contact_name": (
+                row.get("best_contact_name") or row.get("primary_name") or ""
+                if best_email else ""
+            ),
+            "best_contact_title": (
+                row.get("best_contact_title") or row.get("primary_title") or ""
+                if best_email else ""
+            ),
+            "email_status": email_status,
+            "confidence": confidence,
+            "best_linkedin_url": (
+                row.get("best_linkedin_url") or row.get("primary_linkedin_url") or ""
+                if best_email else ""
+            ),
+            "restricted_label": "Yes" if is_restricted else "No",
+            "review_email": review_email,
+            "review_name": (
+                row.get("review_name") or ("" if best_email else row.get("primary_name")) or ""
+                if review_email else ""
+            ),
+            "review_title": (
+                row.get("review_title") or ("" if best_email else row.get("primary_title")) or ""
+                if review_email else ""
+            ),
+            "match_status": match_status,
+            "evidence": evidence,
+            "job_url": row.get("job_url") or "",
+            "published_at": str(row.get("published_at") or "")[:10],
+            "domain": str(row.get("domain") or "").strip().lower(),
+            "company_linkedin_url": row.get("company_linkedin_url") or "",
+            "synced_at": synced_at_iso,
+        })
+
+    prepared.sort(key=lambda r: r["job_key"])
+    prepared.sort(key=lambda r: r["company_name"].lower() if isinstance(r.get("company_name"), str) else "")
+    prepared.sort(key=lambda r: r["published_at"], reverse=True)
+    prepared.sort(key=lambda r: _JOB_QUEUE_ORDER.get(r["queue"], 99))
+    return prepared
+
+
+def map_job_to_sheet_row(row):
+    """Map a prepared job outreach row to Zoho Sheet Job Outreach columns."""
+    out = {}
+    for label, key in JOB_SHEET_COLUMNS:
+        val = row.get(key)
+        if key in _JOB_URL_FIELDS:
+            val = _safe_http_url(val)
+        out[label] = _sanitize_cell(
+            val,
+            is_int=(key in _JOB_INT_FIELDS),
+            neutralize_formula=(key not in {"job_key", "domain", *_JOB_URL_FIELDS}),
+        )
+    return out
+
+
+def _norm_compare(value, is_int=False):
+    if value is None:
+        return ""
+    if is_int:
+        norm = _sanitize_cell(value, is_int=True, neutralize_formula=False)
+        return str(norm)
+    text = str(value).strip()
+    if len(text) >= 2 and text[0] == "'" and text[1:].lstrip().startswith(("=", "+", "-", "@")):
+        return text[1:]
+    return text
+
+
+def _job_row_changed(mapped_row, existing_rec):
+    for label, key in JOB_SHEET_COLUMNS:
+        if label in _JOB_VOLATILE_COLUMNS:
+            continue
+        is_int = key in _JOB_INT_FIELDS
+        if _norm_compare(mapped_row.get(label), is_int) != _norm_compare(existing_rec.get(label), is_int):
+            return True
+    return False
+
+
 def load_contacts_from_csv(path):
     """Load contact rows from a local CSV file (for --csv-in testing/dry-run)."""
     with open(path, newline="", encoding="utf-8-sig") as f:
@@ -603,10 +899,15 @@ def _mark_synced(db, domains, synced_at_iso):
     return updated
 
 
-def verify_headers(client):
-    """Verify Row 1 headers match SHEET_COLUMNS in order; blank Row 1 is allowed for new sheets."""
-    expected = [label for label, _ in SHEET_COLUMNS]
-    raw_headers = client.fetch_headers()
+def verify_headers(client, columns=None):
+    """Verify Row 1 headers match expected columns in order; blank Row 1 is allowed for new sheets."""
+    cols = SHEET_COLUMNS if columns is None else columns
+    expected = [label for label, _ in cols]
+    raw_headers = (
+        client.fetch_headers()
+        if columns is None
+        else client.fetch_headers(end_column=len(expected))
+    )
     actual = [str(h if h is not None else "").strip() for h in (raw_headers or [])]
     if not any(actual):
         return {
@@ -650,11 +951,21 @@ def is_actionable_contact(row):
     )
 
 
-def verify_zoho_setup(client=None, env=None, sleep_fn=time.sleep):
+def _jobs_worksheet_name(cfg):
+    return (cfg.get("ZOHO_JOBS_WORKSHEET_NAME") or DEFAULT_JOBS_WORKSHEET_NAME).strip()
+
+
+def verify_zoho_setup(client=None, env=None, sleep_fn=time.sleep, target="companies"):
     """Read-only check: OAuth token, workbook/worksheet reachability, and Row 1 headers."""
     cfg = os.environ if env is None else env
     dc, _ = resolve_zoho_hosts(cfg.get("ZOHO_DC") or DEFAULT_DC)
-    worksheet_name = (cfg.get("ZOHO_WORKSHEET_NAME") or DEFAULT_WORKSHEET_NAME).strip()
+    is_jobs = target == "jobs"
+    worksheet_name = (
+        _jobs_worksheet_name(cfg)
+        if is_jobs
+        else (cfg.get("ZOHO_WORKSHEET_NAME") or DEFAULT_WORKSHEET_NAME).strip()
+    )
+    columns = JOB_SHEET_COLUMNS if is_jobs else None
 
     if client is None:
         missing = _missing_zoho_env(cfg)
@@ -662,6 +973,7 @@ def verify_zoho_setup(client=None, env=None, sleep_fn=time.sleep):
             return {
                 "ok": False,
                 "mode": "verify",
+                "target": target,
                 "skipped": False,
                 "reason": "missing_zoho_credentials",
                 "missing": missing,
@@ -677,8 +989,24 @@ def verify_zoho_setup(client=None, env=None, sleep_fn=time.sleep):
         )
 
     client.get_access_token()
-    header_check = verify_headers(client)
-    return {
+    if is_jobs:
+        sheets = client.list_worksheets()
+        if worksheet_name not in sheets:
+            return {
+                "ok": True,
+                "mode": "verify",
+                "target": "jobs",
+                "skipped": False,
+                "dc": dc,
+                "worksheet_name": worksheet_name,
+                "worksheet_exists": False,
+                "blank_sheet": True,
+                "headers_checked": 0,
+                "token_refreshes": getattr(client, "token_refreshes", 0),
+            }
+
+    header_check = verify_headers(client, columns=columns)
+    result = {
         "ok": True,
         "mode": "verify",
         "skipped": False,
@@ -688,6 +1016,199 @@ def verify_zoho_setup(client=None, env=None, sleep_fn=time.sleep):
         "headers_checked": len(header_check["expected"]),
         "token_refreshes": getattr(client, "token_refreshes", 0),
     }
+    if is_jobs:
+        result["target"] = "jobs"
+        result["worksheet_exists"] = True
+    return result
+
+
+def sync_jobs_to_zoho(
+    db=None,
+    client=None,
+    dry_run=False,
+    csv_in=None,
+    limit=0,
+    batch_size=JOBS_BATCH_SIZE,
+    env=None,
+    sleep_fn=time.sleep,
+):
+    """Sync live per-job outreach rows from v_job_outreach_contacts to a dedicated Zoho tab.
+
+    Leaves the company Contacts tab untouched and marks removed/expired jobs as Live=No
+    instead of deleting rows, preserving any human columns to the right of column AA.
+    """
+    cfg = os.environ if env is None else env
+    effective_batch_size = min(max(1, int(batch_size or JOBS_BATCH_SIZE)), MAX_BATCH_SIZE)
+    dc, _ = resolve_zoho_hosts(cfg.get("ZOHO_DC") or DEFAULT_DC)
+    worksheet_name = _jobs_worksheet_name(cfg)
+    contacts_tab = (cfg.get("ZOHO_WORKSHEET_NAME") or DEFAULT_WORKSHEET_NAME).strip()
+    if worksheet_name == contacts_tab:
+        raise ValueError(
+            f"ZOHO_JOBS_WORKSHEET_NAME ({worksheet_name!r}) must differ from "
+            f"ZOHO_WORKSHEET_NAME ({contacts_tab!r}) to keep the Contacts tab intact"
+        )
+
+    missing = [] if client is not None else _missing_zoho_env(cfg)
+    if missing and not (dry_run and csv_in):
+        return {
+            "skipped": True,
+            "target": "jobs",
+            "reason": "missing_zoho_credentials",
+            "missing": missing,
+        }
+
+    if csv_in:
+        raw_rows = load_contacts_from_csv(csv_in)
+    else:
+        if db is None:
+            db = _create_supabase_client(cfg)
+        raw_rows = fetch_live_job_outreach(db)
+
+    sync_ts = datetime.now(timezone.utc).isoformat()
+    prepared = _prepare_job_rows(raw_rows, sync_ts)
+    if limit and int(limit) > 0:
+        prepared = prepared[: int(limit)]
+
+    queue_counts = dict(sorted(Counter(r["queue"] for r in prepared).items()))
+    matched_jobs = sum(1 for r in prepared if r["match_status"] == "matched" and r["best_email"])
+    distinct_emails = len({
+        r["best_email"].lower() for r in prepared
+        if r["match_status"] == "matched" and r["best_email"]
+    })
+    restricted_jobs = sum(1 for r in prepared if r["restricted_label"] == "Yes")
+    live_mapped = [(r["job_key"].lower(), map_job_to_sheet_row(r)) for r in prepared]
+
+    base_summary = {
+        "skipped": False,
+        "dry_run": bool(dry_run),
+        "target": "jobs",
+        "source": "csv" if csv_in else "supabase",
+        "dc": dc,
+        "worksheet_name": worksheet_name,
+        "pending_rows": len(live_mapped),
+        "matched_jobs": matched_jobs,
+        "distinct_target_emails": distinct_emails,
+        "restricted_jobs": restricted_jobs,
+        "queue_counts": queue_counts,
+        "created_worksheet": False,
+        "initialized_headers": False,
+        "rows_to_add": 0,
+        "rows_to_update": 0,
+        "rows_marked_closed": 0,
+        "rows_unchanged": 0,
+        "rows_synced": 0,
+        "rows_failed": 0,
+        "batches_succeeded": 0,
+        "batches_failed": 0,
+        "token_refreshes": 0,
+        "errors": [],
+    }
+
+    if dry_run:
+        base_summary["rows_to_add"] = len(live_mapped)
+        base_summary["planned_batches"] = (
+            math.ceil(len(live_mapped) / effective_batch_size) if live_mapped else 0
+        )
+        return base_summary
+
+    if client is None:
+        client = ZohoSheetClient(
+            client_id=cfg["ZOHO_CLIENT_ID"].strip(),
+            client_secret=cfg["ZOHO_CLIENT_SECRET"].strip(),
+            refresh_token=cfg["ZOHO_REFRESH_TOKEN"].strip(),
+            workbook_id=cfg["ZOHO_WORKBOOK_ID"].strip(),
+            worksheet_name=worksheet_name,
+            dc=dc,
+            sleep_fn=sleep_fn,
+        )
+
+    expected_headers = [label for label, _ in JOB_SHEET_COLUMNS]
+    sheets = client.list_worksheets()
+    created_worksheet = False
+    initialized_headers = False
+    if worksheet_name not in sheets:
+        client.create_worksheet(worksheet_name)
+        created_worksheet = True
+        client.set_headers(expected_headers)
+        initialized_headers = True
+        existing_records = {}
+    else:
+        hdr = verify_headers(client, columns=JOB_SHEET_COLUMNS)
+        if hdr["blank"]:
+            client.set_headers(expected_headers)
+            initialized_headers = True
+            existing_records = {}
+        else:
+            existing_records = client.fetch_existing_records("Job Key")
+
+    to_add = []
+    to_update = []
+    unchanged = 0
+    seen_live = set()
+    for key_low, mapped in live_mapped:
+        seen_live.add(key_low)
+        existing_rec = existing_records.get(key_low)
+        if existing_rec is None:
+            to_add.append(mapped)
+        elif _job_row_changed(mapped, existing_rec):
+            update_payload = dict(mapped)
+            update_payload["row_index"] = existing_rec["row_index"]
+            to_update.append(update_payload)
+        else:
+            unchanged += 1
+
+    to_close = []
+    if not limit and not csv_in:
+        for key_low, existing_rec in existing_records.items():
+            if key_low in seen_live:
+                continue
+            if str(existing_rec.get("Live") or "").strip().lower() == "no":
+                continue
+            raw_key = str(existing_rec.get("Job Key") or key_low).strip()
+            to_close.append({
+                "Job Key": raw_key,
+                "Live": "No",
+                "Synced At": sync_ts,
+                "row_index": existing_rec["row_index"],
+            })
+
+    rows_synced = 0
+    rows_failed = 0
+    batches_succeeded = 0
+    batches_failed = 0
+    errors = []
+    for op_name, payloads, send_fn in (
+        ("add", to_add, client.add_records),
+        ("update", to_update, client.update_records),
+        ("close", to_close, client.update_records),
+    ):
+        for chunk in _chunked(payloads, effective_batch_size):
+            try:
+                send_fn(chunk)
+            except Exception as exc:
+                batches_failed += 1
+                rows_failed += len(chunk)
+                detail = str(exc) if isinstance(exc, ZohoAPIError) else "unexpected_error"
+                errors.append(f"{op_name}:{type(exc).__name__}:{detail}")
+                continue
+            batches_succeeded += 1
+            rows_synced += len(chunk)
+
+    base_summary.update({
+        "created_worksheet": created_worksheet,
+        "initialized_headers": initialized_headers,
+        "rows_to_add": len(to_add),
+        "rows_to_update": len(to_update),
+        "rows_marked_closed": len(to_close),
+        "rows_unchanged": unchanged,
+        "rows_synced": rows_synced,
+        "rows_failed": rows_failed,
+        "batches_succeeded": batches_succeeded,
+        "batches_failed": batches_failed,
+        "token_refreshes": getattr(client, "token_refreshes", 0),
+        "errors": errors,
+    })
+    return base_summary
 
 
 def sync_to_zoho(
@@ -853,7 +1374,13 @@ def sync_to_zoho(
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
-        description="Batch-export enriched company contacts to Zoho Sheet Data API v2."
+        description="Batch-export enriched contacts or per-job outreach rows to Zoho Sheet Data API v2."
+    )
+    p.add_argument(
+        "--mode",
+        choices=("companies", "jobs"),
+        default="companies",
+        help="Target worksheet mode: 'companies' (Contacts) or 'jobs' (Job Outreach)",
     )
     p.add_argument("--dry-run", action="store_true", help="Never write to Zoho or Supabase")
     p.add_argument(
@@ -864,15 +1391,20 @@ def parse_args(argv=None):
     p.add_argument(
         "--only-actionable",
         action="store_true",
-        help="Sync only rows with a primary email or LinkedIn URL",
+        help="Sync only company rows with a primary email or LinkedIn URL",
     )
-    p.add_argument("--csv-in", default="", help="Read contacts from a local CSV instead of Supabase")
-    p.add_argument("--limit", type=int, default=0, help="Max pending domains to sync (0 = no cap)")
+    p.add_argument(
+        "--include-sample",
+        action="store_true",
+        help="Include sample_rows in local dry-run JSON output (never use in public CI)",
+    )
+    p.add_argument("--csv-in", default="", help="Read rows from a local CSV instead of Supabase")
+    p.add_argument("--limit", type=int, default=0, help="Max rows to sync (0 = no cap)")
     p.add_argument(
         "--batch-size",
         type=int,
-        default=MAX_BATCH_SIZE,
-        help="Rows per Zoho Sheet API call (max 1000)",
+        default=0,
+        help="Rows per Zoho Sheet API call (max 1000; default 1000 companies, 500 jobs)",
     )
     return p.parse_args(argv)
 
@@ -881,17 +1413,27 @@ def main(argv=None):
     args = parse_args(argv)
     try:
         if args.verify:
-            summary = verify_zoho_setup()
+            summary = verify_zoho_setup(target=args.mode)
             print(json.dumps(summary, indent=2, sort_keys=True))
             return 0 if summary.get("ok") else 1
 
-        summary = sync_to_zoho(
-            dry_run=args.dry_run,
-            csv_in=args.csv_in or None,
-            limit=args.limit,
-            batch_size=args.batch_size,
-            only_actionable=args.only_actionable,
-        )
+        if args.mode == "jobs":
+            summary = sync_jobs_to_zoho(
+                dry_run=args.dry_run,
+                csv_in=args.csv_in or None,
+                limit=args.limit,
+                batch_size=args.batch_size or JOBS_BATCH_SIZE,
+            )
+        else:
+            summary = sync_to_zoho(
+                dry_run=args.dry_run,
+                csv_in=args.csv_in or None,
+                limit=args.limit,
+                batch_size=args.batch_size or MAX_BATCH_SIZE,
+                only_actionable=args.only_actionable,
+            )
+            if not args.include_sample:
+                summary.pop("sample_rows", None)
     except Exception as exc:
         detail = (
             str(exc)

@@ -1,8 +1,7 @@
-"""Enrich live jobs in Supabase with founder (<30) or recruiter-first (>=30) contacts."""
+"""Find a founder (<30) or the hiring manager for each live board listing."""
 
 import argparse
 import concurrent.futures
-import csv
 import ipaddress
 import json
 import os
@@ -12,21 +11,57 @@ import sys
 import time
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
-from urllib.parse import unquote, urljoin, urlparse, urlunparse
+from urllib.parse import urljoin, urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
 
 import requests
 from bs4 import BeautifulSoup
+from dateutil.parser import isoparse
 
+from contact_matching import (
+    _CONTACT_POINT_SKIP_TYPES,
+    _EMAIL_RE,
+    _EXCLUDED_ROLE_RE,
+    _INLINE_ROLE_NAME_RE,
+    _LINKEDIN_COMPANY_RE,
+    _LINKEDIN_IN_RE,
+    _RECRUITING_GENERIC_LOCALS,
+    _brand_label,
+    candidate_status,
+    company_candidates,
+    department_match,
+    matches_target,
+    provider_rank,
+    search_titles,
+    work_email,
+    _clean_email,
+    _clean_linkedin,
+    _deobfuscate_line,
+    _host_without_www,
+    _html_to_text_and_links,
+    _is_same_or_subdomain,
+    _looks_like_person_name,
+    _matches_company_email_domain,
+    founders_by_domain,
+    classify_size,
+    extract_jd_contacts,
+    is_boilerplate_email,
+    is_generic_email,
+    normalize_email_status,
+    role_category,
+    select_company_contact,
+    select_job_contact,
+)
+from outreach_exports import CSV_FIELDS as CSV_FIELDS
+from outreach_exports import EMAIL_FIELDS, JOB_FIELDS, annotate_queue, job_export, recipient_rows, write_csv
 from publishing import company_domain
+from scraper_utils import fetch_all_rows as _fetch_all_rows, retry_call
 
 USER_AGENT = "GFIContactEnrichment/1.0 (+https://growthforimpact.co)"
 DEFAULT_REFRESH_DAYS = 90
 DEFAULT_MAX_WORKERS = 6
 DEFAULT_CRAWL_DEADLINE_SEC = 60.0
 WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
-FUZZY_MIN_EMPLOYEES = 20
-FUZZY_MAX_EMPLOYEES = 45
 MAX_PAGE_BYTES = 512 * 1024
 MAX_ROBOTS_BYTES = 128 * 1024
 MAX_PAGES_PER_DOMAIN = 8
@@ -72,7 +107,6 @@ _SPA_MARKER_RE = re.compile(
     r"(?:id=[\"'](?:root|app|__next|__nuxt)[\"']|data-reactroot|__NEXT_DATA__)",
     re.I,
 )
-_SECOND_LEVEL_TLDS = {"co", "org", "net", "gov", "ac", "edu", "com"}
 _WIKIDATA_NON_ORG_DESC_RE = re.compile(
     r"\b(?:motorcycle|electric\s+scooter|video\s+game|album|film|movie|song|"
     r"television\s+series|novel|magazine|book|disambiguation|wikimedia)\b",
@@ -94,93 +128,6 @@ _DISCOVERY_TIER3_RE = re.compile(
     r"\b(?:contact(?:\s+us)?|kontakt|careers?|jobs?|karriere|join\s+us|work\s+with\s+us)\b",
     re.I,
 )
-
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}\b")
-_OBFUSCATED_AT_BRACKET = r"[\[\(\{<]\s*(?:at|ät|@)\s*[\]\)\}>]"
-_OBFUSCATED_DOT_BRACKET = r"[\[\(\{<]\s*(?:dot|punkt|\.)\s*[\]\)\}>]"
-_OBFUSCATED_EMAIL_RE = re.compile(
-    rf"\b([A-Za-z0-9][A-Za-z0-9._%+\-]{{0,63}})"
-    rf"(?:\s*{_OBFUSCATED_AT_BRACKET}\s*|\s+(?:AT|ät)\s+|@)"
-    rf"([A-Za-z0-9\-]+(?:\s*(?:{_OBFUSCATED_DOT_BRACKET}|\s+(?:DOT|punkt)\s+|\.)\s*[A-Za-z0-9\-]+)*"
-    rf"(?:\s*{_OBFUSCATED_DOT_BRACKET}\s*|\s+(?:DOT|punkt)\s+|\.)[A-Za-z]{{2,12}})\b"
-)
-_OBFUSCATED_PLAIN_WORD_RE = re.compile(
-    r"\b([A-Za-z0-9][A-Za-z0-9._%+\-]{0,63})\s+at\s+"
-    r"([A-Za-z0-9\-]+(?:\s+dot\s+[A-Za-z0-9\-]+)*\s+dot\s+[A-Za-z]{2,10})\b",
-    re.I,
-)
-_LINKEDIN_IN_RE = re.compile(
-    r"https?://(?:[a-z]{2,3}\.)?linkedin\.com/in/[A-Za-z0-9\-_%]+/?", re.I
-)
-_LINKEDIN_COMPANY_RE = re.compile(
-    r"https?://(?:[a-z]{2,3}\.)?linkedin\.com/company/[A-Za-z0-9\-_%]+/?", re.I
-)
-_HIRING_CLUE_RE = re.compile(
-    r"\b(?:report(?:s|ing)?\s+to|hiring\s+manager|talent\s+acquisition|recruiter|"
-    r"reach\s+out\s+to|send\s+your\s+(?:cv|resume)|apply\s+directly)\b",
-    re.I,
-)
-_BOILERPLATE_LINE_RE = re.compile(
-    r"\b(?:accommodation|accommodations|accomodation|accessibility|accessiblity|"
-    r"reasonable\s+adjustment|disabilit(?:y|ies)|privacy(?:\s+policy)?|"
-    r"data\s+protection|gdpr|dsgvo|dpo|datenschutz(?:erkl[aä]rung|beauftragte[rn]?)?|"
-    r"barrierefrei(?:heit)?|schwerbehind(?:ert(?:e|en|er|envertretung)?|erung)|behinderung|"
-    r"gleichstellung(?:sbeauftragte)?|gleichbehandlung|chancengleichheit|"
-    r"betriebsrat|personalrat|vertrauensperson|hinweisgeber(?:schutz)?|"
-    r"equal[\s\-]+opportunit|affirmative\s+action|protected\s+veteran|e[\s\-]?verify|"
-    r"unsubscribe|abmelden|phishing|scam|fraud(?:ulent)?|impersonat|missbrauch|betrug|"
-    r"whistleblow|ethics\s+hotline|speak\s+up)\b",
-    re.I,
-)
-_NAME_BEFORE_EMAIL_RE = re.compile(
-    r"(?:contact|reach\s+out\s+to|email|send\s+(?:it|your\s+(?:cv|resume))\s+to|attn[:\s]+)\s+"
-    r"([A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20}){1,2})\b"
-)
-_INLINE_ROLE_NAME_RE = re.compile(
-    r"\b(?:managing\s+director|gesch[aä]ftsf[uü]hrer(?:in)?|chief\s+executive(?:\s+officer)?|"
-    r"co[\s\-]?founder(?:\s*&\s*ceo)?|founder(?:\s*&\s*ceo)?|head\s+of\s+talent|"
-    r"talent\s+acquisition(?:\s+manager|\s+lead)?|recruiter|hr\s+manager|head\s+of\s+hr|"
-    r"head\s+of\s+people)\s*[:\-–—]\s*([A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'\-]+"
-    r"(?:\s+(?:[A-Z]\.|van|de|von|da|di|der|bin|al|[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'\-]+)){1,3})\b",
-    re.I,
-)
-_PERSON_TOKEN_RE = re.compile(r"^[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'\-]{1,24}$")
-_MIDDLE_PARTICLES = {"van", "de", "von", "da", "di", "der", "den", "bin", "al", "la"}
-_NON_NAME_WORDS = {
-    "our", "the", "and", "for", "with", "about", "team", "meet", "read", "more",
-    "view", "learn", "bio", "profile", "contact", "email", "click", "join", "careers",
-    "jobs", "head", "chief", "director", "manager", "founder", "co-founder", "ceo",
-    "cto", "coo", "cfo", "vp", "lead", "senior", "junior", "talent", "people",
-    "human", "resources", "recruiter", "recruiting", "recruitment", "hiring",
-    "company", "privacy", "policy", "terms", "cookie", "cookies", "home", "page",
-    "blog", "news", "press", "india", "delhi", "mumbai", "bangalore", "bengaluru",
-    "global", "climate", "energy", "solar", "green", "impact", "sustainability",
-    "sustainable", "carbon", "water", "power", "grid", "ventures", "capital", "labs",
-    "tech", "technologies", "solutions", "services", "partners", "group", "inc",
-    "ltd", "llc", "pvt", "gmbh", "follow", "linkedin", "twitter", "get", "touch",
-    "reach", "send", "apply", "open", "roles", "positions", "all", "rights",
-    "reserved", "copyright", "board", "advisor", "advisors", "investor", "investors",
-    "engineering", "operations", "marketing", "sales", "finance", "legal", "product",
-    "design", "growth", "strategy", "data", "science", "office", "hq", "berlin",
-    "london", "munich", "hamburg", "zurich", "europe", "asia", "america", "world",
-    "we", "you", "your", "us", "hello", "welcome", "why", "how", "what", "who",
-    "work", "life", "culture", "mission", "vision", "values", "awards", "story",
-    "faq", "support", "help", "impressum", "datenschutz", "karriere", "kontakt",
-    "early", "career", "process", "sensible", "federal", "corporate", "development",
-    "united", "states", "middle", "osaka", "gas", "recruitment", "electric", "electro",
-    "automotive", "mobility", "robotics", "foundation", "initiative", "institute",
-    "academy", "program", "programme", "department", "division", "sector", "region",
-    "apac", "emea", "amea", "latam", "usa", "uk", "eu", "finland", "sweden", "germany",
-    "france", "vietnam", "japan", "china", "australia", "canada", "ireland", "africa",
-    "pacific", "atlantic", "international", "national", "center", "centre", "council",
-    "alliance", "network", "nexus", "forum", "summit", "leadership", "awards", "trust",
-    "society", "zero", "waste", "clean", "smart", "digital", "cyber", "cloud", "quantum",
-    "enterprise", "commercial", "industrial", "consumer", "retail", "products", "systems",
-    "platform", "analytics", "research", "insights", "stories", "events", "projects",
-    "reports", "resources", "opportunities", "overview", "summary", "environment",
-    "battery", "storage", "hydrogen", "nuclear", "thermal", "biomass", "recycling",
-    "circular", "rewards", "total", "compensation", "benefits",
-}
 
 _HEADCOUNT_PATTERNS = (
     # "team/company/staff of 45 people/employees/engineers"
@@ -247,131 +194,6 @@ _HEADCOUNT_NEXT_REJECT_RE = re.compile(
     re.I,
 )
 
-_INVALID_EMAIL_TLDS = (
-    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".css", ".js", ".woff", ".woff2",
-)
-_PLACEHOLDER_DOMAINS = {
-    "example.com", "example.org", "example.net", "sentry.io", "wixpress.com",
-    "email.com", "domain.com", "test.com", "company.com", "yourcompany.com",
-    "mailinator.com", "localhost",
-}
-_FREEMAIL_DOMAINS = {
-    "gmail.com", "yahoo.com", "yahoo.co.in", "hotmail.com", "outlook.com",
-    "live.com", "icloud.com", "proton.me", "protonmail.com", "rediffmail.com",
-}
-_BOILERPLATE_LOCALS = {
-    "noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon", "bounce",
-    "bounces", "privacy", "privacy-policy", "candidateprivacy", "recruitingprivacy",
-    "careers-privacy", "talentprivacy", "hrprivacy", "dpo", "gdpr", "dsgvo",
-    "dataprotection", "datenschutz", "datenschutzbeauftragter", "datenschutzbeauftragte",
-    "legal", "legalnotice", "recht", "rechtsabteilung", "compliance", "impressum",
-    "accessibility", "accessiblity", "accommodations", "accommodation", "accomodation",
-    "accomodations", "barrierefreiheit", "disability", "schwerbehindert",
-    "schwerbehinderung", "schwerbehindertenvertretung", "sbv", "gleichstellung",
-    "gleichstellungsbeauftragte", "diversity", "diversityandinclusion", "dei", "inklusion",
-    "inclusion", "eeo", "eeoc", "eoe", "support", "customersupport", "help",
-    "helpdesk", "hilfe", "kundenservice", "billing", "accounts", "invoice",
-    "invoices", "buchhaltung", "rechnung", "rechnungen", "finance", "treasury",
-    "abuse", "security", "webmaster", "postmaster", "unsubscribe", "press", "pr",
-    "presse", "media", "marketing", "sales", "vertrieb", "partnerships", "partners",
-    "investors", "investor", "investorrelations", "ir", "kommunikation", "feedback",
-    "complaints", "beschwerde", "beschwerden", "ethics", "whistleblower",
-    "hinweisgeber", "vertrauensperson", "betriebsrat", "personalrat", "newsletter",
-    "alerts", "notifications", "spam", "phishing", "fraud", "scam", "scams",
-    "grievance", "grievances", "complaint", "posh", "icc", "vigilance", "nodal",
-    "secretarial", "cosec", "cs", "procurement", "purchasing", "vendor", "vendors",
-    "supplier", "suppliers", "tender", "tenders", "rfp", "cr", "csr", "esg",
-    "sustainability", "ombudsman", "ombudsperson", "tax", "audit", "payroll",
-}
-_BOILERPLATE_KEYWORDS = {
-    "noreply", "donotreply", "privacy", "gdpr", "dsgvo", "dataprotection",
-    "datenschutz", "datenschutzbeauftragter", "datenschutzbeauftragte",
-    "accessibility", "accessiblity", "accommodation", "accommodations",
-    "accomodation", "accomodations", "barrierefreiheit", "disability",
-    "disabilities", "schwerbehindert", "schwerbehinderung",
-    "schwerbehindertenvertretung", "gleichstellung", "gleichstellungsbeauftragte", "inklusion",
-    "betriebsrat", "personalrat", "hinweisgeber", "vertrauensperson",
-    "whistleblower", "ethics", "compliance", "legal", "security", "abuse",
-    "phishing", "scam", "fraud", "unsubscribe", "billing", "invoice", "invoices",
-    "newsletter", "notifications", "alerts", "postmaster", "webmaster", "eeoc",
-    "grievance", "grievances", "complaint", "complaints", "posh", "vigilance",
-    "nodal", "secretarial", "cosec", "procurement", "purchasing", "vendor", "vendors",
-    "supplier", "suppliers", "tender", "tenders", "rfp", "ombudsman", "ombudsperson",
-    "payroll", "investor", "investors", "stockholder", "shareholder",
-}
-_BOILERPLATE_SUBSTRINGS = (
-    "investorrelations", "mediarelations", "pressroom", "donotreply", "noreply",
-    "grievance", "whistleblow", "datenschutz", "barrierefreiheit", "schwerbehind",
-    "stockholder", "shareholder",
-)
-_GENERIC_LOCALS = {
-    "hr", "careers", "career", "jobs", "job", "talent", "people", "hiring",
-    "recruitment", "recruiting", "hello", "contact", "info", "team", "founders",
-    "founder", "admin", "office", "enquiry", "inquiry", "enquiries", "inquiries",
-    "connect", "mail", "hi", "general", "work", "join", "joinus", "apply",
-    "kontakt", "karriere", "bewerbung", "bewerbungen", "personal",
-    "business", "biz", "bizdev", "bd", "bdindia", "research", "rd", "namaste",
-    "sales", "marketing", "partnerships", "partner", "corp", "corporate",
-    "communications", "comms", "media", "press", "hey", "hola", "bonjour",
-    "hallo", "ciao", "desk", "reception", "frontdesk", "administration", "ops",
-    "operations", "service", "services", "care", "customercare", "clientcare",
-    "queries", "query", "help", "support", "email", "studio", "labs", "india",
-    "global", "hq", "mumbai", "delhi", "bangalore", "bengaluru", "investor",
-    "investors", "esg", "csr", "sustainability", "impact", "events", "event",
-    "training", "academy", "alumni", "education", "community", "outreach",
-    "program", "programs", "programme", "ssg", "grow", "growth", "product",
-    "tech", "it", "engineering", "design", "content", "editorial", "social",
-    "digital", "brand", "pr", "ir", "finance", "accounts", "procurement",
-    "reachus", "contactus", "writeus", "sayhello", "getintouch", "hellothere",
-    "talktous", "askus", "hellochina", "helloindia",
-    "indonesia", "philippines", "vietnam", "thailand", "malaysia", "singapore",
-    "china", "japan", "australia", "europe", "africa", "americas", "apac",
-    "emea", "latam", "usa", "uk", "germany", "france", "brazil", "mexico",
-}
-_GENERIC_COMPOUND_MODIFIERS = {"us", "uk", "eu", "apac", "emea", "team", "desk", "info", "dev"}
-_RECRUITING_GENERIC_LOCALS = {
-    "hr", "careers", "career", "jobs", "job", "talent", "people", "hiring",
-    "recruitment", "recruiting", "join", "joinus", "apply", "founders", "founder",
-    "karriere", "bewerbung", "bewerbungen", "personal",
-}
-_CONTACT_POINT_SKIP_TYPES = (
-    "privacy", "legal", "security", "accessibility", "billing", "support",
-    "sales", "press", "investor", "abuse", "compliance",
-)
-
-_FOUNDER_RE = re.compile(
-    r"\b(?:co[\s\-]?founder|founder|founding\s+partner|managing\s+partner|"
-    r"mitgr[uü]nder(?:in)?|gr[uü]nder(?:in)?)\b",
-    re.I,
-)
-_EXEC_RE = re.compile(
-    r"\b(?:chief\s+executive|ceo|managing\s+director|president|"
-    r"gesch[aä]ftsf[uü]hrer(?:in)?|vorstand)\b",
-    re.I,
-)
-_RECRUITER_RE = re.compile(
-    r"\b(?:talent\s+acquisition|recruiter|recruiting|recruitment|head\s+of\s+talent|"
-    r"talent\s+lead|sourcer|staffing|talent\s+partner|personalreferent(?:in)?)\b",
-    re.I,
-)
-_HR_RE = re.compile(
-    r"\b(?:hr\s+manager|head\s+of\s+hr|head\s+of\s+people|people\s+(?:ops|operations|and\s+culture|"
-    r"partner|lead)|human\s+resources|hrbp|chief\s+people\s+officer|hr\s+lead|"
-    r"hr\s+executive|hr\s+generalist|hr\s+director|hr\s+business\s+partner|"
-    r"personalleiter(?:in)?)\b",
-    re.I,
-)
-_DEPT_HEAD_RE = re.compile(
-    r"\b(?:head\s+of|vice\s+president|\bvp\b|director\s+of|engineering\s+manager|\bcto\b|\bcoo\b)\b",
-    re.I,
-)
-_EXCLUDED_ROLE_RE = re.compile(
-    r"\b(?:former|ex[\-\s]|retired|late|investor|advisor|advisory|board\s+observer|"
-    r"mentor|testimonial|customer|client|venture\s+capitalist|vc|invests?\s+in|"
-    r"portfolio\s+founder|speaker|panelist|keynote|author\s+of|featured\s+in|"
-    r"recruitment\s+process)\b",
-    re.I,
-)
 _SENTENCE_TITLE_VERB_RE = re.compile(
     r"\b(?:honored|honoured|named|appointed|announced|wins?|won|speaks?|speaking|"
     r"featured|interviewed|quoted|invests?|raised|launches?|launched|joins?|joined|"
@@ -416,51 +238,6 @@ _CARD_FOOTER_REJECT_RE = re.compile(
 )
 _ORG_TYPE_KEYWORDS = ("organization", "business", "corporation", "ngo")
 
-_NORM_BOILERPLATE_LOCALS = {re.sub(r"[._+\-]", "", x) for x in _BOILERPLATE_LOCALS}
-
-CSV_FIELDS = [
-    "domain", "company_name", "company_website", "jobs_30d", "employee_count",
-    "headcount_source", "size_bucket", "target_role", "primary_name", "primary_title",
-    "primary_email", "primary_email_type", "primary_email_verified",
-    "primary_linkedin_url", "company_linkedin_url", "mx_valid",
-    "source_provider", "confidence", "alt_contacts_count", "alt_contacts_json",
-    "notes", "last_error",
-]
-
-FOUNDER_TITLES = [
-    "Founder", "Co-Founder", "Chief Executive Officer", "CEO", "Managing Director",
-]
-RECRUITER_FIRST_TITLES = [
-    "Talent Acquisition Manager", "Talent Acquisition", "Technical Recruiter",
-    "Recruiter", "Head of Talent", "HR Manager", "Head of People", "Human Resources",
-]
-
-
-def _host_without_www(host):
-    return (host or "").strip().lower().rstrip(".").removeprefix("www.")
-
-
-def _brand_label(host):
-    h = _host_without_www(host)
-    if not h:
-        return ""
-    parts = h.split(".")
-    if len(parts) >= 3 and parts[-2] in _SECOND_LEVEL_TLDS and len(parts[-1]) == 2:
-        return parts[-3]
-    if len(parts) >= 2:
-        return parts[-2]
-    return parts[0]
-
-
-def _parent_domain(domain):
-    parts = _host_without_www(domain).split(".")
-    if len(parts) < 3:
-        return None
-    if len(parts) == 3 and parts[-2] in _SECOND_LEVEL_TLDS and len(parts[-1]) == 2:
-        return None
-    return ".".join(parts[1:])
-
-
 def _company_brand_tokens(company_name="", domain=""):
     tokens = set()
     bl = re.sub(r"[^a-z0-9]", "", _brand_label(domain).lower())
@@ -470,16 +247,6 @@ def _company_brand_tokens(company_name="", domain=""):
         if len(w) >= 3 and w not in _OWN_TOKEN_STOPWORDS:
             tokens.add(w)
     return tokens
-
-
-def _matches_company_email_domain(email_domain, comp_domain):
-    if not comp_domain:
-        return True
-    if _is_same_or_subdomain(email_domain, comp_domain):
-        return True
-    eb = _brand_label(email_domain)
-    cb = _brand_label(comp_domain)
-    return bool(eb and cb and len(cb) >= 4 and eb == cb)
 
 
 def _clean_title(raw_title):
@@ -569,12 +336,6 @@ def _is_foreign_company_title(title, company_name="", domain=""):
     return False
 
 
-def _is_same_or_subdomain(host, domain):
-    h = _host_without_www(host)
-    d = _host_without_www(domain)
-    return bool(h and d and (h == d or h.endswith("." + d)))
-
-
 def _is_public_ip(ip_obj):
     mapped = getattr(ip_obj, "ipv4_mapped", None)
     if mapped is not None:
@@ -585,15 +346,17 @@ def _is_public_ip(ip_obj):
 def is_safe_public_url(url, resolve_dns=True, cache=None):
     """Reject non-http(s) schemes, credentials, local hostnames, and non-global IPs."""
     raw = str(url or "").strip()
-    if not raw:
+    if not raw or "\\" in raw or any(ch.isspace() for ch in raw):
         return False
     try:
         parsed = urlparse(raw)
-    except Exception:
+        if parsed.port not in (None, 80, 443):
+            return False
+    except ValueError:
         return False
     if parsed.scheme.lower() not in {"http", "https"}:
         return False
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None:
         return False
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
@@ -681,13 +444,18 @@ def _safe_get(
     max_redirects=MAX_REDIRECTS,
     safe_hosts=None,
     allow_plain_text=False,
-    robot_parser=None,
-    robot_origin=None,
     robot_cache=None,
+    deadline=None,
+    domain=None,
 ):
     """GET a public http(s) URL with SSRF checks on every redirect hop and bounded byte reads."""
     current = url
     for hop in range(max_redirects + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            return None, None
+        if domain and (not is_safe_public_url(current, resolve_dns=False)
+                       or not _is_same_or_subdomain(urlparse(current).hostname, domain)):
+            return None, None
         if not is_safe_public_url(current, resolve_dns=True, cache=safe_hosts):
             return None, None
         parsed = urlparse(current)
@@ -695,13 +463,15 @@ def _safe_get(
         if robot_cache is not None:
             rp = robot_cache.get(origin)
             if rp is None:
-                rp = _load_robots(origin, session, safe_hosts=safe_hosts)
+                rp = _load_robots(origin, session, safe_hosts=safe_hosts, deadline=deadline, domain=domain)
                 robot_cache[origin] = rp
             if not rp.can_fetch(USER_AGENT, current):
                 return None, None
-        elif robot_parser is not None and robot_origin == origin:
-            if not robot_parser.can_fetch(USER_AGENT, current):
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.1:
                 return None, None
+            timeout = tuple(min(t, remaining) for t in timeout)
         resp = None
         try:
             resp = session.get(
@@ -717,6 +487,8 @@ def _safe_get(
                     return None, None
                 current = urljoin(current, loc)
                 continue
+            if allow_plain_text and resp.status_code in {404, 410}:
+                return current, ""
             if resp.status_code != 200:
                 return None, None
             ctype = ((resp.headers or {}).get("Content-Type") or "").lower()
@@ -729,6 +501,8 @@ def _safe_get(
             chunks = []
             size = 0
             for chunk in resp.iter_content(chunk_size=16384):
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None, None
                 if not chunk:
                     continue
                 chunks.append(chunk)
@@ -748,236 +522,29 @@ def _safe_get(
     return None, None
 
 
-def _clean_email(raw):
-    email = unquote(str(raw or "")).strip().strip(".,;:()[]<>\"'").lower()
-    if email.startswith("mailto:"):
-        email = email[7:].split("?", 1)[0].strip()
-    if "@" not in email or email.count("@") != 1:
-        return ""
-    local, dom = email.split("@", 1)
-    if not local or not dom or "." not in dom:
-        return ""
-    if any(ch.isspace() for ch in email):
-        return ""
-    if any(dom.endswith(ext) for ext in _INVALID_EMAIL_TLDS):
-        return ""
-    if dom in _PLACEHOLDER_DOMAINS or dom.endswith(".example.com"):
-        return ""
-    if re.match(r"^(?:no[\-_]?reply|do[\-_]?not[\-_]?reply)", local):
-        return ""
-    return email
-
-
-def _deobfuscate_line(text):
-    """Replace obfuscated email tokens like 'name [at] domain [dot] com' inline."""
-    if not text:
-        return ""
-
-    def _rebuild(match):
-        local = match.group(1).strip(" .")
-        dom_raw = match.group(2)
-        dom = re.sub(rf"\s*{_OBFUSCATED_DOT_BRACKET}\s*", ".", dom_raw)
-        dom = re.sub(r"\s+(?:dot|punkt)\s+", ".", dom, flags=re.I)
-        dom = re.sub(r"\s*\.\s*", ".", dom).strip(" .")
-        candidate = f"{local}@{dom}"
-        return candidate if _clean_email(candidate) else match.group(0)
-
-    out = _OBFUSCATED_EMAIL_RE.sub(_rebuild, text)
-    out = _OBFUSCATED_PLAIN_WORD_RE.sub(_rebuild, out)
-    return out
-
-
-def is_boilerplate_email(email):
-    cleaned = _clean_email(email)
-    if not cleaned:
-        return True
-    local = cleaned.split("@", 1)[0]
-    norm = re.sub(r"[._+\-]", "", local)
-    if local in _BOILERPLATE_LOCALS or norm in _NORM_BOILERPLATE_LOCALS:
-        return True
-    if any(sub in norm for sub in _BOILERPLATE_SUBSTRINGS):
-        return True
-    tokens = [p for p in re.split(r"[._+\-]", local) if p]
-    return any(tok in _BOILERPLATE_KEYWORDS for tok in tokens)
-
-
-def is_generic_email(email):
-    cleaned = _clean_email(email)
-    if not cleaned:
-        return True
-    local = cleaned.split("@", 1)[0]
-    parts = [p for p in re.split(r"[._+\-]", local) if p]
-    if local in _GENERIC_LOCALS or (len(parts) == 1 and parts[0] in _GENERIC_LOCALS):
-        return True
-    if parts and all(p in _GENERIC_LOCALS or p in _GENERIC_COMPOUND_MODIFIERS for p in parts):
-        return True
-    return False
-
-
-def _clean_linkedin(url):
-    u = (url or "").strip().rstrip(").,;:\"'")
-    if not u.startswith(("http://", "https://")):
-        return ""
-    parsed = urlparse(u)
-    host = (parsed.hostname or "").lower()
-    if host != "linkedin.com" and not host.endswith(".linkedin.com"):
-        return ""
-    path = parsed.path.rstrip("/")
-    parts = [p for p in path.split("/") if p]
-    if len(parts) < 2 or parts[0] not in {"in", "company"}:
-        return ""
-    slug = parts[1]
-    if slug.lower() in {"example", "linkedin", "your-profile", "company"}:
-        return ""
-    return f"https://www.linkedin.com/{parts[0]}/{slug}"
-
-
-def _looks_like_person_name(raw_name, brand_tokens=()):
-    name = re.sub(r"\s+", " ", str(raw_name or "")).strip(" .,;:|—–-")
-    if not (5 <= len(name) <= 50):
-        return False
-    tokens = name.split(" ")
-    if not (2 <= len(tokens) <= 4):
-        return False
-    if role_category(name) != "other":
-        return False
-    brand_set = {b.lower() for b in brand_tokens if len(b) >= 4}
-    for idx, tok in enumerate(tokens):
-        low = tok.lower().rstrip(".")
-        if low in _NON_NAME_WORDS:
-            return False
-        if brand_set and low in brand_set:
-            return False
-        if idx > 0 and idx < len(tokens) - 1 and (low in _MIDDLE_PARTICLES or re.fullmatch(r"[A-Z]\.", tok)):
-            continue
-        if not _PERSON_TOKEN_RE.match(tok):
-            return False
-    return True
-
-
-def _html_to_text_and_links(raw):
-    if not raw:
-        return "", [], []
-    if "<" in raw and ">" in raw:
-        soup = BeautifulSoup(raw, "html.parser")
-        mailtos = []
-        linkedins = []
-        for a in soup.find_all("a", href=True):
-            href = str(a["href"]).strip()
-            if href.lower().startswith("mailto:"):
-                addr = href[7:].split("?", 1)[0]
-                mailtos.append(addr)
-            elif "linkedin.com/" in href.lower():
-                linkedins.append(href)
-        for tag in soup(["script", "style", "noscript", "template"]):
-            tag.decompose()
-        return soup.get_text("\n", strip=True), mailtos, linkedins
-    return str(raw), [], []
-
-
-def extract_jd_contacts(raw_description, comp_domain=""):
-    """Extract non-boilerplate plain/obfuscated emails, LinkedIn URLs, and hiring clues."""
-    text, mailtos, href_linkedins = _html_to_text_and_links(raw_description)
-    if not text and not mailtos and not href_linkedins:
-        return None
-
-    clean_lines = [_deobfuscate_line(ln.strip()) for ln in text.splitlines() if ln.strip()]
-    safe_emails = []
-    seen_safe = set()
-    boilerplate_only = set()
-
-    for ln in clean_lines:
-        segments = re.split(r"(?<=[.!?])\s+", ln) if len(ln) > 240 else [ln]
-        for seg in segments:
-            is_boiler = bool(_BOILERPLATE_LINE_RE.search(seg))
-            for raw in _EMAIL_RE.findall(seg):
-                em = _clean_email(raw)
-                if not em or is_boilerplate_email(em):
-                    continue
-                if is_boiler:
-                    boilerplate_only.add(em)
-                elif em not in seen_safe:
-                    seen_safe.add(em)
-                    safe_emails.append(em)
-
-    for raw in mailtos:
-        em = _clean_email(raw)
-        if not em or is_boilerplate_email(em) or em in seen_safe:
-            continue
-        if em not in boilerplate_only:
-            seen_safe.add(em)
-            safe_emails.append(em)
-
-    linkedin_in = []
-    seen_li = set()
-    for candidate in href_linkedins + _LINKEDIN_IN_RE.findall(text):
-        li = _clean_linkedin(candidate)
-        if li and "/in/" in li and li not in seen_li:
-            seen_li.add(li)
-            linkedin_in.append(li)
-
-    hiring_clue = None
-    for ln in clean_lines:
-        if _HIRING_CLUE_RE.search(ln) and not _BOILERPLATE_LINE_RE.search(ln):
-            hiring_clue = ln[:240]
-            break
-
-    def _email_rank(em):
-        dom = em.split("@", 1)[1]
-        matches_company = bool(comp_domain and _is_same_or_subdomain(dom, comp_domain))
-        personal = not is_generic_email(em)
-        recruiting_generic = em.split("@", 1)[0] in _RECRUITING_GENERIC_LOCALS
-        not_freemail = dom not in _FREEMAIL_DOMAINS
-        return (personal, matches_company, recruiting_generic, not_freemail)
-
-    best_email = max(safe_emails, key=_email_rank) if safe_emails else None
-    contact_name = None
-    if best_email:
-        for ln in clean_lines:
-            if best_email in ln.lower():
-                m = _NAME_BEFORE_EMAIL_RE.search(ln)
-                if m and _looks_like_person_name(m.group(1)):
-                    contact_name = m.group(1).strip()
-                break
-
-    best_li = linkedin_in[0] if linkedin_in else None
-    if not best_email and not best_li and not hiring_clue:
-        return None
-    return {
-        "contact_name": contact_name,
-        "contact_email": best_email,
-        "contact_linkedin_url": best_li,
-        "hiring_clue": hiring_clue,
-        "emails": safe_emails[:10],
-        "linkedin_urls": linkedin_in[:10],
-    }
-
-
 def _parse_int_count(raw):
-    if raw is None or isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        n = int(round(raw))
-        return n if 1 <= n <= 5_000_000 else None
+    """A range may stand for its midpoint only if both ends target the same role."""
+    if isinstance(raw, float) and raw.is_integer():
+        raw = int(raw)
     text = str(raw).replace(",", "").strip()
-    m_range = re.search(r"(\d{1,6})\s*[-–]\s*(\d{1,6})", text)
-    if m_range:
-        lo, hi = int(m_range.group(1)), int(m_range.group(2))
-        if 1 <= lo < hi <= max(lo * 4, lo + 100):
-            return int(round((lo + hi) / 2))
+    match = re.fullmatch(r"(\d{1,7})(?:\s*(?:[-–—]|to)\s*(\d{1,7})|(\+))?", text, re.I)
+    if not match:
         return None
-    m = re.search(r"\d{1,6}", text)
-    if not m:
+    lo, hi = int(match[1]), int(match[2] or match[1])
+    if not 1 <= lo <= hi <= 5_000_000 or (lo < 30 <= hi) or (lo < 30 and match[3]):
         return None
-    n = int(m.group(0))
-    return n if 1 <= n <= 5_000_000 else None
+    return round((lo + hi) / 2)
 
 
 def extract_headcount_from_text(text):
     """Extract high-precision explicit company headcount from visible text or meta descriptions."""
     if not text:
         return None
-    norm = text.replace("\u00a0", " ")
+    norm = re.sub(
+        r"\b[\d,]+\s*(?:[-–—]|to)\s*[\d,]+\b",
+        lambda m: str(_parse_int_count(m[0]) or "unspecified"),
+        text.replace("\u00a0", " "), flags=re.I,
+    )
     for pat in _HEADCOUNT_PATTERNS:
         for m in pat.finditer(norm):
             prev_ctx = norm[max(0, m.start() - 45) : m.start()]
@@ -986,15 +553,11 @@ def extract_headcount_from_text(text):
             next_ctx = norm[m.end() : m.end() + 35]
             if _HEADCOUNT_NEXT_REJECT_RE.search(next_ctx):
                 continue
-            raw_lo = int(m.group(1).replace(",", ""))
-            if m.lastindex and m.lastindex >= 2 and m.group(2):
-                raw_hi = int(m.group(2).replace(",", ""))
-                if not (2 <= raw_lo < raw_hi <= max(raw_lo * 4, raw_lo + 100)):
-                    continue
-                val = int(round((raw_lo + raw_hi) / 2))
-            else:
-                val = raw_lo
-            if 2 <= val <= 500_000:
+            val = int(m[1].replace(",", ""))
+            if val < 30 and (re.search(r"(?:over|more than|at least)\s*$", norm[max(0, m.start(1)-16):m.start(1)], re.I)
+                             or norm[m.end(1):].lstrip().startswith("+")):
+                continue
+            if 1 <= val <= 5_000_000:
                 return val
     return None
 
@@ -1030,7 +593,7 @@ def _extract_person_from_jsonld(item, default_title=None, company_name="", domai
         return None
     if not isinstance(item, dict):
         return None
-    name = (item.get("name") or "").strip()
+    name = str(item.get("name") or "").strip()
     if not _looks_like_person_name(name, brand_tokens=brand_tokens):
         return None
     raw_title = item.get("jobTitle") or default_title or ""
@@ -1039,6 +602,8 @@ def _extract_person_from_jsonld(item, default_title=None, company_name="", domai
     title = _clean_title(raw_title)
     if not title or _is_foreign_company_title(title, company_name=company_name, domain=domain):
         return None
+    if default_title == "Founder" and role_category(title) != "founder":
+        title = "Founder & " + title
     if role_category(title) == "other":
         return None
     email = _clean_email(item.get("email"))
@@ -1094,21 +659,24 @@ def parse_jsonld_and_meta(html, company_name="", domain=""):
         seen_emails.add(em)
         out["emails"].append(em)
 
-    def _walk(node, depth=0, is_sub_org=False):
+    def _walk(node, depth=0):
         if depth > 5:
             return
         if isinstance(node, list):
             for el in node:
-                _walk(el, depth + 1, is_sub_org=is_sub_org)
+                _walk(el, depth + 1)
             return
         if not isinstance(node, dict):
             return
         if "@graph" in node:
-            _walk(node["@graph"], depth + 1, is_sub_org=is_sub_org)
+            _walk(node["@graph"], depth + 1)
 
         raw_type = node.get("@type")
         if _is_org_type(raw_type):
-            if out["employee_count"] is None and not is_sub_org and "numberOfEmployees" in node:
+            site = str(node.get("url") or "")
+            if domain and site.startswith(("http://", "https://")) and not _is_same_or_subdomain(company_domain(site), domain):
+                return
+            if out["employee_count"] is None and "numberOfEmployees" in node:
                 ne = node["numberOfEmployees"]
                 if isinstance(ne, dict):
                     if ne.get("value") is not None:
@@ -1116,8 +684,8 @@ def parse_jsonld_and_meta(html, company_name="", domain=""):
                     elif ne.get("minValue") is not None and ne.get("maxValue") is not None:
                         lo = _parse_int_count(ne.get("minValue"))
                         hi = _parse_int_count(ne.get("maxValue"))
-                        if lo and hi and lo <= hi <= max(lo * 4, lo + 100):
-                            out["employee_count"] = int(round((lo + hi) / 2))
+                        if lo and hi:
+                            out["employee_count"] = _parse_int_count(f"{lo}-{hi}")
                 else:
                     out["employee_count"] = _parse_int_count(ne)
 
@@ -1169,9 +737,6 @@ def parse_jsonld_and_meta(html, company_name="", domain=""):
                     if person:
                         out["people"].append(person)
 
-            for sub_key in ("subOrganization", "department"):
-                if node.get(sub_key):
-                    _walk(node[sub_key], depth + 1, is_sub_org=True)
         elif _is_person_type(raw_type):
             person = _extract_person_from_jsonld(node, company_name=company_name, domain=domain)
             if person:
@@ -1367,8 +932,10 @@ def discover_site_pages(homepage_html, root_url, domain, max_pages=MAX_PAGES_PER
             raw_href = str(a["href"]).strip()
             if not raw_href or raw_href.startswith(("#", "mailto:", "tel:", "javascript:")):
                 continue
-            abs_url = urljoin(root_url, raw_href)
-            p = urlparse(abs_url)
+            try:
+                p = urlparse(urljoin(root_url, raw_href))
+            except ValueError:
+                continue
             if p.scheme.lower() not in {"http", "https"}:
                 continue
             if not (_is_same_or_subdomain(p.hostname, domain) or _is_same_or_subdomain(p.hostname, root_host)):
@@ -1408,454 +975,6 @@ def discover_site_pages(homepage_html, root_url, domain, max_pages=MAX_PAGES_PER
             seen.add(key)
             ordered.append(urljoin(root_url, path))
     return ordered[: max_pages - 1]
-
-
-def classify_size(employee_count):
-    """Return (size_bucket, target_role, is_fuzzy)."""
-    if employee_count is None:
-        return "unknown", "unknown", False
-    try:
-        n = int(employee_count)
-    except (TypeError, ValueError):
-        return "unknown", "unknown", False
-    if n <= 0:
-        return "unknown", "unknown", False
-    is_fuzzy = FUZZY_MIN_EMPLOYEES <= n <= FUZZY_MAX_EMPLOYEES
-    if n < 30:
-        return "startup_lt30", "founder", is_fuzzy
-    if n <= 300:
-        return "mid_30_300", "hiring_manager_or_ta", is_fuzzy
-    return "enterprise_gt300", "hiring_manager_or_ta", False
-
-
-def role_category(title):
-    t = title or ""
-    if _FOUNDER_RE.search(t):
-        return "founder"
-    if _RECRUITER_RE.search(t):
-        return "recruiter"
-    if _HR_RE.search(t):
-        return "hr"
-    if _EXEC_RE.search(t):
-        return "exec"
-    if _DEPT_HEAD_RE.search(t):
-        return "dept_head"
-    return "other"
-
-
-def _candidate_score(cand, target_role, departments=(), prefer_actionable=False):
-    em = cand.get("email") or ""
-    li = cand.get("linkedin_url") or ""
-    title = cand.get("title") or ""
-    if cand.get("is_generic_inbox") or (not cand.get("name") and em and is_generic_email(em)):
-        local = em.split("@", 1)[0] if "@" in em else ""
-        base = 24 if local in _RECRUITING_GENERIC_LOCALS else 16
-        status = cand.get("email_status") or ""
-        if status == "verified":
-            return base + 10
-        if status == "invalid":
-            return base - 50
-        return base + 5
-
-    # Unnamed direct personal email discovered on company site (e.g., first.last@company.com).
-    if not cand.get("name") and em and not is_generic_email(em) and cand.get("source_kind") != "jd":
-        status = cand.get("email_status") or ""
-        base = 62
-        if status == "verified":
-            return base + 25
-        if status == "invalid":
-            return base - 50
-        return base + 15
-
-    cat = role_category(title)
-    if cand.get("source_kind") == "jd" and cat == "other":
-        base = {"founder": 65, "hiring_manager_or_ta": 78}.get(target_role, 72)
-    elif target_role == "founder":
-        base_map = {"founder": 100, "exec": 85, "recruiter": 45, "hr": 40, "dept_head": 35, "other": 10}
-        base = base_map[cat]
-    elif target_role == "hiring_manager_or_ta":
-        # Recruiter first per product rule, then HR, then department head.
-        base_map = {"recruiter": 100, "hr": 82, "dept_head": 58, "exec": 30, "founder": 25, "other": 10}
-        base = base_map[cat]
-    else:
-        base_map = {"founder": 85, "recruiter": 80, "hr": 72, "exec": 65, "dept_head": 50, "other": 10}
-        base = base_map[cat]
-
-    score = base
-    title_low = title.lower()
-    if cat == "dept_head" and departments:
-        for dept in departments:
-            words = [w for w in re.split(r"[^a-z0-9]+", (dept or "").lower()) if len(w) >= 4]
-            if any(w in title_low for w in words):
-                score += 15
-                break
-    if em:
-        status = cand.get("email_status") or ""
-        if status == "verified":
-            score += 20
-        elif status == "invalid":
-            score -= 50
-        else:
-            score += 10
-        if not is_generic_email(em):
-            score += 5
-    elif li:
-        score += 8
-    elif prefer_actionable:
-        # Keep name-only (confidence=none) records ranked among themselves, below actionable leads.
-        score = max(1, base // 10)
-    if cand.get("jd_count", 0) > 1:
-        score += min(cand["jd_count"], 5)
-    return score
-
-
-def normalize_email_status(raw_status, email, mx_valid):
-    if not email:
-        return "unknown"
-    s = (raw_status or "").strip().lower()
-    if s in {"verified", "valid"}:
-        return "verified"
-    if s in {"invalid", "bounced", "undeliverable"} or mx_valid is False:
-        return "invalid"
-    if mx_valid is True:
-        return "mx_valid"
-    return "unverified"
-
-
-def _email_type(email, title, source_kind="provider", name=None):
-    if not email:
-        return "none"
-    if is_generic_email(email) or (not name and (title or "") == "Company inbox"):
-        return "general_inbox"
-    if source_kind == "jd":
-        return "hiring_manager_jd"
-    cat = role_category(title)
-    if cat in {"founder", "exec"}:
-        return "founder_or_exec"
-    if cat in {"recruiter", "hr"}:
-        return "recruiting_hr"
-    return "direct_named"
-
-
-def _compute_confidence(email_type, verified_status, linkedin_url):
-    if email_type in {"founder_or_exec", "recruiting_hr", "direct_named", "hiring_manager_jd"}:
-        if verified_status == "verified":
-            return "high"
-        if verified_status == "mx_valid":
-            return "medium"
-        if verified_status == "unverified":
-            return "low"
-        return "none"
-    if email_type == "general_inbox":
-        return "low" if verified_status in {"verified", "mx_valid"} else "none"
-    if linkedin_url:
-        return "low"
-    return "none"
-
-
-def build_jd_consensus_candidates(jd_rows):
-    """Aggregate extracted JD contacts per domain into jd_consensus candidate records."""
-    by_dom_email = defaultdict(dict)
-    by_dom_li = defaultdict(dict)
-
-    for row in jd_rows:
-        dom = (row.get("domain") or "").strip().lower()
-        if not dom:
-            continue
-        clue = row.get("hiring_clue") or ""
-        name = row.get("contact_name") if _looks_like_person_name(row.get("contact_name")) else None
-        best_li = _clean_linkedin(row.get("contact_linkedin_url")) or None
-
-        for em_raw in (row.get("emails") or ([row["contact_email"]] if row.get("contact_email") else [])):
-            em = _clean_email(em_raw)
-            if not em or is_boilerplate_email(em):
-                continue
-            entry = by_dom_email[dom].setdefault(
-                em,
-                {
-                    "count": 0,
-                    "name": None,
-                    "linkedin_url": None,
-                    "clue": "",
-                    "matches_domain": _is_same_or_subdomain(em.split("@", 1)[1], dom),
-                    "generic": is_generic_email(em),
-                },
-            )
-            entry["count"] += 1
-            if em == row.get("contact_email"):
-                if name and not entry["name"]:
-                    entry["name"] = name
-                if best_li and not entry["linkedin_url"]:
-                    entry["linkedin_url"] = best_li
-            if clue and not entry["clue"]:
-                entry["clue"] = clue
-
-        for li_raw in (row.get("linkedin_urls") or ([best_li] if best_li else [])):
-            li = _clean_linkedin(li_raw)
-            if not li or "/in/" not in li:
-                continue
-            entry = by_dom_li[dom].setdefault(li, {"count": 0, "name": None, "clue": ""})
-            entry["count"] += 1
-            if li == best_li and name and not entry["name"]:
-                entry["name"] = name
-            if clue and not entry["clue"]:
-                entry["clue"] = clue
-
-    out = {}
-    all_doms = set(by_dom_email) | set(by_dom_li)
-    for dom in all_doms:
-        cands = []
-        used_lis = set()
-        email_items = sorted(
-            by_dom_email.get(dom, {}).items(),
-            key=lambda kv: (
-                not kv[1]["generic"],
-                kv[1]["matches_domain"],
-                kv[1]["count"],
-                bool(kv[1]["name"]),
-                bool(kv[1]["linkedin_url"]),
-            ),
-            reverse=True,
-        )
-        for em, meta in email_items[:5]:
-            if meta["linkedin_url"]:
-                used_lis.add(meta["linkedin_url"])
-            if meta["generic"]:
-                local = em.split("@", 1)[0]
-                title = "Recruiting inbox" if local in _RECRUITING_GENERIC_LOCALS else "Company inbox"
-            else:
-                clue_low = meta["clue"].lower()
-                if "talent acquisition" in clue_low or "recruiter" in clue_low:
-                    title = "Recruiter (JD)"
-                else:
-                    title = "Hiring Contact (JD)"
-            cands.append({
-                "name": meta["name"],
-                "title": title,
-                "email": em,
-                "email_status": "unverified",
-                "linkedin_url": meta["linkedin_url"],
-                "provider": "jd_consensus",
-                "source_kind": "jd",
-                "is_generic_inbox": meta["generic"] and not meta["name"],
-                "jd_count": meta["count"],
-            })
-
-        li_items = sorted(
-            by_dom_li.get(dom, {}).items(),
-            key=lambda kv: (kv[1]["count"], bool(kv[1]["name"])),
-            reverse=True,
-        )
-        for li, meta in li_items[:3]:
-            if li in used_lis:
-                continue
-            cands.append({
-                "name": meta["name"],
-                "title": "Hiring Contact (JD)",
-                "email": None,
-                "email_status": "unknown",
-                "linkedin_url": li,
-                "provider": "jd_consensus",
-                "source_kind": "jd",
-                "jd_count": meta["count"],
-            })
-        if cands:
-            out[dom] = cands
-    return out
-
-
-def select_company_contact(
-    size_bucket,
-    target_role,
-    is_fuzzy,
-    candidates,
-    site_info=None,
-    mx_valid=None,
-    mail_provider=None,
-):
-    """Pick the best primary contact and keep runners-up / alternate bucket contacts."""
-    usable = []
-    for raw in candidates:
-        c = dict(raw)
-        em = _clean_email(c.get("email"))
-        if em and is_boilerplate_email(em):
-            em = ""
-        status = normalize_email_status(c.get("email_status"), em, mx_valid)
-        if status == "invalid":
-            em = ""
-            status = "unknown"
-        c["email"] = em or None
-        c["email_status"] = status
-        c["linkedin_url"] = _clean_linkedin(c.get("linkedin_url")) or None
-        if c.get("name") or c.get("email") or c.get("linkedin_url"):
-            usable.append(c)
-
-    site_info = site_info or {}
-    company_li = _clean_linkedin(site_info.get("company_linkedin_url")) or None
-
-    for person in site_info.get("people") or []:
-        em = _clean_email(person.get("email"))
-        if em and is_boilerplate_email(em):
-            em = ""
-        status = normalize_email_status(person.get("email_status"), em, mx_valid)
-        if status == "invalid":
-            em = ""
-            status = "unknown"
-        li = _clean_linkedin(person.get("linkedin_url")) or None
-        nm = person.get("name")
-        if not (nm or em or li):
-            continue
-        if em and any((c.get("email") or "").lower() == em for c in usable):
-            continue
-        if not em and li and any((c.get("linkedin_url") or "").lower() == li.lower() for c in usable):
-            continue
-        usable.append({
-            "name": nm,
-            "title": person.get("title"),
-            "email": em or None,
-            "email_status": status,
-            "linkedin_url": li,
-            "provider": person.get("provider") or "site_crawl",
-        })
-
-    for em in site_info.get("emails") or []:
-        cleaned = _clean_email(em)
-        if not cleaned or is_boilerplate_email(cleaned):
-            continue
-        if any((c.get("email") or "").lower() == cleaned for c in usable):
-            continue
-        local = cleaned.split("@", 1)[0]
-        generic = is_generic_email(cleaned)
-        if generic:
-            inbox_title = "Recruiting inbox" if local in _RECRUITING_GENERIC_LOCALS else "Company inbox"
-        else:
-            inbox_title = "Direct contact (site)"
-        usable.append({
-            "name": None,
-            "title": inbox_title,
-            "email": cleaned,
-            "email_status": normalize_email_status("", cleaned, mx_valid),
-            "linkedin_url": None,
-            "provider": "site_crawl",
-            "is_generic_inbox": generic,
-        })
-
-    departments = site_info.get("departments") or ()
-    ranked = sorted(
-        usable,
-        key=lambda c: _candidate_score(c, target_role, departments, prefer_actionable=True),
-        reverse=True,
-    )
-
-    notes = []
-    if mail_provider:
-        notes.append(f"mx:{mail_provider}")
-    if site_info.get("wikidata_qid"):
-        notes.append(f"wikidata:{site_info['wikidata_qid']}")
-
-    if not ranked:
-        if site_info.get("spa_likely"):
-            notes.append("site_spa")
-        notes.append("No contact found across available sources.")
-        return {
-            "primary_name": None,
-            "primary_title": None,
-            "primary_email": None,
-            "primary_email_type": "none",
-            "primary_email_verified": "unknown",
-            "primary_linkedin_url": None,
-            "company_linkedin_url": company_li,
-            "alt_contacts": [],
-            "source_provider": None,
-            "confidence": "none",
-            "notes": " ".join(notes),
-        }
-
-    primary = ranked[0]
-    alts = []
-    seen_keys = {
-        (
-            (primary.get("name") or "").lower(),
-            (primary.get("email") or "").lower(),
-            (primary.get("linkedin_url") or "").lower(),
-        )
-    }
-    primary_cat = role_category(primary.get("title", ""))
-
-    # In fuzzy 20-45 or unknown size cases, keep the top contact from the opposite bucket first.
-    if is_fuzzy or target_role == "unknown":
-        opposite = {"recruiter", "hr"} if primary_cat in {"founder", "exec"} else {"founder", "exec"}
-        for c in ranked[1:]:
-            if role_category(c.get("title", "")) in opposite:
-                key = (
-                    (c.get("name") or "").lower(),
-                    (c.get("email") or "").lower(),
-                    (c.get("linkedin_url") or "").lower(),
-                )
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    alts.append(c)
-                    break
-
-    for c in ranked[1:]:
-        if len(alts) >= 5:
-            break
-        key = (
-            (c.get("name") or "").lower(),
-            (c.get("email") or "").lower(),
-            (c.get("linkedin_url") or "").lower(),
-        )
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        alts.append(c)
-
-    em_type = _email_type(
-        primary.get("email"),
-        primary.get("title"),
-        source_kind=primary.get("source_kind", "provider"),
-        name=primary.get("name"),
-    )
-    verified = primary.get("email_status") or "unknown"
-    conf = _compute_confidence(em_type, verified, primary.get("linkedin_url"))
-
-    if primary.get("provider") == "jd_consensus" and primary.get("jd_count"):
-        n_jd = primary["jd_count"]
-        notes.append(f"jd_consensus ({n_jd} JD{'s' if n_jd != 1 else ''})")
-    if is_fuzzy:
-        notes.append("Fuzzy headcount (20-45): kept alternate role in alt_contacts.")
-    if not primary.get("email") and primary.get("linkedin_url"):
-        notes.append("linkedin_only: no verified email found yet.")
-    if size_bucket == "unknown":
-        notes.append("headcount_unknown")
-    if site_info.get("spa_likely") and not primary.get("email") and not primary.get("linkedin_url"):
-        notes.append("site_spa")
-
-    compact_alts = [
-        {
-            "name": c.get("name"),
-            "title": c.get("title"),
-            "email": c.get("email"),
-            "email_status": c.get("email_status"),
-            "linkedin_url": c.get("linkedin_url"),
-            "provider": c.get("provider"),
-        }
-        for c in alts
-    ]
-
-    return {
-        "primary_name": primary.get("name"),
-        "primary_title": primary.get("title"),
-        "primary_email": primary.get("email"),
-        "primary_email_type": em_type,
-        "primary_email_verified": verified if primary.get("email") else "unknown",
-        "primary_linkedin_url": primary.get("linkedin_url"),
-        "company_linkedin_url": company_li,
-        "alt_contacts": compact_alts,
-        "source_provider": primary.get("provider"),
-        "confidence": conf,
-        "notes": " ".join(notes) or None,
-    }
 
 
 def detect_mail_provider(mx_hosts):
@@ -1910,17 +1029,9 @@ def _query_mx_once(domain, s):
 
 
 def check_mx_details(domain, session=None):
-    """Return (mx_valid, mail_provider, mx_hosts) via dns.google DoH (with subdomain fallback)."""
-    s = session or requests
+    """Only an MX record for the requested mail host is evidence for that host."""
     try:
-        valid, provider, hosts = _query_mx_once(domain, s)
-        if valid is False:
-            parent = _parent_domain(domain)
-            if parent:
-                p_valid, p_provider, p_hosts = _query_mx_once(parent, s)
-                if p_valid is True:
-                    return p_valid, p_provider, p_hosts
-        return valid, provider, hosts
+        return _query_mx_once(domain, session or requests)
     except Exception:
         return None, None, []
 
@@ -1933,7 +1044,7 @@ def check_mx(domain, session=None):
 _DEFAULT_CHECK_MX = check_mx
 
 
-def _load_robots(base_url, session, safe_hosts=None):
+def _load_robots(base_url, session, safe_hosts=None, deadline=None, domain=None):
     rp = RobotFileParser()
     robots_url = urljoin(base_url, "/robots.txt")
     _, body = _safe_get(
@@ -1943,11 +1054,17 @@ def _load_robots(base_url, session, safe_hosts=None):
         max_bytes=MAX_ROBOTS_BYTES,
         safe_hosts=safe_hosts,
         allow_plain_text=True,
+        deadline=deadline,
+        domain=domain,
     )
     if body:
         rp.parse(body.splitlines())
         return rp
-    rp.allow_all = True
+    # A missing file is allowed. Denials, timeouts and server errors defer the crawl.
+    if body is None:
+        rp.disallow_all = True
+    else:
+        rp.allow_all = True
     return rp
 
 
@@ -2273,6 +1390,7 @@ def crawl_company_site(
     deadline_sec=DEFAULT_CRAWL_DEADLINE_SEC,
 ):
     """Fetch up to 8 public company pages (SSRF-safe, robots.txt-compliant, bounded deadline)."""
+    deadline = time.monotonic() + float(deadline_sec) if deadline_sec and deadline_sec > 0 else None
     s = session or requests.Session()
     base = website if (website or "").startswith(("http://", "https://")) else f"https://{domain}"
     safe_hosts = {}
@@ -2292,7 +1410,6 @@ def crawl_company_site(
     root = f"{parsed.scheme}://{parsed.netloc}"
     robot_cache = {}
     spa_likely = False
-    deadline = None
 
     emails = []
     seen_emails = set()
@@ -2384,6 +1501,7 @@ def crawl_company_site(
         urljoin(root, "/"),
         safe_hosts=safe_hosts,
         robot_cache=robot_cache,
+        deadline=deadline, domain=domain,
     )
     if not home_html and not (parsed.hostname or "").lower().startswith("www."):
         rem = (deadline - time.monotonic()) if deadline is not None else READ_TIMEOUT
@@ -2395,6 +1513,7 @@ def crawl_company_site(
                 timeout=(min(CONNECT_TIMEOUT, rem), min(READ_TIMEOUT, rem)),
                 safe_hosts=safe_hosts,
                 robot_cache=robot_cache,
+                deadline=deadline, domain=domain,
             )
             if w_html:
                 home_url, home_html, root = w_url, w_html, www_root
@@ -2402,15 +1521,13 @@ def crawl_company_site(
         pages_fetched += 1
         spa_likely = _detect_spa(home_html)
         _ingest_page(home_html, home_url or root)
-    deadline = (time.monotonic() + float(deadline_sec)) if deadline_sec and deadline_sec > 0 else None
 
     def _has_sufficient_signals():
-        has_direct = any(not is_generic_email(e) for e in emails) or any(
-            p.get("email") for p in people_by_name.values()
+        # A random employee with a mailbox says nothing about a specific opening.
+        return classify_size(jsonld_headcount or site_text_headcount)[1] == "founder" and any(
+            role_category(p.get("title")) == "founder" and work_email(p.get("email"), domain)
+            for p in people_by_name.values()
         )
-        has_li = bool(jsonld_company_lis or company_lis)
-        has_hc = jsonld_headcount is not None or site_text_headcount is not None
-        return has_direct and has_li and has_hc
 
     discovery_root = home_url or root
     next_urls = discover_site_pages(home_html, discovery_root, domain, max_pages=MAX_PAGES_PER_DOMAIN)
@@ -2431,6 +1548,7 @@ def crawl_company_site(
             timeout=timeout,
             safe_hosts=safe_hosts,
             robot_cache=robot_cache,
+            deadline=deadline, domain=domain,
         )
         if not page_html:
             continue
@@ -2485,6 +1603,7 @@ class CreditTracker:
         self.used = {k: 0.0 for k in self.limits}
         self.last_status = {}
         self.run_spend = defaultdict(float)
+        self.available = True
 
     def load(self):
         if self.dry_run or self.db is None:
@@ -2502,41 +1621,64 @@ class CreditTracker:
                 if row.get("last_status"):
                     self.last_status[prov] = row["last_status"]
         except Exception as exc:
-            print(f"::warning::Could not load enrichment_api_usage ({type(exc).__name__})")
+            self.available = False
+            self.last_status["ledger"] = "load_failed"
+            print(f"::warning::Paid discovery paused. Could not load enrichment_api_usage ({type(exc).__name__})")
 
     def remaining(self, provider):
         return max(0.0, self.limits.get(provider, 0.0) - self.used.get(provider, 0.0))
 
     def can_spend(self, provider, cost=1.0):
-        return self.used.get(provider, 0.0) + cost <= self.limits.get(provider, 0.0)
+        return self.available and 0 < cost <= self.remaining(provider)
 
-    def _persist(self, provider):
-        if self.dry_run or self.db is None:
-            return
-        try:
-            self.db.table("enrichment_api_usage").upsert(
-                {
-                    "provider": provider,
-                    "month": self.month,
-                    "credits_used": round(self.used.get(provider, 0.0), 2),
-                    "monthly_limit": round(self.limits.get(provider, 0.0), 2),
-                    "last_status": self.last_status.get(provider),
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                },
-                on_conflict="provider,month",
-            ).execute()
-        except Exception as exc:
-            print(f"::warning::Could not persist usage for {provider} ({type(exc).__name__})")
+    def spend(self, provider, cost=1.0, status="reserved"):
+        """Reserve the worst-case charge before a single billable request.
 
-    def spend(self, provider, cost=1.0, status="ok"):
-        self.used[provider] = self.used.get(provider, 0.0) + cost
+        A lost response may have been charged. Never retry the reservation or
+        the paid request, and never reset a shared counter to a local snapshot.
+        """
+        if not self.can_spend(provider, cost):
+            if self.available:
+                self.last_status[provider] = "budget_exhausted"
+            return False
+        total = self.used[provider] + cost
+        if self.db is not None and not self.dry_run:
+            try:
+                receipt = self.db.rpc("reserve_enrichment_credit", {
+                    "p_provider": provider, "p_month": self.month,
+                    "p_limit": self.limits[provider], "p_cost": cost,
+                }).execute().data
+                if receipt is None or float(receipt) < 0:
+                    self.used[provider] = self.limits[provider]
+                    self.last_status[provider] = "budget_exhausted"
+                    return False
+                total = float(receipt)
+                if not cost <= total <= self.limits[provider]:
+                    raise ValueError("Unexpected credit receipt")
+            except Exception as exc:
+                self.available = False
+                self.last_status[provider] = "ledger_error"
+                print(f"::warning::Paid discovery paused. Credit reservation failed ({type(exc).__name__})")
+                return False
+        self.used[provider] = total
         self.run_spend[provider] += cost
         self.last_status[provider] = status
-        self._persist(provider)
+        return True
 
     def record_status(self, provider, status):
         self.last_status[provider] = status
-        self._persist(provider)
+
+    def flush_status(self):
+        if self.dry_run or self.db is None:
+            return
+        for provider, status in self.last_status.items():
+            if self.run_spend.get(provider):
+                try:
+                    self.db.table("enrichment_api_usage").update({
+                        "last_status": status,
+                    }).eq("provider", provider).eq("month", self.month).execute()
+                except Exception as exc:
+                    print(f"::warning::Could not save {provider} status ({type(exc).__name__})")
 
 
 class ApolloProvider:
@@ -2582,120 +1724,126 @@ class ApolloProvider:
             self._disable(f"health_error_{type(exc).__name__}")
             return False
 
-    def enrich(self, domain, target_role, is_fuzzy=False):
-        """Return (employee_count, company_linkedin_url, candidates)."""
+    def _call(self, endpoint, payload, stage, *, paid=True):
+        if self.disabled or (paid and not self.tracker.spend(self.name)):
+            return {}
+        get = endpoint == "organizations/enrich"
+        try:
+            response = _request_with_retry(
+                "get" if get else "post", f"{self.BASE}/{endpoint}",
+                session=self.session, headers=self._headers(), timeout=15,
+                max_retries=0 if paid else 2, allow_redirects=False,
+                **({"params": payload} if get else {"json": payload}),
+            )
+            if response.status_code != 200:
+                if response.status_code in {401, 402, 403, 429}:
+                    self.disabled = True
+                self.tracker.record_status(self.name, f"http_{response.status_code}_{stage}")
+                return {}
+            result = response.json()
+            self.tracker.record_status(self.name, "ok")
+            return result if isinstance(result, dict) else {}
+        except (requests.RequestException, ValueError) as exc:
+            self.tracker.record_status(self.name, f"{stage}_error_{type(exc).__name__}")
+            return {}
+
+    def _reveal(self, domain, *, person_id=None, name=None):
+        payload = {"domain": domain, "reveal_personal_emails": False, "reveal_phone_number": False}
+        if person_id:
+            payload["id"] = person_id
+        elif name:
+            payload["name"] = name
+        else:
+            return None
+        data = self._call("people/match", payload, "match")
+        person = data.get("person") or {}
+        if not person or data.get("match_confidence") in {"none", "low"}:
+            return None
+        if person_id and person.get("id") and person["id"] != person_id:
+            return None
+        if name and (person.get("name") or "").casefold() != name.casefold():
+            return None
+        return self._candidate(person, domain)
+
+    @staticmethod
+    def _candidate(person, domain):
+        # A domain search also includes previous employers. Check current employment.
+        employer = (person.get("organization") or {}).get("primary_domain")
+        if employer and _host_without_www(employer) != domain:
+            return None
+        email = work_email(person.get("email"), domain)
+        if not email or normalize_email_status(person.get("email_status"), email, None) == "invalid":
+            return None
+        return {
+            "name": person.get("name") or " ".join(filter(None, (
+                person.get("first_name"), person.get("last_name"),
+            ))) or None,
+            "title": person.get("title"), "email": email, "email_status": person.get("email_status"),
+            "linkedin_url": person.get("linkedin_url"), "provider": "apollo",
+        }
+
+    def enrich(self, domain, target_role, *, departments=(), manager_names=(), reporting_titles=(),
+               lookup_company=None, is_fuzzy=False):
+        """Use known supervisors first, then at most two role-filtered reveals per domain."""
+        if not self.tracker.can_spend(self.name):
+            self.tracker.record_status(self.name, "budget_exhausted")
+            return None, None, []
         if not self.check_health():
             return None, None, []
-        employee_count = None
-        company_li = None
-        try:
-            org_resp = _request_with_retry(
-                "get",
-                f"{self.BASE}/organizations/enrich",
-                session=self.session,
-                params={"domain": domain},
-                headers=self._headers(),
-                timeout=12,
-            )
-            if org_resp.status_code in (401, 403):
-                self._disable(f"http_{org_resp.status_code}_org")
-                return None, None, []
-            if org_resp.status_code == 200:
-                org = (org_resp.json() or {}).get("organization") or {}
-                employee_count = org.get("estimated_num_employees")
+        employee_count = company_li = None
+        if lookup_company or (lookup_company is None and target_role == "unknown"):
+            org = self._call("organizations/enrich", {"domain": domain}, "org").get("organization") or {}
+            if not org.get("primary_domain") or _host_without_www(org["primary_domain"]) == domain:
+                employee_count = _parse_int_count(org.get("estimated_num_employees"))
                 company_li = org.get("linkedin_url")
-        except Exception:
-            pass
-
-        _, effective_role, fuzzy = classify_size(employee_count)
-        role = effective_role if effective_role != "unknown" else target_role
-        titles = (
-            FOUNDER_TITLES + RECRUITER_FIRST_TITLES[:4]
-            if (fuzzy or is_fuzzy or role == "unknown")
-            else (FOUNDER_TITLES if role == "founder" else RECRUITER_FIRST_TITLES)
-        )
-
-        candidates = []
-        try:
-            srch = _request_with_retry(
-                "post",
-                f"{self.BASE}/mixed_people/api_search",
-                session=self.session,
-                headers=self._headers(),
-                json={
-                    "q_organization_domains_list": [domain],
-                    "person_titles": titles,
-                    "per_page": 10,
-                },
-                timeout=15,
-            )
-            if srch.status_code in (401, 403):
-                self._disable(f"http_{srch.status_code}_search")
-                return employee_count, company_li, []
-            if srch.status_code != 200:
-                self.tracker.record_status(self.name, f"http_{srch.status_code}_search")
-                return employee_count, company_li, []
-            people = (srch.json() or {}).get("people") or []
-        except Exception as exc:
-            self.tracker.record_status(self.name, f"search_error_{type(exc).__name__}")
+        role = classify_size(employee_count)[1] if employee_count else target_role
+        if role == "unknown" or self.disabled or not self.tracker.can_spend(self.name):
             return employee_count, company_li, []
 
-        for p in people:
-            raw_em = p.get("email")
-            candidates.append({
-                "id": p.get("id"),
-                "name": p.get("name") or " ".join(
-                    x for x in (p.get("first_name"), p.get("last_name")) if x
-                ).strip() or None,
-                "title": p.get("title"),
-                "email": raw_em if raw_em and "email_not_unlocked" not in str(raw_em) else None,
-                "email_status": p.get("email_status"),
-                "linkedin_url": p.get("linkedin_url"),
-                "provider": self.name,
-            })
+        results = []
+        attempts = 0
+        if role == "hiring_manager":
+            for name in manager_names[:2]:
+                attempts += 1
+                person = self._reveal(domain, name=name)
+                if person and role_category(person.get("title")) not in {"recruiter", "hr"}:
+                    results.append(person)
+        if attempts >= 2 or results or self.disabled or not self.tracker.can_spend(self.name):
+            return employee_count, company_li, results
 
-        # Reveal email only for the top ranked candidate (1 credit) when missing.
-        candidates.sort(key=lambda c: _candidate_score(c, role), reverse=True)
-        for cand in candidates[:2]:
-            if cand.get("email"):
-                break
-            if not self.tracker.can_spend(self.name, 1.0):
-                self.tracker.record_status(self.name, "budget_exhausted")
-                break
-            payload = {"domain": domain, "reveal_personal_emails": False}
-            if cand.get("id"):
-                payload["id"] = cand["id"]
-            if cand.get("name"):
-                payload["name"] = cand["name"]
-            if cand.get("linkedin_url"):
-                payload["linkedin_url"] = cand["linkedin_url"]
-            try:
-                mresp = _request_with_retry(
-                    "post",
-                    f"{self.BASE}/people/match",
-                    session=self.session,
-                    headers=self._headers(),
-                    json=payload,
-                    timeout=15,
-                )
-                if mresp.status_code in (401, 403):
-                    self._disable(f"http_{mresp.status_code}_match")
-                    break
-                if mresp.status_code == 200:
-                    person = (mresp.json() or {}).get("person") or {}
-                    email = person.get("email")
-                    if email and "email_not_unlocked" not in str(email):
-                        cand["email"] = email
-                        cand["email_status"] = person.get("email_status")
-                        cand["linkedin_url"] = cand.get("linkedin_url") or person.get("linkedin_url")
-                        cand["title"] = cand.get("title") or person.get("title")
-                        cand["name"] = cand.get("name") or person.get("name")
-                        self.tracker.spend(self.name, 1.0, "ok")
-                        break
-            except Exception:
+        titles = search_titles(role, departments, reporting_titles)
+        response = self._call("mixed_people/api_search", {
+            "q_organization_domains_list": [domain], "person_titles": titles,
+            "contact_email_status": ["verified"], "per_page": 50,
+        }, "search", paid=False)
+        candidates = []
+        for person in response.get("people") or []:
+            employer = (person.get("organization") or {}).get("primary_domain")
+            if employer and _host_without_www(employer) != domain:
                 continue
+            if person.get("has_email") is False or not matches_target(person.get("title"), role, departments):
+                continue
+            candidates.append(person)
 
-        return employee_count, company_li, candidates
+        # Try the most relevant job family first. Avoid buying a second address
+        # for a family that the first match already covers.
+        covered = set()
+        for person in sorted(candidates, key=lambda p: provider_rank(p, departments, reporting_titles)):
+            functions = {d for d in departments if department_match(person.get("title"), [d])}
+            if results and (role == "founder" or not functions - covered):
+                continue
+            match = self._candidate(person, domain)
+            if not match:
+                if attempts >= 2 or not self.tracker.can_spend(self.name) or self.disabled:
+                    break
+                if not person.get("id"):
+                    continue
+                attempts += 1
+                match = self._reveal(domain, person_id=person["id"])
+            if match and matches_target(match.get("title"), role, departments):
+                results.append(match)
+                covered.update(functions)
+        return employee_count, company_li, results
 
 
 class HunterProvider:
@@ -2708,88 +1856,61 @@ class HunterProvider:
         self.session = session or requests.Session()
         self.disabled = not bool(self.api_key)
 
-    def enrich(self, domain):
-        """Return list of candidate dicts. Costs 1 credit only when emails are returned."""
-        if self.disabled:
-            return []
-        if not self.tracker.can_spend(self.name, 1.0):
-            self.tracker.record_status(self.name, "budget_exhausted")
-            return []
+    def _lookup(self, endpoint, cost, params):
+        if self.disabled or not self.tracker.spend(self.name, cost):
+            return {}
         try:
-            resp = _request_with_retry(
-                "get",
-                f"{self.BASE}/domain-search",
-                session=self.session,
-                params={"domain": domain, "limit": 10, "api_key": self.api_key},
-                timeout=15,
+            resp = self.session.get(
+                f"{self.BASE}/{endpoint}", params=params, headers={"X-API-KEY": self.api_key},
+                timeout=15, allow_redirects=False,
             )
-            if resp.status_code in (401, 403):
-                self.disabled = True
-                self.tracker.record_status(self.name, f"http_{resp.status_code}")
-                return []
-            if resp.status_code == 429:
-                self.tracker.record_status(self.name, "http_429")
-                return []
             if resp.status_code != 200:
-                self.tracker.record_status(self.name, f"http_{resp.status_code}")
-                return []
+                if resp.status_code in {401, 402, 403, 429}:
+                    self.disabled = True
+                self.tracker.record_status(self.name, f"http_{resp.status_code}_{endpoint}")
+                return {}
             data = (resp.json() or {}).get("data") or {}
-        except Exception as exc:
+            self.tracker.record_status(self.name, "ok" if data else "ok_empty")
+            return data
+        except (requests.RequestException, ValueError) as exc:
             self.tracker.record_status(self.name, f"error_{type(exc).__name__}")
-            return []
+            return {}
 
-        raw_emails = data.get("emails") or []
-        if raw_emails:
-            self.tracker.spend(self.name, 1.0, "ok")
-        else:
-            self.tracker.record_status(self.name, "ok_empty")
-
+    def enrich(self, domain, target_role="unknown", *, departments=()):
+        # Avoid premium filters that charge per address. Ten results cost at most
+        # one domain-search credit using just department and address type.
+        params = {"domain": domain, "limit": 10, "type": "personal"}
+        if target_role == "founder":
+            params["department"] = "executive"
+        elif departments:
+            groups = {"management"}
+            for d in departments:
+                words = set(re.findall(r"[a-z]+", d.lower()))
+                groups.update(words & {"sales", "marketing", "operations", "finance", "it", "legal", "design"})
+                if words & {"engineering", "software", "data"}:
+                    groups.add("it")
+            params["department"] = ",".join(sorted(groups))
+        data = self._lookup("domain-search", 1.0, params)
         out = []
-        for item in raw_emails:
-            name = " ".join(x for x in (item.get("first_name"), item.get("last_name")) if x).strip() or None
-            verif = (item.get("verification") or {}).get("status")
+        for item in data.get("emails") or []:
+            email = work_email(item.get("value"), domain)
+            if not email:
+                continue
             out.append({
-                "name": name,
-                "title": item.get("position"),
-                "email": item.get("value"),
-                "email_status": verif,
-                "linkedin_url": item.get("linkedin"),
-                "provider": self.name,
+                "name": " ".join(filter(None, (item.get("first_name"), item.get("last_name")))) or None,
+                "title": item.get("position"), "email": email,
+                "email_status": (item.get("verification") or {}).get("status"),
+                "linkedin_url": item.get("linkedin"), "provider": self.name,
             })
         return out
 
     def verify_email(self, email):
-        """Verify a single email via Hunter /v2/email-verifier (0.5 credit, budget-gated)."""
-        cleaned = _clean_email(email)
-        if self.disabled or not cleaned:
+        """Use a half credit only for a discovered, non-generic work address."""
+        cleaned = work_email(email, None)
+        if not cleaned:
             return None
-        if not self.tracker.can_spend(self.name, 0.5):
-            self.tracker.record_status(self.name, "budget_exhausted")
-            return None
-        try:
-            resp = _request_with_retry(
-                "get",
-                f"{self.BASE}/email-verifier",
-                session=self.session,
-                params={"email": cleaned, "api_key": self.api_key},
-                timeout=15,
-            )
-            if resp.status_code in (401, 403):
-                self.disabled = True
-                self.tracker.record_status(self.name, f"http_{resp.status_code}_verify")
-                return None
-            if resp.status_code == 429:
-                self.tracker.record_status(self.name, "http_429_verify")
-                return None
-            if resp.status_code != 200:
-                self.tracker.record_status(self.name, f"http_{resp.status_code}_verify")
-                return None
-            status = (((resp.json() or {}).get("data") or {}).get("status") or "").strip().lower()
-        except Exception as exc:
-            self.tracker.record_status(self.name, f"verify_error_{type(exc).__name__}")
-            return None
-        self.tracker.spend(self.name, 0.5, "ok")
-        return status or None
+        data = self._lookup("email-verifier", 0.5, {"email": cleaned})
+        return (data.get("status") or "").strip().lower() or None
 
 
 class SnovProvider:
@@ -2837,87 +1958,95 @@ class SnovProvider:
             self.tracker.record_status(self.name, f"oauth_error_{type(exc).__name__}")
             return None
 
-    def enrich(self, domain):
-        if self.disabled:
-            return None, []
-        if not self.tracker.can_spend(self.name, 1.0):
-            self.tracker.record_status(self.name, "budget_exhausted")
-            return None, []
-        token = self._get_token()
-        if not token:
-            return None, []
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    def _task(self, resource, params, prospect_id=""):
+        """Start once, then poll the task on Snov's own origin only."""
+        if not self.tracker.spend(self.name):
+            return {}
+        headers = {"Authorization": f"Bearer {self._token}"}
+        base = f"{self.BASE}/v2/domain-search{resource}"
+        suffix = f"/{prospect_id}" if prospect_id else ""
         try:
-            start = _request_with_retry(
-                "post",
-                f"{self.BASE}/v2/domain-search/start",
-                session=self.session,
-                headers=headers,
-                json={"domain": domain},
-                timeout=15,
+            response = self.session.post(
+                f"{base}/start{suffix}", headers=headers, params=params,
+                timeout=15, allow_redirects=False,
             )
-            if start.status_code in (401, 403):
-                self.disabled = True
-                self.tracker.record_status(self.name, f"http_{start.status_code}_start")
-                return None, []
-            if start.status_code not in (200, 201, 202):
-                self.tracker.record_status(self.name, f"http_{start.status_code}_start")
-                return None, []
-            task_hash = (start.json() or {}).get("task_hash")
-            if not task_hash:
-                return None, []
-
-            payload = {}
-            for _ in range(4):
-                res = _request_with_retry(
-                    "get",
-                    f"{self.BASE}/v2/domain-search/result/{task_hash}",
-                    session=self.session,
-                    max_retries=1,
-                    headers=headers,
-                    timeout=15,
+            if response.status_code not in (200, 201, 202):
+                self._error(response.status_code, "start")
+                return {}
+            body = response.json()
+            task = (body.get("meta") or {}).get("task_hash") or body.get("task_hash")
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,256}", str(task or "")):
+                self.tracker.record_status(self.name, "missing_task")
+                return {}
+            for attempt in range(5):
+                if attempt:
+                    time.sleep(min(2 ** (attempt - 1), 4))
+                result = _request_with_retry(
+                    "get", f"{base}/result/{task}", session=self.session, max_retries=1,
+                    headers=headers, timeout=10, allow_redirects=False,
                 )
-                if res.status_code in (401, 403):
-                    self.disabled = True
-                    self.tracker.record_status(self.name, f"http_{res.status_code}_result")
-                    return None, []
-                if res.status_code == 200:
-                    body = res.json() or {}
-                    if body.get("status") != "in_progress":
-                        payload = body
-                        break
-                time.sleep(1.5)
-        except Exception as exc:
+                if result.status_code == 202:
+                    continue
+                if result.status_code != 200:
+                    self._error(result.status_code, "result")
+                    return {}
+                data = result.json()
+                if data.get("status") == "completed":
+                    self.tracker.record_status(self.name, "ok")
+                    return data.get("data") or {}
+                if data.get("status") not in {"pending", "queued", "in_progress", "processing"}:
+                    self.tracker.record_status(self.name, "failed_task")
+                    return {}
+            self.tracker.record_status(self.name, "poll_timeout")
+        except (requests.RequestException, ValueError) as exc:
             self.tracker.record_status(self.name, f"error_{type(exc).__name__}")
+        return {}
+
+    def _error(self, code, stage):
+        if code in {401, 402, 403, 429}:
+            self.disabled = True
+        self.tracker.record_status(self.name, f"http_{code}_{stage}")
+
+    def enrich(self, domain, target_role="unknown", *, departments=(), reporting_titles=()):
+        if self.disabled or not self.tracker.can_spend(self.name) or not self._get_token():
             return None, []
-
-        data = payload.get("data") or payload
-        emails = data.get("emails") or []
-        headcount = _parse_int_count(data.get("company_size") or data.get("employees"))
-
-        if emails:
-            self.tracker.spend(self.name, 1.0, "ok")
-        else:
-            self.tracker.record_status(self.name, "ok_empty")
-
-        out = []
-        for item in emails:
-            name = " ".join(
-                x for x in (
-                    item.get("firstName") or item.get("first_name"),
-                    item.get("lastName") or item.get("last_name"),
-                ) if x
-            ).strip() or None
-            source_page = str(item.get("source_page") or "")
-            out.append({
-                "name": name,
-                "title": item.get("position"),
-                "email": item.get("email") or item.get("value"),
-                "email_status": item.get("status"),
-                "linkedin_url": source_page if "linkedin.com" in source_page else None,
-                "provider": self.name,
-            })
-        return headcount, out
+        count = None
+        if target_role == "unknown":
+            info = self._task("", {"domain": domain})
+            count = _parse_int_count(info.get("size") or info.get("company_size") or info.get("employees"))
+            target_role = classify_size(count)[1]
+        if target_role == "unknown" or self.disabled:
+            return count, []
+        # The first request finds profiles. Addresses require a separate reveal.
+        if not self.tracker.can_spend(self.name, 2):
+            self.tracker.record_status(self.name, "budget_exhausted")
+            return count, []
+        profiles = self._task("/prospects", {
+            "domain": domain, "page": 1, "positions[]": search_titles(target_role, departments, reporting_titles)[:10],
+        })
+        if not isinstance(profiles, list):
+            return count, []
+        prefix = f"{self.BASE}/v2/domain-search/prospects/search-emails/start/"
+        for profile in sorted(profiles, key=lambda p: provider_rank(p, departments, reporting_titles)):
+            if not matches_target(profile.get("position"), target_role, departments):
+                continue
+            link = str(profile.get("search_emails_start") or "")
+            match = re.fullmatch(re.escape(prefix) + r"([a-zA-Z0-9_-]{1,512})", link)
+            if not match:
+                continue
+            result = self._task("/prospects/search-emails", {}, match[1])
+            for item in result.get("emails", []):
+                email = work_email(item.get("email"), domain)
+                status = item.get("smtp_status")
+                if not email or normalize_email_status(status, email, None) == "invalid":
+                    continue
+                return count, [{
+                    "name": " ".join(filter(None, (profile.get("first_name"), profile.get("last_name")))),
+                    "title": profile.get("position"), "email": email, "email_status": status,
+                    "linkedin_url": _clean_linkedin(profile.get("source_page")), "provider": self.name,
+                }]
+            break
+        return count, []
 
 
 def run_smoke_test(summary_out="", session=None):
@@ -3009,38 +2138,75 @@ def run_smoke_test(summary_out="", session=None):
     return summary
 
 
-def _fetch_all_rows(query_builder, page_size=1000):
-    rows = []
-    offset = 0
-    while True:
-        page = query_builder().range(offset, offset + page_size - 1).execute().data or []
-        rows.extend(page)
-        if len(page) < page_size:
-            break
-        offset += page_size
-    return rows
+def _save_company(db, row, existing):
+    """Compare against the version read at the start, including the manual lock."""
+    if existing:
+        query = (db.table("company_contacts").update(row).eq("domain", row["domain"])
+                 .eq("manual_override", False).eq("updated_at", existing["updated_at"]))
+    else:
+        query = db.table("company_contacts").upsert(row, on_conflict="domain", ignore_duplicates=True)
+    saved = retry_call(query.execute).data
+    if saved:
+        return saved[0]
+    # Another writer won. Use their version for the job decisions too.
+    current = retry_call(lambda: db.table("company_contacts").select("*").eq("domain", row["domain"]).execute())
+    if not current.data:
+        raise RuntimeError("Company disappeared during enrichment")
+    return current.data[0]
 
 
-def load_live_jobs(db, days=30):
+def _save_jobs(db, rows):
+    changed = errors = 0
+    for start in range(0, len(rows), 200):
+        batch = rows[start:start + 200]
+        try:
+            receipt = retry_call(lambda: db.rpc("save_job_contacts", {"p_rows": batch}).execute()).data
+            if not isinstance(receipt, int) or not 0 <= receipt <= len(batch):
+                raise RuntimeError("Unexpected job persistence result")
+            changed += receipt
+        except Exception as exc:
+            errors += 1
+            print(f"::error::Failed to save {len(batch)} job contacts ({type(exc).__name__})")
+    return changed, errors
+
+
+def live_jobs(jobs, days=0, today=None):
+    """Use the WP sync contract. Legacy offline snapshots may omit sync fields."""
+    today = today or datetime.now(timezone.utc).date()
+    cutoff = (today - timedelta(days=days)).isoformat() if days > 0 else ""
+    day = today.isoformat()
+    return [
+        job for job in jobs
+        if job.get("is_synced", True) is True
+        and cutoff <= str(job.get("published_at") or "")[:10] <= day
+        and (not job.get("expiry_date") or str(job["expiry_date"])[:10] >= day)
+    ]
+
+
+def load_live_jobs(db, days=0, today=None):
+    today = today or datetime.now(timezone.utc).date()
+
     def _q():
         q = (
             db.table("jobs_uploadable_wp")
-            .select("source_table,job_id,company_name,company_website,department,published_at")
+            .select("id,source_table,job_id,company_name,company_website,company_description,"
+                    "department,published_at,is_synced,expiry_date,title,location,job_url")
+            .eq("is_synced", True)
             .order("source_table")
             .order("job_id")
         )
         if days and days > 0:
-            cutoff = (date.today() - timedelta(days=days)).isoformat()
+            cutoff = (today - timedelta(days=days)).isoformat()
             q = q.gte("published_at", cutoff)
         return q
 
-    return _fetch_all_rows(_q)
+    return live_jobs(_fetch_all_rows(_q), days, today)
 
 
 def load_existing_company_contacts(db):
     rows = _fetch_all_rows(
         lambda: db.table("company_contacts")
-        .select("domain,enriched_at,manual_override,employee_count,primary_email,primary_linkedin_url")
+        .select("*")
         .order("domain")
     )
     return {r["domain"]: r for r in rows}
@@ -3058,14 +2224,10 @@ def load_raw_descriptions(db, jobs):
         unique_ids = sorted(set(ids))
         for i in range(0, len(unique_ids), 200):
             chunk = unique_ids[i : i + 200]
-            rows = (
-                db.table(table)
-                .select("id,original_description")
-                .in_("id", chunk)
-                .execute()
-                .data
-                or []
-            )
+            rows = retry_call(lambda: db.table(table).select("id,original_description")
+                              .in_("id", chunk).execute()).data
+            if rows is None:
+                raise RuntimeError("Missing raw job description response")
             for r in rows:
                 out[(table, r["id"])] = r.get("original_description") or ""
     return out
@@ -3082,7 +2244,7 @@ def _is_stale(existing, refresh_days, now):
     if not enriched_at:
         return True
     try:
-        dt = datetime.fromisoformat(str(enriched_at).replace("Z", "+00:00"))
+        dt = isoparse(str(enriched_at))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return (now - dt) >= timedelta(days=refresh_days)
@@ -3097,6 +2259,7 @@ def _should_process_domain(
     *,
     only_missing_headcount=False,
     only_missing_contacts=False,
+    info=None,
 ):
     if existing and existing.get("manual_override"):
         return False
@@ -3104,26 +2267,21 @@ def _should_process_domain(
         if not existing:
             return True
         needs_hc = existing.get("employee_count") is None
-        needs_contact = not (existing.get("primary_email") or existing.get("primary_linkedin_url"))
+        needs_contact = not _cached_coverage(info) if info else not existing.get("primary_email")
         if only_missing_headcount and only_missing_contacts:
             return needs_hc or needs_contact
         if only_missing_headcount:
             return needs_hc
         return needs_contact
+    if info and existing:
+        prior = existing.get("discovery")
+        if prior is not None and not _cached_coverage(info):
+            if prior.get("version") != 3 or set(info["departments"]) - set(prior.get("departments", [])):
+                return True
+            if set(info["manager_names"]) - set(prior.get("manager_names", [])):
+                return True
+            refresh_days = min(refresh_days, 1 if existing.get("last_error") else 7)
     return _is_stale(existing, refresh_days, now)
-
-
-def write_csv(rows, path):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            alts = row.get("alt_contacts") or []
-            out = dict(row)
-            out["alt_contacts_count"] = len(alts)
-            out["alt_contacts_json"] = json.dumps(alts, ensure_ascii=False)
-            writer.writerow(out)
 
 
 def write_summary(summary, path):
@@ -3253,28 +2411,69 @@ def enrich_company(
     if wikidata_info.get("people"):
         candidates.extend(wikidata_info["people"])
 
+    old = info.get("existing") or {}
+    if mx_valid is None:
+        mx_valid = old.get("mx_valid")
+    if not site_info.get("company_linkedin_url"):
+        site_info["company_linkedin_url"] = old.get("company_linkedin_url")
     employee_count = site_info.get("employee_count")
     headcount_source = site_info.get("headcount_source")
-    # Headcount precedence: apollo > jsonld > wikidata > snov > site_text
+    if not employee_count:
+        for source in ("company_description", "job_description"):
+            counts = info.get(source, set())
+            if counts and len({classify_size(n)[1] for n in counts}) == 1:
+                employee_count, headcount_source = max(counts), source
+                break
     if wikidata_info.get("employee_count") is not None and headcount_source in (None, "site_text"):
         employee_count = int(wikidata_info["employee_count"])
         headcount_source = "wikidata"
+    if not employee_count or (headcount_source == "site_text" and old.get("headcount_source") in {"apollo", "jsonld"}):
+        employee_count = old.get("employee_count")
+        headcount_source = old.get("headcount_source")
     size_bucket, target_role, is_fuzzy = classify_size(employee_count)
 
-    # Smart credit gating: never spend domain-search credits when jd_consensus already has a direct email.
-    has_jd_direct = mx_valid is not False and any(
-        c.get("provider") == "jd_consensus"
-        and c.get("email")
-        and not is_generic_email(c["email"])
-        and not is_boilerplate_email(c["email"])
-        for c in candidates
-    )
+    departments = info.get("search_departments", sorted(info["departments"]))
+    manager_names = info.get("manager_names", ())
+    reporting_titles = info.get("reporting_titles", ())
 
-    if not has_jd_direct and apollo and not apollo.disabled:
+    # A failed verification must make the next provider eligible. Apply the
+    # verdict to every copy of that address, including job-level evidence.
+    checks = {}
+    if hunter and not hunter.disabled and mx_valid is True:
+        for person in [*candidates, *(site_info.get("people") or []), *info.get("job_managers", ())]:
+            email = work_email(person.get("email"), domain)
+            if (not email or candidate_status(person, domain, mx_valid) != "mx_valid"
+                    or not matches_target(person.get("title"), target_role, departments)):
+                continue
+            if email not in checks:
+                verdict = hunter.verify_email(email)
+                if verdict:
+                    checks[email] = verdict
+            if email in checks:
+                person["email_status"] = checks[email]
+
+    def _has_direct():
+        if (target_role == "hiring_manager" and info.get("all_jobs_have_manager") and mx_valid is True
+                and all(candidate_status(c, domain, mx_valid) in {"verified", "mx_valid"}
+                        for c in info["job_managers"])):
+            return True
+        people = candidates + (site_info.get("people") or [])
+        return any(
+            matches_target(c.get("title"), target_role, departments)
+            and work_email(c.get("email"), domain)
+            and candidate_status(c, domain, mx_valid) in {"verified", "mx_valid"}
+            for c in people
+        )
+
+    if not _has_direct() and apollo and not apollo.disabled:
         try:
-            emp, ap_li, ap_cands = apollo.enrich(domain, target_role, is_fuzzy=is_fuzzy)
-            if emp is not None:
-                employee_count = int(emp)
+            emp, ap_li, ap_cands = apollo.enrich(
+                domain, target_role, departments=departments, manager_names=manager_names,
+                reporting_titles=reporting_titles,
+                lookup_company=employee_count is None or headcount_source == "site_text",
+            )
+            if _parse_int_count(emp):
+                employee_count = _parse_int_count(emp)
                 headcount_source = "apollo"
             if ap_li and not site_info.get("company_linkedin_url"):
                 site_info["company_linkedin_url"] = ap_li
@@ -3283,24 +2482,17 @@ def enrich_company(
             errors.append(f"apollo:{type(exc).__name__}")
 
     size_bucket, target_role, is_fuzzy = classify_size(employee_count)
-
-    def _has_direct():
-        if mx_valid is False:
-            return False
-        return any(
-            c.get("email") and not is_generic_email(c["email"]) and not is_boilerplate_email(c["email"])
-            for c in candidates + (site_info.get("people") or [])
-        )
-
     if not _has_direct() and hunter and not hunter.disabled:
         try:
-            candidates.extend(hunter.enrich(domain))
+            candidates.extend(hunter.enrich(domain, target_role, departments=departments))
         except Exception as exc:
             errors.append(f"hunter:{type(exc).__name__}")
 
     if not _has_direct() and snov and not snov.disabled:
         try:
-            snov_emp, snov_cands = snov.enrich(domain)
+            snov_emp, snov_cands = snov.enrich(
+                domain, target_role, departments=departments, reporting_titles=reporting_titles,
+            )
             if snov_emp and headcount_source in (None, "site_text"):
                 employee_count = int(snov_emp)
                 headcount_source = "snov"
@@ -3308,6 +2500,16 @@ def enrich_company(
             candidates.extend(snov_cands)
         except Exception as exc:
             errors.append(f"snov:{type(exc).__name__}")
+
+    # On refresh, reuse defensible evidence for existing departments alongside
+    # newer discoveries. A negative verification overrides every cached copy.
+    for old_person in company_candidates(old):
+        if old_person.get("provider") != "jd_founder":
+            candidates.append(old_person)
+    for person in candidates:
+        email = _clean_email(person.get("email"))
+        if email in checks:
+            person["email_status"] = checks[email]
 
     picked = select_company_contact(
         size_bucket=size_bucket,
@@ -3317,28 +2519,11 @@ def enrich_company(
         site_info=site_info,
         mx_valid=mx_valid,
         mail_provider=mail_provider,
+        domain=domain,
     )
 
-    # Optional Hunter /v2/email-verifier (0.5 credit) to upgrade mx_valid direct emails.
-    if (
-        hunter
-        and not hunter.disabled
-        and picked.get("primary_email")
-        and picked.get("primary_email_verified") == "mx_valid"
-        and picked.get("primary_email_type")
-        in {"founder_or_exec", "hiring_manager_jd", "recruiting_hr", "direct_named"}
-        and picked.get("source_provider") in {"site_crawl", "jd_consensus"}
-    ):
-        verif_raw = hunter.verify_email(picked["primary_email"])
-        if verif_raw:
-            new_status = normalize_email_status(verif_raw, picked["primary_email"], mx_valid)
-            picked["primary_email_verified"] = new_status
-            picked["confidence"] = _compute_confidence(
-                picked["primary_email_type"], new_status, picked.get("primary_linkedin_url")
-            )
-            tag = f"hunter_verify:{verif_raw}"
-            picked["notes"] = f"{picked['notes']} {tag}" if picked.get("notes") else tag
-
+    if checks:
+        picked["notes"] = f"{picked.get('notes') or ''} hunter_checks:{len(checks)}".strip()
     now_iso = datetime.now(timezone.utc).isoformat()
     return {
         "domain": domain,
@@ -3352,6 +2537,10 @@ def enrich_company(
         "target_role": target_role,
         "mx_valid": mx_valid,
         "last_error": "; ".join(errors) or None,
+        "discovery": {
+            "version": 3, "checks": checks, "departments": sorted(info["departments"]),
+            "manager_names": list(manager_names),
+        },
         "enriched_at": now_iso,
         "updated_at": now_iso,
         **picked,
@@ -3377,6 +2566,7 @@ def group_jobs_by_domain(jobs, today=None):
                 "source_table": j.get("source_table"),
                 "jobs_30d": 0,
                 "departments": set(),
+                "company_description": set(), "job_description": set(), "openings": [],
             },
         )
         pub = str(j.get("published_at") or "")[:10]
@@ -3409,6 +2599,55 @@ def _normalize_existing(existing):
     return {r["domain"]: r for r in existing if r.get("domain")}
 
 
+def _job_headcount(raw):
+    # Department size, reports and project team sizes aren't company headcounts.
+    company_claim = re.search(
+        r"\b(?:we (?:are|employ|have)|our (?:company|organi[sz]ation) (?:has|employs)|"
+        r"company size:|number of employees:)\s+"
+        r"(?:a\s+)?(?:(?:company|global team|team|workforce) of\s+)?"
+        r"(?:over |more than )?[\d,]+(?:\s*[-–]\s*[\d,]+)?\+?\s+(?:employees|people worldwide|team members)\b",
+        raw or "", re.I,
+    )
+    return extract_headcount_from_text(company_claim[0]) if company_claim else None
+
+
+def _prepare_domain(info, existing):
+    """Plan provider work only for the positions that still need a contact."""
+    info["existing"] = existing or {}
+    covered, names, titles, managers = set(), Counter(), Counter(), []
+    pending = Counter()
+    all_covered = True
+    for job, jd in info["openings"]:
+        direct = [c for c in jd.get("candidates", []) if role_category(c["title"]) == "hiring_manager"]
+        managers.extend(direct)
+        if direct:
+            continue
+        all_covered = False
+        if job.get("department"):
+            pending[job["department"]] += 1
+        names.update(jd.get("manager_names", []))
+        titles.update(jd.get("reporting_titles", []))
+    for c in company_candidates(info["existing"]):
+        if work_email(c.get("email"), info["existing"].get("domain")) and c.get("email_status") in {"verified", "mx_valid"}:
+            covered.update(d for d in pending if department_match(c.get("title"), [d]))
+    info.update(
+        job_managers=managers, all_jobs_have_manager=all_covered,
+        search_departments=[d for d, _ in pending.most_common() if d not in covered],
+        manager_names=list(names), reporting_titles=[t for t, _ in titles.most_common()],
+    )
+
+
+def _cached_coverage(info):
+    """A complete result for one opening cannot keep another one off the queue."""
+    existing = info["existing"]
+    if not existing:
+        return False
+    return all(
+        select_job_contact(job, jd, existing)["primary_email"]
+        for job, jd in info["openings"]
+    )
+
+
 def _run_enrichment_core(
     jobs,
     raw_descs,
@@ -3422,6 +2661,8 @@ def _run_enrichment_core(
     only_missing_headcount=False,
     only_missing_contacts=False,
     csv_out="",
+    job_csv_out="",
+    email_csv_out="",
     summary_out="",
     max_workers=DEFAULT_MAX_WORKERS,
     db=None,
@@ -3444,25 +2685,27 @@ def _run_enrichment_core(
         raw = descs_map.get((j.get("source_table"), j.get("job_id")), "")
         dom = company_domain(j.get("company_website")) or None
         extracted = extract_jd_contacts(raw, comp_domain=dom or "")
-        if extracted:
-            jd_rows.append({
-                "source_table": j["source_table"],
-                "job_id": j["job_id"],
-                "domain": dom,
-                "updated_at": now.isoformat(),
-                **extracted,
-            })
+        jd_rows.append({
+            "source_table": j["source_table"],
+            "job_id": j["job_id"],
+            "domain": dom,
+            "updated_at": now.isoformat(),
+            **(extracted or {
+                "contact_name": None, "contact_email": None, "contact_linkedin_url": None,
+                "hiring_clue": None, "emails": [], "linkedin_urls": [],
+            }),
+        })
 
-    if jd_rows and not dry_run and db is not None:
-        for i in range(0, len(jd_rows), 200):
-            try:
-                db.table("job_contacts").upsert(
-                    jd_rows[i : i + 200], on_conflict="source_table,job_id"
-                ).execute()
-            except Exception as exc:
-                print(f"::warning::Failed to upsert job_contacts chunk ({type(exc).__name__})")
+        if dom:
+            groups[dom]["openings"].append((j, jd_rows[-1]))
+            if count := extract_headcount_from_text(j.get("company_description")):
+                groups[dom]["company_description"].add(count)
+            if count := _job_headcount(raw):
+                groups[dom]["job_description"].add(count)
 
-    jd_by_domain = build_jd_consensus_candidates(jd_rows)
+    jd_by_domain = founders_by_domain(jd_rows)
+    for dom, info in groups.items():
+        _prepare_domain(info, existing_map.get(dom))
 
     # Step 2: Parallel free checks (MX + site crawl + Wikidata) for new/stale/missing domains.
     todo = [
@@ -3474,6 +2717,7 @@ def _run_enrichment_core(
             now,
             only_missing_headcount=only_missing_headcount,
             only_missing_contacts=only_missing_contacts,
+            info=info,
         )
     ]
     skipped_fresh = len(groups) - len(todo)
@@ -3512,7 +2756,7 @@ def _run_enrichment_core(
     # Step 3: Sequential paid waterfall (strictly main-thread for CreditTracker safety).
     results = []
     mail_providers = Counter()
-    upsert_errors = 0
+    failed_domains = set()
     wikidata_hits = 0
     spa_detected = 0
     for dom, info in todo:
@@ -3537,18 +2781,49 @@ def _run_enrichment_core(
             jd_candidates=jd_by_domain.get(dom, []),
             precomputed_errors=free_errors,
         )
-        results.append(row)
         if not dry_run and db is not None:
             try:
-                db.table("company_contacts").upsert(row, on_conflict="domain").execute()
+                row = _save_company(db, row, existing_map.get(dom))
             except Exception as exc:
-                upsert_errors += 1
-                err_tag = f"upsert:{type(exc).__name__}"
-                row["last_error"] = f"{row['last_error']}; {err_tag}" if row.get("last_error") else err_tag
-                print(f"::warning::Failed to upsert company_contacts for {dom} ({type(exc).__name__})")
+                failed_domains.add(dom)
+                row["last_error"] = f"upsert:{type(exc).__name__}"
+                print(f"::error::Failed to save company contact ({type(exc).__name__})")
+        results.append(row)
 
+    # A cache hit skips external discovery, never the per-opening decision.
+    companies = {**existing_map, **{r["domain"]: r for r in results}}
+    for job, jd in zip(jobs, jd_rows):
+        company = companies.get(jd["domain"], {})
+        decision = select_job_contact(job, jd, company)
+        stamp = company.get("updated_at")
+        decision["company_updated_at"] = isoparse(stamp).isoformat() if stamp else None
+        decision["listing_id"] = job.get("id")
+        jd["outreach"] = decision
+        jd.pop("candidates", None)
+        jd.pop("restricted", None)
+        jd.pop("manager_names", None)
+        jd.pop("reporting_titles", None)
+
+    job_changes = job_errors = 0
+    if not dry_run and db is not None:
+        job_changes, job_errors = _save_jobs(db, [r for r in jd_rows if r["domain"] not in failed_domains])
+        if tracker:
+            tracker.flush_status()
+
+    active = [
+        {**companies[dom], "jobs_30d": info["jobs_30d"]}
+        for dom, info in groups.items() if dom in companies
+    ]
+    job_rows = [job_export(job, jd, companies.get(jd["domain"], {})) for job, jd in zip(jobs, jd_rows)]
+    annotate_queue(job_rows)
+    recipients = list(recipient_rows(job_rows))
+    matched_jobs = sum(bool(r["primary_email"]) for r in job_rows)
     if csv_out:
-        write_csv(results, csv_out)
+        write_csv(active, csv_out)
+    if job_csv_out:
+        write_csv(job_rows, job_csv_out, JOB_FIELDS)
+    if email_csv_out:
+        write_csv(recipients, email_csv_out, EMAIL_FIELDS)
 
     direct_types = {"founder_or_exec", "hiring_manager_jd", "recruiting_hr", "direct_named"}
     summary = {
@@ -3558,7 +2833,19 @@ def _run_enrichment_core(
         "unique_domains": len(groups),
         "skipped_no_domain": skipped_no_domain,
         "skipped_fresh_or_override": skipped_fresh,
-        "jd_contacts_found": len(jd_rows),
+        "jd_contacts_found": sum(bool(r["emails"] or r["linkedin_urls"] or r["hiring_clue"]) for r in jd_rows),
+        "jobs_with_target_email": matched_jobs,
+        "distinct_target_emails": len(recipients),
+        "matched_by_role": dict(Counter(r["target_role"] for r in job_rows if r["primary_email"])),
+        "job_statuses": dict(Counter(r["match_status"] for r in job_rows)),
+        "job_queues": dict(Counter(r["queue"] for r in job_rows)),
+        "verified_unrestricted_emails": sum(r["queue"] == "verified" for r in recipients),
+        "restricted_emails": sum(r["restricted"] for r in recipients),
+        "restricted_jobs": sum(r["restricted"] for r in job_rows),
+        "review_leads": sum(bool(r["review_email"]) for r in job_rows),
+        "target_email_checks": dict(Counter(r["primary_email_verified"] for r in recipients)),
+        "companies_exported": len(active),
+        "jobs_needing_research": len(jobs) - matched_jobs,
         "jd_direct_emails": sum(1 for r in jd_rows if r.get("contact_email")),
         "companies_processed": len(results),
         "actionable_contacts": sum(
@@ -3569,16 +2856,18 @@ def _run_enrichment_core(
         "mail_providers": dict(mail_providers),
         "wikidata_hits": wikidata_hits,
         "spa_detected": spa_detected,
-        "hunter_verifications": sum(
-            1 for r in results if "hunter_verify:" in str(r.get("notes") or "")
-        ),
+        "hunter_verifications": sum(len((r.get("discovery") or {}).get("checks", {})) for r in results),
         "confidence": dict(Counter(r["confidence"] for r in results)),
         "email_types": dict(Counter(r["primary_email_type"] for r in results)),
         "email_verified": dict(Counter(r["primary_email_verified"] for r in results)),
         "providers": dict(Counter(r["source_provider"] or "none" for r in results)),
         "size_buckets": dict(Counter(r["size_bucket"] for r in results)),
         "mx_valid": dict(Counter(str(r["mx_valid"]) for r in results)),
-        "upsert_errors": upsert_errors,
+        "upsert_errors": len(failed_domains) + job_errors,
+        "company_write_failures": len(failed_domains),
+        "job_batch_failures": job_errors,
+        "job_rows_changed": job_changes,
+        "missing_descriptions": sum(not descs_map.get((j["source_table"], j["job_id"])) for j in jobs),
         "providers_enabled": {
             "apollo": bool(apollo and not apollo.disabled),
             "hunter": bool(hunter and not hunter.disabled),
@@ -3597,7 +2886,7 @@ def enrich_from_snapshot(
     raw_descs=None,
     existing=None,
     *,
-    days=30,
+    days=0,
     refresh_days=DEFAULT_REFRESH_DAYS,
     limit=0,
     skip_site_crawl=False,
@@ -3606,6 +2895,8 @@ def enrich_from_snapshot(
     only_missing_contacts=False,
     dry_run=True,
     csv_out="",
+    job_csv_out="",
+    email_csv_out="",
     summary_out="",
     max_workers=DEFAULT_MAX_WORKERS,
     use_providers=False,
@@ -3622,16 +2913,11 @@ def enrich_from_snapshot(
     """
     now = now or datetime.now(timezone.utc)
     today = today or now.date()
-    filtered_jobs = list(jobs or [])
-    if days and days > 0:
-        cutoff = (today - timedelta(days=days)).isoformat()
-        filtered_jobs = [
-            j for j in filtered_jobs if str(j.get("published_at") or "")[:10] >= cutoff
-        ]
+    filtered_jobs = live_jobs(jobs or [], days, today)
 
     if tracker is None and (use_providers or apollo or hunter or snov):
         tracker = CreditTracker(db=None, dry_run=True)
-    if use_providers:
+    if use_providers and not dry_run:
         apollo = apollo or ApolloProvider(os.getenv("APOLLO_API_KEY"), tracker)
         hunter = hunter or HunterProvider(os.getenv("HUNTER_API_KEY"), tracker)
         snov = snov or SnovProvider(os.getenv("SNOV_CLIENT_ID"), os.getenv("SNOV_CLIENT_SECRET"), tracker)
@@ -3648,6 +2934,8 @@ def enrich_from_snapshot(
         only_missing_headcount=only_missing_headcount,
         only_missing_contacts=only_missing_contacts,
         csv_out=csv_out,
+        job_csv_out=job_csv_out,
+        email_csv_out=email_csv_out,
         summary_out=summary_out,
         max_workers=max_workers,
         db=None,
@@ -3672,16 +2960,28 @@ def run_pipeline(args, db=None):
 
         db = create_supabase_from_env()
 
+    if not args.dry_run:
+        # Fail before spending credits on a database still using the v2 schema.
+        try:
+            db.table("company_contacts").select("discovery").range(0, 0).execute()
+            db.rpc("save_job_contacts", {"p_rows": []}).execute()
+        except Exception as exc:
+            raise RuntimeError(
+                "Outreach database preflight failed. Verify service-role access and sql/contact_enrichment.sql."
+            ) from exc
+
     now = datetime.now(timezone.utc)
-    jobs = load_live_jobs(db, days=args.days)
+    jobs = load_live_jobs(db, days=args.days, today=now.date())
     existing = load_existing_company_contacts(db)
     raw_descs = load_raw_descriptions(db, jobs)
 
     tracker = CreditTracker(db=db, dry_run=args.dry_run)
     tracker.load()
-    apollo = ApolloProvider(os.getenv("APOLLO_API_KEY"), tracker)
-    hunter = HunterProvider(os.getenv("HUNTER_API_KEY"), tracker)
-    snov = SnovProvider(os.getenv("SNOV_CLIENT_ID"), os.getenv("SNOV_CLIENT_SECRET"), tracker)
+    apollo = hunter = snov = None
+    if not args.dry_run and not getattr(args, "skip_paid", False):
+        apollo = ApolloProvider(os.getenv("APOLLO_API_KEY"), tracker)
+        hunter = HunterProvider(os.getenv("HUNTER_API_KEY"), tracker)
+        snov = SnovProvider(os.getenv("SNOV_CLIENT_ID"), os.getenv("SNOV_CLIENT_SECRET"), tracker)
 
     _, _, summary = _run_enrichment_core(
         jobs,
@@ -3695,6 +2995,8 @@ def run_pipeline(args, db=None):
         only_missing_headcount=getattr(args, "only_missing_headcount", False),
         only_missing_contacts=getattr(args, "only_missing_contacts", False),
         csv_out=args.csv_out,
+        job_csv_out=args.job_csv_out,
+        email_csv_out=args.email_csv_out,
         summary_out=getattr(args, "summary_out", ""),
         max_workers=getattr(args, "max_workers", DEFAULT_MAX_WORKERS),
         db=db,
@@ -3710,14 +3012,15 @@ def run_pipeline(args, db=None):
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="Enrich live GFI jobs with founder/recruiter contacts.")
-    p.add_argument("--days", type=int, default=30, help="Lookback window in days (0 = all live jobs)")
+    p = argparse.ArgumentParser(description="Find founder or hiring manager contacts for live GFI jobs.")
+    p.add_argument("--days", type=int, default=0, help="Lookback window in days (0 = all live jobs)")
     p.add_argument("--refresh-days", type=int, default=DEFAULT_REFRESH_DAYS)
     p.add_argument("--limit", type=int, default=0, help="Max domains to process (0 = no cap)")
     p.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS, help="Parallel free-check workers (1-12)")
     p.add_argument("--dry-run", action="store_true", help="Do not write anything to Supabase")
     p.add_argument("--skip-site-crawl", action="store_true", help="Skip crawling company websites")
     p.add_argument("--skip-wikidata", action="store_true", help="Skip free Wikidata company enrichment")
+    p.add_argument("--skip-paid", action="store_true", help="Skip Apollo, Hunter, and Snov calls (free signals only)")
     p.add_argument(
         "--only-missing-headcount",
         action="store_true",
@@ -3728,11 +3031,14 @@ def parse_args(argv=None):
         action="store_true",
         help="Process only non-override domains missing primary_email and primary_linkedin_url",
     )
-    p.add_argument("--csv-out", default="", help="Write processed company rows to CSV path")
+    p.add_argument("--csv-out", default="", help="Company cache for live domains, including overrides")
+    p.add_argument("--job-csv-out", default="", help="All live openings and evidence, one row per job")
+    p.add_argument("--email-csv-out", default="", help="Matched work emails, one row per address")
     p.add_argument("--summary-out", default="", help="Write JSON run summary to path")
     p.add_argument("--smoke-test", action="store_true", help="Validate configured API keys without spending credits")
     return p.parse_args(argv)
 
 
 if __name__ == "__main__":
-    run_pipeline(parse_args())
+    if run_pipeline(parse_args()).get("upsert_errors"):
+        sys.exit(1)

@@ -260,6 +260,8 @@ class TestSSRFGuard(unittest.TestCase):
             "https://printer.local/",
             "https://db.internal/",
             "http://intranet/",
+            "https://northgrid.io:5555/",
+            "https://northgrid.io:abc/",
         ]
         for url in blocked:
             with self.subTest(url=url):
@@ -323,7 +325,7 @@ class TestSSRFGuard(unittest.TestCase):
         self.assertIn("https://www.acme.example/about", requested)
         self.assertEqual(info["employee_count"], 40)
 
-    def test_boilerplate_substrings_and_subdomain_mx_fallback(self):
+    def test_boilerplate_substrings_and_subdomain_mx_is_not_inherited(self):
         self.assertTrue(ce.is_boilerplate_email("grievances@farmersforforests.org"))
         self.assertTrue(ce.is_boilerplate_email("jllinvestorrelations@jll.com"))
         self.assertTrue(ce.is_boilerplate_email("nexcatalyst-investor@newenergynexus.com"))
@@ -339,8 +341,24 @@ class TestSSRFGuard(unittest.TestCase):
         ]
         self.assertEqual(
             ce.check_mx_details("corporate.agrostar.in", session=sess),
-            (True, "Google Workspace", ["aspmx.l.google.com"]),
+            (False, None, []),
         )
+        self.assertEqual(sess.get.call_count, 1)
+
+    @patch("contact_enrichment.is_safe_public_url", return_value=True)
+    def test_crawler_honors_unavailable_robots_and_rejects_foreign_redirects(self, _safe):
+        for code in (401, 403, 429, 503, 404):
+            with self.subTest(code=code):
+                sess = MagicMock()
+                def get(url, **kwargs):
+                    if url.endswith("robots.txt"):
+                        return _fake_resp(code)
+                    return _fake_resp(302, headers={"Location": "https://www.linkedin.com/company/other"})
+                sess.get.side_effect = get
+                ce.crawl_company_site("northgrid.io", "https://northgrid.io", session=sess)
+                urls = [call.args[0] for call in sess.get.call_args_list]
+                self.assertFalse(any("linkedin.com" in u for u in urls))
+                self.assertEqual(any(not u.endswith("robots.txt") for u in urls), code == 404)
 
 
 class TestJDExtractionAndConsensus(unittest.TestCase):
@@ -392,7 +410,7 @@ class TestJDExtractionAndConsensus(unittest.TestCase):
         res_ger = ce.extract_jd_contacts(text_ger, comp_domain="klima-tech.de")
         self.assertEqual(res_ger["contact_email"], "max.mueller@klima-tech.de")
 
-    def test_multi_job_jd_consensus_feeds_company_contacts_as_hiring_manager_jd(self):
+    def test_repeated_recruiter_is_not_promoted_to_every_jobs_hiring_manager(self):
         now = datetime(2026, 12, 29, tzinfo=timezone.utc)
         jobs = [
             {
@@ -440,13 +458,11 @@ class TestJDExtractionAndConsensus(unittest.TestCase):
         self.assertEqual(len(jd_rows), 3)
         self.assertEqual(len(results), 1)
         row = results[0]
-        self.assertEqual(row["primary_email"], "priya.nair@sunleaf.io")
-        self.assertEqual(row["primary_name"], "Priya Nair")
-        self.assertEqual(row["primary_email_type"], "hiring_manager_jd")
-        self.assertEqual(row["source_provider"], "jd_consensus")
-        self.assertEqual(row["primary_email_verified"], "mx_valid")
-        self.assertEqual(row["confidence"], "medium")
-        self.assertIn("jd_consensus (2 JDs)", row["notes"])
+        self.assertIsNone(row["primary_email"])
+        self.assertEqual(jd_rows[0]["contact_email"], "priya.nair@sunleaf.io")
+        self.assertEqual(jd_rows[0]["contact_name"], "Priya Nair")
+        self.assertTrue(all(r["outreach"]["match_status"] == "missing_headcount" for r in jd_rows))
+        self.assertEqual(summary["jobs_with_target_email"], 0)
         self.assertIn("mx:Google Workspace", row["notes"])
         self.assertEqual(summary["jd_direct_emails"], 3)
         self.assertEqual(summary["mail_providers"], {"Google Workspace": 1})
@@ -501,7 +517,7 @@ class TestJsonLDAndHeadcount(unittest.TestCase):
             ("We are a team of 45 people building solar grids.", 45),
             ("With over 120 employees worldwide, we move fast.", 120),
             ("A 28-person startup transforming carbon accounting.", 28),
-            ("Company size: 20-40", 30),
+            ("Company size: 20-40", None),
             ("Wir beschäftigen 85 Mitarbeiterinnen in Berlin.", 85),
         ]
         for text, expected in positives:
@@ -562,11 +578,11 @@ class TestSizeRankingConfidenceAndMX(unittest.TestCase):
         self.assertEqual(ce.classify_size(12), ("startup_lt30", "founder", False))
         self.assertEqual(ce.classify_size(20), ("startup_lt30", "founder", True))
         self.assertEqual(ce.classify_size(29), ("startup_lt30", "founder", True))
-        self.assertEqual(ce.classify_size(30), ("mid_30_300", "hiring_manager_or_ta", True))
-        self.assertEqual(ce.classify_size(45), ("mid_30_300", "hiring_manager_or_ta", True))
-        self.assertEqual(ce.classify_size(46), ("mid_30_300", "hiring_manager_or_ta", False))
-        self.assertEqual(ce.classify_size(300), ("mid_30_300", "hiring_manager_or_ta", False))
-        self.assertEqual(ce.classify_size(301), ("enterprise_gt300", "hiring_manager_or_ta", False))
+        self.assertEqual(ce.classify_size(30), ("mid_30_300", "hiring_manager", True))
+        self.assertEqual(ce.classify_size(45), ("mid_30_300", "hiring_manager", True))
+        self.assertEqual(ce.classify_size(46), ("mid_30_300", "hiring_manager", False))
+        self.assertEqual(ce.classify_size(300), ("mid_30_300", "hiring_manager", False))
+        self.assertEqual(ce.classify_size(301), ("enterprise_gt300", "hiring_manager", False))
 
     def test_startup_picks_founder(self):
         cands = [
@@ -579,17 +595,19 @@ class TestSizeRankingConfidenceAndMX(unittest.TestCase):
         self.assertEqual(out["primary_email_verified"], "verified")
         self.assertEqual(out["confidence"], "high")
 
-    def test_mid_enterprise_picks_recruiter_first(self):
+    def test_mid_enterprise_picks_matching_team_lead_over_recruiter_for_review(self):
         cands = [
             {"name": "Boss", "title": "Co-Founder & CEO", "email": "boss@m.io", "email_status": "verified", "provider": "apollo"},
             {"name": "Eng Lead", "title": "Head of Engineering", "email": "eng@m.io", "email_status": "verified", "provider": "apollo"},
             {"name": "HR Lead", "title": "HR Manager", "email": "hr.lead@m.io", "email_status": "verified", "provider": "apollo"},
             {"name": "Recruiter", "title": "Senior Talent Acquisition Partner", "email": "ta@m.io", "email_status": "verified", "provider": "apollo"},
         ]
-        out = ce.select_company_contact("mid_30_300", "hiring_manager_or_ta", False, cands, mx_valid=True)
-        self.assertEqual(out["primary_name"], "Recruiter")
-        self.assertEqual(out["primary_email_type"], "recruiting_hr")
-        self.assertEqual(out["confidence"], "high")
+        out = ce.select_company_contact("mid_30_300", "hiring_manager", False, cands,
+                                        site_info={"departments": ["Engineering"]}, mx_valid=True)
+        self.assertEqual(out["primary_name"], "Eng Lead")
+        self.assertEqual(out["primary_email_type"], "direct_named")
+        self.assertEqual(out["confidence"], "low")
+        self.assertIn("review", out["notes"].lower())
 
     def test_fuzzy_bucket_keeps_opposite_role_in_alts(self):
         cands = [
@@ -629,9 +647,10 @@ class TestSizeRankingConfidenceAndMX(unittest.TestCase):
             site_info={"emails": ["careers@acme.io"]},
             mx_valid=True,
         )
-        self.assertEqual(inbox_only["primary_email_type"], "general_inbox")
-        self.assertEqual(inbox_only["primary_email_verified"], "mx_valid")
-        self.assertEqual(inbox_only["confidence"], "low")
+        self.assertIsNone(inbox_only["primary_email"])
+        self.assertEqual(inbox_only["alt_contacts"][0]["email"], "careers@acme.io")
+        self.assertEqual(inbox_only["alt_contacts"][0]["email_status"], "mx_valid")
+        self.assertEqual(inbox_only["confidence"], "none")
 
         li_only = ce.select_company_contact(
             "startup_lt30",
@@ -748,9 +767,10 @@ class TestBudgetFallbackAndExports(unittest.TestCase):
                 self.assertTrue(apollo.disabled)
                 self.assertEqual(tracker.last_status["apollo"], expected_status)
                 self.assertEqual(tracker.run_spend["hunter"], 1.0)
-                self.assertEqual(row["primary_email"], "meera@sungrid.in")
-                self.assertEqual(row["source_provider"], "hunter")
-                self.assertEqual(row["confidence"], "high")
+                self.assertIsNone(row["primary_email"])
+                self.assertEqual(row["alt_contacts"][0]["email"], "meera@sungrid.in")
+                self.assertEqual(row["alt_contacts"][0]["provider"], "hunter")
+                self.assertEqual(row["confidence"], "none")
 
     def test_snov_caches_oauth_token_and_disables_on_403(self):
         tracker = ce.CreditTracker(db=None, dry_run=True, limits={"snov": 50.0})
@@ -761,27 +781,12 @@ class TestBudgetFallbackAndExports(unittest.TestCase):
             _fake_resp(403, {"error": "forbidden"}),
         ]
         sess.get.return_value = _fake_resp(
-            200,
-            {
-                "status": "completed",
-                "data": {
-                    "company_size": 55,
-                    "emails": [
-                        {
-                            "firstName": "Dev",
-                            "lastName": "Kapoor",
-                            "position": "Recruiter",
-                            "email": "dev@greenco.io",
-                            "status": "valid",
-                        }
-                    ],
-                },
-            },
+            200, {"status": "completed", "data": {"size": "11-50"}},
         )
         snov = ce.SnovProvider("cid", "csec", tracker, session=sess)
         hc, cands = snov.enrich("greenco.io")
-        self.assertEqual(hc, 55)
-        self.assertEqual(len(cands), 1)
+        self.assertIsNone(hc)  # Size straddles 30, so no speculative reveal.
+        self.assertEqual(cands, [])
         self.assertFalse(snov.disabled)
 
         hc2, cands2 = snov.enrich("blocked.io")
@@ -869,7 +874,8 @@ class TestBudgetFallbackAndExports(unittest.TestCase):
                 rows = list(reader)
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["domain"], "sungrid.in")
-            self.assertEqual(rows[0]["primary_email"], "meera@sungrid.in")
+            self.assertEqual(rows[0]["primary_email"], "")
+            self.assertEqual(summary["jobs_with_target_email"], 0)
             self.assertEqual(json.loads(rows[0]["alt_contacts_json"]), [])
 
             # Also verify alt_contacts_json serialization when alts are present.
@@ -1288,7 +1294,7 @@ class TestWikidataAndCreditOpt(unittest.TestCase):
         # Contact-less Wikidata hit still records wikidata:<QID> in notes.
         empty_pick = ce.select_company_contact(
             "enterprise_gt300",
-            "hiring_manager_or_ta",
+            "hiring_manager",
             False,
             [],
             site_info={"wikidata_qid": "Q300"},
@@ -1329,40 +1335,26 @@ class TestWikidataAndCreditOpt(unittest.TestCase):
         self.assertIsNone(wd["employee_count"])
         self.assertEqual(wd["people"], [])
 
-    def test_jd_consensus_direct_email_skips_paid_providers(self):
-        apollo = MagicMock()
-        apollo.disabled = False
-        hunter = MagicMock()
-        hunter.disabled = False
-        snov = MagicMock()
-        snov.disabled = False
-        jd_cands = [
-            {
-                "name": "Priya Nair",
-                "title": "Hiring Contact (JD)",
-                "email": "priya@sunleaf.io",
-                "email_status": "unverified",
-                "provider": "jd_consensus",
-                "source_kind": "jd",
-                "jd_count": 2,
-            }
-        ]
-        with patch.object(ce, "check_mx_details", return_value=(True, "Google Workspace", ["aspmx.l.google.com"])):
-            row = ce.enrich_company(
-                "sunleaf.io",
-                {"company_name": "SunLeaf", "company_website": "https://sunleaf.io", "source_table": "jobs", "jobs_30d": 2, "departments": set()},
-                apollo=apollo,
-                hunter=hunter,
-                snov=snov,
-                skip_site_crawl=True,
-                skip_wikidata=True,
-                jd_candidates=jd_cands,
-            )
-        apollo.enrich.assert_not_called()
-        hunter.enrich.assert_not_called()
-        snov.enrich.assert_not_called()
+    def test_already_identified_founder_skips_paid_searches(self):
+        providers = [MagicMock(disabled=False) for _ in range(3)]
+        row = ce.enrich_company(
+            "sunleaf.io",
+            {"company_name": "SunLeaf", "company_website": "https://sunleaf.io",
+             "source_table": "jobs", "jobs_30d": 2, "departments": set()},
+            *providers,
+            precomputed_mx=(True, "Google Workspace"),
+            precomputed_site={"employee_count": 12, "headcount_source": "jsonld"},
+            precomputed_wikidata={},
+            jd_candidates=[{
+                "name": "Priya Nair", "title": "Founder",
+                "email": "priya@sunleaf.io", "email_status": "verified",
+                "provider": "jd_founder", "source_kind": "jd",
+            }],
+        )
+        for provider in providers:
+            provider.enrich.assert_not_called()
         self.assertEqual(row["primary_email"], "priya@sunleaf.io")
-        self.assertEqual(row["source_provider"], "jd_consensus")
+        self.assertEqual(row["source_provider"], "jd_founder")
 
     def test_hunter_email_verifier_half_credit_budget_and_upgrade(self):
         tracker = ce.CreditTracker(db=None, dry_run=True, limits={"hunter": 0.5})
@@ -1412,7 +1404,8 @@ class TestWikidataAndCreditOpt(unittest.TestCase):
                 200,
                 text=(
                     '<html><head><script type="application/ld+json">'
-                    '{"@type":"Organization","numberOfEmployees":40,"sameAs":["https://www.linkedin.com/company/fastco"]}'
+                    '{"@type":"Organization","numberOfEmployees":14,"founder":'
+                    '{"name":"Maya Sen","jobTitle":"CEO","email":"maya@fastco.io"}}'
                     '</script></head><body><a href="mailto:maya@fastco.io">Maya</a><a href="/team">Team</a></body></html>'
                 ),
                 headers={"Content-Type": "text/html"},
@@ -1423,6 +1416,7 @@ class TestWikidataAndCreditOpt(unittest.TestCase):
         with patch.object(ce.socket, "getaddrinfo", side_effect=_fake_addrinfo):
             info = ce.crawl_company_site("fastco.io", "https://fastco.io", session=sess)
         self.assertEqual(info["pages_fetched"], 1)
+        self.assertEqual(ce.role_category(info["people"][0]["title"]), "founder")
         self.assertNotIn("https://fastco.io/team", requested)
 
         # Deadline exceeded skips remaining discovered pages.
@@ -1439,7 +1433,7 @@ class TestWikidataAndCreditOpt(unittest.TestCase):
         with patch.object(ce.socket, "getaddrinfo", side_effect=_fake_addrinfo), \
              patch.object(ce.time, "monotonic", side_effect=lambda: next(fake_mono, 130.0)):
             info2 = ce.crawl_company_site("slowco.io", "https://slowco.io", session=sess2, deadline_sec=10.0)
-        self.assertEqual(info2["pages_fetched"], 1)
+        self.assertEqual(info2["pages_fetched"], 0)
         self.assertNotIn("https://slowco.io/team", requested)
 
 
@@ -1594,7 +1588,7 @@ class TestEnrichmentReport(unittest.TestCase):
             {
                 "domain": "p0.io", "company_name": "P0 Co", "jobs_30d": 4,
                 "primary_name": "Priya", "primary_email": "priya@p0.io",
-                "primary_email_type": "hiring_manager_jd", "primary_email_verified": "mx_valid", "mx_valid": True,
+                "primary_email_type": "hiring_manager_jd", "primary_email_verified": "verified", "mx_valid": True,
             },
             {
                 "domain": "p1.io", "company_name": "P1 Co", "jobs_30d": 3,
@@ -1618,7 +1612,7 @@ class TestEnrichmentReport(unittest.TestCase):
         row_blob = next(json.loads(b) for b in parser.json_scripts if isinstance(json.loads(b), list))
         by_dom = {r["domain"]: r["priority"] for r in row_blob}
         self.assertEqual(by_dom, {"p0.io": "p0", "p1.io": "p1", "p2.io": "p2", "p3.io": "p3"})
-        self.assertIn("P0 Ready to email", html_doc)
+        self.assertIn("P0 Verified address", html_doc)
         self.assertIn("P1 Connect on LinkedIn", html_doc)
         self.assertIn("P2 Generic inbox", html_doc)
         self.assertIn("P3 Needs research", html_doc)

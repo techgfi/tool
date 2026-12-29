@@ -11,7 +11,7 @@ on:
       days:
         description: "Lookback window in days (0 = all live jobs)"
         type: string
-        default: "30"
+        default: "0"
       limit:
         description: "Max domains to enrich (0 = no cap)"
         type: string
@@ -20,8 +20,12 @@ on:
         description: "Validate configured API keys only (no enrichment or writes)"
         type: boolean
         default: false
+      skip_paid:
+        description: "Skip Apollo, Hunter, and Snov calls (free signals only)"
+        type: boolean
+        default: false
       sync_zoho:
-        description: "Run Zoho Sheet sync (dry-run preview when dry_run=true)"
+        description: "Run Zoho Sheet sync preview on dry_run (always runs live when creds exist)"
         type: boolean
         default: false
       refresh_days:
@@ -37,7 +41,7 @@ on:
         type: boolean
         default: false
       zoho_verify:
-        description: "Verify Zoho OAuth, tab access, and Row 1 headers only (read-only)"
+        description: "Verify Zoho OAuth, Job Outreach tab, and Row 1 headers only (read-only)"
         type: boolean
         default: false
 
@@ -76,18 +80,19 @@ jobs:
           HUNTER_MONTHLY_LIMIT: ${{ vars.HUNTER_MONTHLY_LIMIT || '50' }}
           SNOV_MONTHLY_LIMIT: ${{ vars.SNOV_MONTHLY_LIMIT || '50' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
-          DAYS: ${{ inputs.days || '30' }}
+          DAYS: ${{ inputs.days || '0' }}
           LIMIT: ${{ inputs.limit || '0' }}
           REFRESH_DAYS: ${{ inputs.refresh_days || '90' }}
           ONLY_MISSING_HEADCOUNT: ${{ inputs.only_missing_headcount || 'false' }}
           ONLY_MISSING_CONTACTS: ${{ inputs.only_missing_contacts || 'false' }}
+          SKIP_PAID: ${{ inputs.skip_paid || 'false' }}
           SMOKE_TEST: ${{ inputs.smoke_test || 'false' }}
         run: |
           mkdir -p artifacts
           if [ "$SMOKE_TEST" = "true" ]; then
             python contact_enrichment.py --smoke-test --summary-out artifacts/summary.json
           else
-            args=(--days "$DAYS" --refresh-days "$REFRESH_DAYS" --csv-out artifacts/contacts_export.csv --summary-out artifacts/summary.json)
+            args=(--days "$DAYS" --refresh-days "$REFRESH_DAYS" --summary-out artifacts/summary.json)
             if [ "$DRY_RUN" = "true" ]; then
               args+=(--dry-run)
             fi
@@ -100,22 +105,13 @@ jobs:
             if [ "$ONLY_MISSING_CONTACTS" = "true" ]; then
               args+=(--only-missing-contacts)
             fi
+            if [ "$SKIP_PAID" = "true" ]; then
+              args+=(--skip-paid)
+            fi
             python contact_enrichment.py "${args[@]}"
           fi
 
-      - name: Build HTML outreach report
-        if: inputs.smoke_test != true && inputs.zoho_verify != true
-        run: |
-          if [ -f artifacts/contacts_export.csv ]; then
-            python enrichment_report.py \
-              --csv artifacts/contacts_export.csv \
-              --summary artifacts/summary.json \
-              --out artifacts/outreach_report.html
-          else
-            echo "No contacts CSV produced; skipping HTML report."
-          fi
-
-      - name: Sync contacts to Zoho Sheet
+      - name: Sync job outreach to Zoho Sheet
         if: inputs.smoke_test != true
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -125,6 +121,7 @@ jobs:
           ZOHO_REFRESH_TOKEN: ${{ secrets.ZOHO_REFRESH_TOKEN }}
           ZOHO_WORKBOOK_ID: ${{ secrets.ZOHO_WORKBOOK_ID }}
           ZOHO_WORKSHEET_NAME: ${{ vars.ZOHO_WORKSHEET_NAME || 'Contacts' }}
+          ZOHO_JOBS_WORKSHEET_NAME: ${{ vars.ZOHO_JOBS_WORKSHEET_NAME || 'Job Outreach' }}
           ZOHO_DC: ${{ vars.ZOHO_DC || 'in' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
           SYNC_ZOHO: ${{ inputs.sync_zoho || 'false' }}
@@ -133,14 +130,14 @@ jobs:
           mkdir -p artifacts
           if [ "$ZOHO_VERIFY" = "true" ]; then
             rc=0
-            python zoho_sync.py --verify > artifacts/zoho_summary.json || rc=$?
+            python zoho_sync.py --mode jobs --verify > artifacts/zoho_summary.json || rc=$?
             cat artifacts/zoho_summary.json
             exit "$rc"
           fi
           if [ "$DRY_RUN" = "true" ]; then
-            if [ "$SYNC_ZOHO" = "true" ] && [ -f artifacts/contacts_export.csv ]; then
+            if [ "$SYNC_ZOHO" = "true" ]; then
               rc=0
-              python zoho_sync.py --dry-run --csv-in artifacts/contacts_export.csv > artifacts/zoho_summary.json || rc=$?
+              python zoho_sync.py --mode jobs --dry-run > artifacts/zoho_summary.json || rc=$?
               cat artifacts/zoho_summary.json
               exit "$rc"
             else
@@ -154,7 +151,7 @@ jobs:
           fi
           if [ "$SYNC_ZOHO" = "true" ] || [ "$has_zoho_creds" = "true" ]; then
             rc=0
-            python zoho_sync.py > artifacts/zoho_summary.json || rc=$?
+            python zoho_sync.py --mode jobs > artifacts/zoho_summary.json || rc=$?
             cat artifacts/zoho_summary.json
             exit "$rc"
           else
@@ -205,25 +202,30 @@ jobs:
                       f"| Unique domains | {data.get('unique_domains', 0)} |",
                       f"| Skipped (no domain) | {data.get('skipped_no_domain', 0)} |",
                       f"| Skipped (fresh / override) | {data.get('skipped_fresh_or_override', 0)} |",
+                      f"| Companies processed | {data.get('companies_processed', 0)} |",
+                      f"| Jobs with target email | {data.get('jobs_with_target_email', 0)} |",
+                      f"| Distinct target emails | {data.get('distinct_target_emails', 0)} |",
+                      f"| Verified unrestricted emails | {data.get('verified_unrestricted_emails', 0)} |",
+                      f"| Review leads | {data.get('review_leads', 0)} |",
+                      f"| Restricted jobs / emails | {data.get('restricted_jobs', 0)} / {data.get('restricted_emails', 0)} |",
+                      f"| Jobs needing research | {data.get('jobs_needing_research', 0)} |",
+                      f"| Job rows changed (Supabase) | {data.get('job_rows_changed', 0)} |",
                       f"| JD contacts found | {data.get('jd_contacts_found', 0)} |",
                       f"| JD direct emails | {data.get('jd_direct_emails', 0)} |",
-                      f"| Companies processed | {data.get('companies_processed', 0)} |",
-                      f"| Actionable contacts | {data.get('actionable_contacts', 0)} |",
-                      f"| Direct named emails | {data.get('direct_named_emails', 0)} |",
                       f"| Wikidata hits | {data.get('wikidata_hits', 0)} |",
-                      f"| SPA detected | {data.get('spa_detected', 0)} |",
                       f"| Hunter verifications | {data.get('hunter_verifications', 0)} |",
-                      f"| Upsert errors | {data.get('upsert_errors', 0)} |",
+                      f"| Missing descriptions | {data.get('missing_descriptions', 0)} |",
+                      f"| Upsert errors (company / job) | {data.get('company_write_failures', 0)} / {data.get('job_batch_failures', 0)} |",
                   ]
                   for label, key in (
-                      ("Confidence", "confidence"),
-                      ("Email types", "email_types"),
-                      ("Email status", "email_verified"),
-                      ("Providers", "providers"),
-                      ("Size buckets", "size_buckets"),
+                      ("Matched by role", "matched_by_role"),
+                      ("Job statuses", "job_statuses"),
+                      ("Job queues", "job_queues"),
+                      ("Target email checks", "target_email_checks"),
                       ("Headcount sources", "headcount_sources"),
                       ("Mail providers", "mail_providers"),
                       ("Credits spent", "credits_spent_this_run"),
+                      ("Provider status", "provider_status"),
                   ):
                       mapping = data.get(key)
                       if isinstance(mapping, dict) and mapping:
@@ -240,7 +242,7 @@ jobs:
                   z = json.loads(zp.read_text(encoding="utf-8"))
               except json.JSONDecodeError:
                   z = None
-              lines += ["", "### Zoho Sheet Sync", ""]
+              lines += ["", "### Zoho Sheet Sync (Job Outreach)", ""]
               if not isinstance(z, dict):
                   lines.append("_Could not parse `artifacts/zoho_summary.json`._")
               elif z.get("mode") == "verify":
@@ -248,6 +250,7 @@ jobs:
                   lines += [
                       f"Verify: **{status_text}**",
                       f"- Worksheet: `{z.get('worksheet_name', '')}` (`{z.get('dc', '')}`)",
+                      f"- Exists: `{z.get('worksheet_exists', '')}`",
                       f"- Blank sheet: `{z.get('blank_sheet', '')}`",
                       f"- Headers checked: `{z.get('headers_checked', 0)}`",
                   ]
@@ -260,27 +263,32 @@ jobs:
                       "| Metric | Value |",
                       "| :--- | ---: |",
                       f"| Mode | {'dry_run' if z.get('dry_run') else 'live'} |",
-                      f"| Pending rows | {z.get('pending_rows', 0)} |",
-                      f"| Filtered non-actionable | {z.get('filtered_non_actionable', 0)} |",
-                      f"| Rows synced | {z.get('rows_synced', 0)} |",
-                      f"| Rows failed | {z.get('rows_failed', 0)} |",
+                      f"| Worksheet | {z.get('worksheet_name', '')} |",
+                      f"| Created tab / initialized headers | {z.get('created_worksheet', False)} / {z.get('initialized_headers', False)} |",
+                      f"| Live jobs evaluated | {z.get('pending_rows', 0)} |",
+                      f"| Matched jobs / distinct emails | {z.get('matched_jobs', 0)} / {z.get('distinct_target_emails', 0)} |",
+                      f"| Restricted jobs | {z.get('restricted_jobs', 0)} |",
+                      f"| Add / update / close / unchanged | {z.get('rows_to_add', 0)} / {z.get('rows_to_update', 0)} / {z.get('rows_marked_closed', 0)} / {z.get('rows_unchanged', 0)} |",
+                      f"| Rows synced / failed | {z.get('rows_synced', 0)} / {z.get('rows_failed', 0)} |",
                       f"| Batches succeeded / failed | {z.get('batches_succeeded', 0)} / {z.get('batches_failed', 0)} |",
-                      f"| Supabase rows marked | {z.get('supabase_updated', 0)} |",
                   ]
+                  qc = z.get("queue_counts")
+                  if isinstance(qc, dict) and qc:
+                      lines.append(
+                          f"| Queues | {', '.join(f'{k}: {v}' for k, v in sorted(qc.items()))} |"
+                      )
 
           with open(summary_path, "a", encoding="utf-8") as f:
               f.write("\n".join(lines) + "\n")
           PY
 
-      - name: Upload enrichment artifacts
+      - name: Upload run metadata (no contact data)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: contact-enrichment-artifacts-${{ github.run_id }}
+          name: contact-enrichment-summary-${{ github.run_id }}
           path: |
-            artifacts/contacts_export.csv
             artifacts/summary.json
-            artifacts/outreach_report.html
             artifacts/zoho_summary.json
           if-no-files-found: warn
           retention-days: 30
