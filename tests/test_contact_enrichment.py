@@ -1,0 +1,1247 @@
+import csv
+import io
+import json
+import os
+import re
+import socket
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
+from unittest.mock import MagicMock, patch
+
+import contact_enrichment as ce
+import enrichment_report as er
+import zoho_sync as zs
+
+
+def _fake_resp(status_code=200, json_data=None, text="", headers=None, content=None):
+    r = MagicMock()
+    r.status_code = status_code
+    r.json.return_value = {} if json_data is None else json_data
+    r.text = text
+    if content is not None:
+        r.content = content
+    elif json_data is not None:
+        r.content = json.dumps(json_data).encode("utf-8")
+    else:
+        r.content = text.encode("utf-8")
+    r.headers = {"Content-Type": "application/json"} if headers is None else headers
+    r.encoding = "utf-8"
+    r.iter_content.return_value = [r.content] if r.content else []
+    return r
+
+
+class _FakeClock:
+    def __init__(self, start=1000.0):
+        self.now = float(start)
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class _FakeSupabaseTable:
+    def __init__(self, name, store, fail_on=None):
+        self.name = name
+        self.store = store
+        self.fail_on = fail_on or set()
+        self._op = None
+        self._payload = None
+        self._in_filters = {}
+        self._range = None
+
+    def select(self, *_args, **_kwargs):
+        self._op = "select"
+        return self
+
+    def order(self, *_args, **_kwargs):
+        return self
+
+    def eq(self, *_args, **_kwargs):
+        return self
+
+    def gte(self, *_args, **_kwargs):
+        return self
+
+    def in_(self, col, vals):
+        self._in_filters[col] = list(vals)
+        return self
+
+    def range(self, start, end):
+        self._range = (start, end)
+        return self
+
+    def upsert(self, payload, **_kwargs):
+        self._op = "upsert"
+        self._payload = payload
+        return self
+
+    def insert(self, payload, **_kwargs):
+        self._op = "insert"
+        self._payload = payload
+        return self
+
+    def update(self, payload, **_kwargs):
+        self._op = "update"
+        self._payload = payload
+        return self
+
+    def execute(self):
+        self.store.calls.append((self._op, self.name, self._payload, dict(self._in_filters)))
+        if (self._op, self.name) in self.fail_on:
+            raise RuntimeError(f"Simulated {self._op} failure on {self.name}")
+        resp = MagicMock()
+        if self._op == "select":
+            rows = list(self.store.tables.get(self.name, []))
+            for col, vals in self._in_filters.items():
+                val_set = set(vals)
+                rows = [r for r in rows if r.get(col) in val_set]
+            if self._range is not None:
+                start, end = self._range
+                rows = rows[start : end + 1]
+            resp.data = rows
+            return resp
+        if self._op == "update" and self.name == "company_contacts":
+            domains = self._in_filters.get("domain", [])
+            self.store.updated_domains.append((list(domains), dict(self._payload or {})))
+            resp.data = []
+            return resp
+        resp.data = []
+        return resp
+
+
+class _FakeSupabaseDB:
+    def __init__(self, tables=None, fail_on=None):
+        self.tables = tables or {}
+        self.fail_on = fail_on or set()
+        self.calls = []
+        self.updated_domains = []
+
+    def table(self, name):
+        return _FakeSupabaseTable(name, self, fail_on=self.fail_on)
+
+    def write_calls(self):
+        return [c for c in self.calls if c[0] in {"upsert", "insert", "update", "delete"}]
+
+
+class _HTMLAuditParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.external_scripts = []
+        self.external_links = []
+        self.unsafe_hrefs = []
+        self.json_scripts = []
+        self.inline_scripts = []
+        self.styles = []
+        self.svgs = 0
+        self._in_script = False
+        self._script_type = ""
+        self._in_style = False
+        self._buf = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        t = tag.lower()
+        if t == "script":
+            src = attr_map.get("src", "").strip()
+            if src and re.match(r"^(?:https?:)?//", src, re.I):
+                self.external_scripts.append(src)
+            self._in_script = True
+            self._script_type = attr_map.get("type", "").lower()
+            self._buf = []
+        elif t == "link":
+            href = attr_map.get("href", "").strip()
+            if href and re.match(r"^(?:https?:)?//", href, re.I):
+                self.external_links.append(href)
+        elif t == "style":
+            self._in_style = True
+            self._buf = []
+        elif t == "svg":
+            self.svgs += 1
+        elif t == "a":
+            href = attr_map.get("href", "").strip()
+            if href and not href.startswith("#"):
+                if re.match(r"^\s*(?:javascript|data|file|vbscript):", href, re.I):
+                    self.unsafe_hrefs.append(href)
+
+    def handle_data(self, data):
+        if self._in_script or self._in_style:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == "script" and self._in_script:
+            text = "".join(self._buf)
+            if "application/json" in self._script_type:
+                self.json_scripts.append(text)
+            elif text.strip():
+                self.inline_scripts.append(text)
+            self._in_script = False
+            self._script_type = ""
+            self._buf = []
+        elif t == "style" and self._in_style:
+            self.styles.append("".join(self._buf))
+            self._in_style = False
+            self._buf = []
+
+
+class TestDomainAndGrouping(unittest.TestCase):
+    def test_strips_tracking_params_skips_ats_hosts_and_dedupes_multi_name(self):
+        jobs = [
+            {
+                "source_table": "jobs",
+                "job_id": 1,
+                "company_name": "Acme Solar",
+                "company_website": "https://www.acmesolar.in/?ref=growthforimpact.co&utm_source=gfi&utm_medium=web",
+                "department": "Engineering",
+                "published_at": "2026-12-20",
+            },
+            {
+                "source_table": "jobs",
+                "job_id": 2,
+                "company_name": "Acme Solar Pvt Ltd",
+                "company_website": "https://acmesolar.in/careers?ref=growthforimpact.co&utm_campaign=fall",
+                "department": "Operations",
+                "published_at": "2026-12-21",
+            },
+            {
+                "source_table": "jobs_sustain",
+                "job_id": 3,
+                "company_name": "LinkedIn Hosted",
+                "company_website": "https://www.linkedin.com/company/foo/?ref=growthforimpact.co",
+                "department": "",
+                "published_at": "2026-12-21",
+            },
+            {
+                "source_table": "jobs",
+                "job_id": 4,
+                "company_name": "Greenhouse ATS",
+                "company_website": "https://boards.greenhouse.io/somecompany",
+                "department": "Product",
+                "published_at": "2026-12-22",
+            },
+            {
+                "source_table": "jobs",
+                "job_id": 5,
+                "company_name": "Lever ATS",
+                "company_website": "https://jobs.lever.co/othercompany",
+                "department": "Sales",
+                "published_at": "2026-12-22",
+            },
+        ]
+        groups, skipped = ce.group_jobs_by_domain(jobs, today=datetime(2026, 12, 29).date())
+        self.assertEqual(skipped, 3)
+        self.assertEqual(list(groups.keys()), ["acmesolar.in"])
+        self.assertEqual(groups["acmesolar.in"]["company_name"], "Acme Solar")
+        self.assertEqual(groups["acmesolar.in"]["jobs_30d"], 2)
+        self.assertEqual(groups["acmesolar.in"]["departments"], {"Engineering", "Operations"})
+
+
+class TestSSRFGuard(unittest.TestCase):
+    def test_rejects_local_private_metadata_and_non_http_urls(self):
+        blocked = [
+            "http://localhost/admin",
+            "http://sub.localhost/test",
+            "http://127.0.0.1:8080/health",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://172.16.0.5/metrics",
+            "http://192.168.1.10/router",
+            "http://[::1]/loopback",
+            "http://[::ffff:127.0.0.1]/mapped",
+            "file:///etc/passwd",
+            "ftp://example.com/data",
+            "javascript:alert(1)",
+            "https://user:pass@example.com/",
+            "https://printer.local/",
+            "https://db.internal/",
+            "http://intranet/",
+        ]
+        for url in blocked:
+            with self.subTest(url=url):
+                self.assertFalse(ce.is_safe_public_url(url, resolve_dns=False))
+
+    def test_dns_check_and_redirect_ssrf_blocked(self):
+        def _fake_addrinfo(host, *_args, **_kwargs):
+            ip = "10.20.30.40" if host == "rebind.example" else "93.184.216.34"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+        with patch.object(ce.socket, "getaddrinfo", side_effect=_fake_addrinfo):
+            self.assertFalse(ce.is_safe_public_url("https://rebind.example/", resolve_dns=True))
+            self.assertTrue(ce.is_safe_public_url("https://public.example/", resolve_dns=True))
+
+            sess = MagicMock()
+            sess.get.return_value = _fake_resp(
+                302,
+                text="",
+                headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+            )
+            final_url, body = ce._safe_get(sess, "https://public.example/")
+            self.assertIsNone(final_url)
+            self.assertIsNone(body)
+            self.assertEqual(sess.get.call_count, 1)
+
+    def test_robots_txt_enforced_after_apex_to_www_redirect(self):
+        def _fake_addrinfo(*_args, **_kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        requested = []
+
+        def _fake_get(url, **_kwargs):
+            requested.append(url)
+            if url == "https://acme.example/robots.txt":
+                return _fake_resp(200, text="User-agent: *\nAllow: /\n", headers={"Content-Type": "text/plain"})
+            if url == "https://acme.example/":
+                return _fake_resp(301, text="", headers={"Location": "https://www.acme.example/"})
+            if url == "https://www.acme.example/robots.txt":
+                return _fake_resp(200, text="User-agent: *\nDisallow: /team\n", headers={"Content-Type": "text/plain"})
+            if url == "https://www.acme.example/":
+                return _fake_resp(
+                    200,
+                    text='<html><body><a href="/team">Team</a><a href="/about">About</a></body></html>',
+                    headers={"Content-Type": "text/html"},
+                )
+            if url == "https://www.acme.example/about":
+                return _fake_resp(
+                    200,
+                    text="<html><body><p>We are a team of 40 people.</p></body></html>",
+                    headers={"Content-Type": "text/html"},
+                )
+            return _fake_resp(404, text="", headers={"Content-Type": "text/html"})
+
+        sess = MagicMock()
+        sess.get.side_effect = _fake_get
+        with patch.object(ce.socket, "getaddrinfo", side_effect=_fake_addrinfo):
+            info = ce.crawl_company_site("acme.example", "https://acme.example", session=sess)
+
+        self.assertEqual(requested.count("https://www.acme.example/robots.txt"), 1)
+        self.assertNotIn("https://www.acme.example/team", requested)
+        self.assertIn("https://www.acme.example/about", requested)
+        self.assertEqual(info["employee_count"], 40)
+
+    def test_boilerplate_substrings_and_subdomain_mx_fallback(self):
+        self.assertTrue(ce.is_boilerplate_email("grievances@farmersforforests.org"))
+        self.assertTrue(ce.is_boilerplate_email("jllinvestorrelations@jll.com"))
+        self.assertTrue(ce.is_generic_email("reachus@faclon.com"))
+
+        sess = MagicMock()
+        sess.get.side_effect = [
+            _fake_resp(200, {"Status": 0, "Answer": []}),
+            _fake_resp(200, {"Status": 0, "Answer": [{"type": 15, "data": "1 aspmx.l.google.com."}]}),
+        ]
+        self.assertEqual(
+            ce.check_mx_details("corporate.agrostar.in", session=sess),
+            (True, "Google Workspace", ["aspmx.l.google.com"]),
+        )
+
+
+class TestJDExtractionAndConsensus(unittest.TestCase):
+    def test_filters_english_and_german_eu_boilerplate_and_keeps_direct_recruiter(self):
+        html = """
+        <div>
+          <p>Report to Head of Grid Engineering.</p>
+          <p>To apply directly, contact Priya Nair at priya.nair@acmesolar.in</p>
+          <p>Profile: https://www.linkedin.com/in/priya-nair-hr/?trk=abc</p>
+          <p>For reasonable accommodation email hr@acmesolar.in or accessibility@acmesolar.in.</p>
+          <p>Privacy questions: privacy@acmesolar.in or dpo@acmesolar.in or no-reply@acmesolar.in</p>
+          <p>Datenschutzbeauftragter: datenschutz@acmesolar.in</p>
+          <p>Barrierefreiheit und Schwerbehinderung: sbv@acmesolar.in</p>
+          <p>Bei Fragen zur Schwerbehinderung wenden Sie sich an inklusion@acmesolar.in</p>
+          <p>Schwerbehinderung Hinweis: anna.schmidt@acmesolar.in</p>
+          <p>Betriebsrat Kontakt: betriebsrat@acmesolar.in</p>
+          <p>Report phishing or scam attempts to fraud@acmesolar.in</p>
+        </div>
+        """
+        res = ce.extract_jd_contacts(html, comp_domain="acmesolar.in")
+        self.assertIsNotNone(res)
+        self.assertEqual(res["contact_email"], "priya.nair@acmesolar.in")
+        self.assertEqual(res["contact_name"], "Priya Nair")
+        self.assertEqual(res["contact_linkedin_url"], "https://www.linkedin.com/in/priya-nair-hr")
+        self.assertIn("Report to Head of Grid Engineering", res["hiring_clue"])
+        self.assertEqual(res["emails"], ["priya.nair@acmesolar.in"])
+
+    def test_drops_email_appearing_only_on_accommodation_line(self):
+        text = "Equal opportunity employer. If you need disability accommodations, email talent@bigcorp.com."
+        res = ce.extract_jd_contacts(text, comp_domain="bigcorp.com")
+        self.assertIsNone(res)
+
+    def test_extracts_mailto_when_not_boilerplate(self):
+        html = '<p>Send resume: <a href="mailto:jobs@greengrid.io?subject=Role">email us</a></p>'
+        res = ce.extract_jd_contacts(html, comp_domain="greengrid.io")
+        self.assertEqual(res["contact_email"], "jobs@greengrid.io")
+
+    def test_extracts_obfuscated_emails_and_skips_prose(self):
+        text = (
+            "Reach out to Ananya Verma at ananya.verma [at] sunleaf [dot] io.\n"
+            "Meet us at office.com for coffee."
+        )
+        res = ce.extract_jd_contacts(text, comp_domain="sunleaf.io")
+        self.assertIsNotNone(res)
+        self.assertEqual(res["contact_email"], "ananya.verma@sunleaf.io")
+        self.assertEqual(res["emails"], ["ananya.verma@sunleaf.io"])
+
+        text_ger = "Bewerbung an max.mueller (at) klima-tech (dot) de"
+        res_ger = ce.extract_jd_contacts(text_ger, comp_domain="klima-tech.de")
+        self.assertEqual(res_ger["contact_email"], "max.mueller@klima-tech.de")
+
+    def test_multi_job_jd_consensus_feeds_company_contacts_as_hiring_manager_jd(self):
+        now = datetime(2026, 12, 29, tzinfo=timezone.utc)
+        jobs = [
+            {
+                "source_table": "jobs",
+                "job_id": 101,
+                "company_name": "SunLeaf Energy",
+                "company_website": "https://sunleaf.io",
+                "department": "Engineering",
+                "published_at": "2026-12-20",
+            },
+            {
+                "source_table": "jobs",
+                "job_id": 102,
+                "company_name": "SunLeaf Energy",
+                "company_website": "https://sunleaf.io",
+                "department": "Operations",
+                "published_at": "2026-12-21",
+            },
+            {
+                "source_table": "jobs",
+                "job_id": 103,
+                "company_name": "SunLeaf Energy",
+                "company_website": "https://sunleaf.io",
+                "department": "Sales",
+                "published_at": "2026-12-22",
+            },
+        ]
+        raw_descs = {
+            ("jobs", 101): "Talent acquisition lead: contact Priya Nair at priya.nair@sunleaf.io https://www.linkedin.com/in/priya-sunleaf",
+            ("jobs", 102): "Apply directly: email Priya Nair at priya.nair@sunleaf.io",
+            ("jobs", 103): "Questions? Email careers@sunleaf.io",
+        }
+        with patch.object(ce, "check_mx_details", return_value=(True, "Google Workspace", ["aspmx.l.google.com"])):
+            results, jd_rows, summary = ce.enrich_from_snapshot(
+                jobs,
+                raw_descs=raw_descs,
+                existing={},
+                skip_site_crawl=True,
+                dry_run=True,
+                max_workers=1,
+                now=now,
+            )
+
+        self.assertEqual(len(jd_rows), 3)
+        self.assertEqual(len(results), 1)
+        row = results[0]
+        self.assertEqual(row["primary_email"], "priya.nair@sunleaf.io")
+        self.assertEqual(row["primary_name"], "Priya Nair")
+        self.assertEqual(row["primary_email_type"], "hiring_manager_jd")
+        self.assertEqual(row["source_provider"], "jd_consensus")
+        self.assertEqual(row["primary_email_verified"], "mx_valid")
+        self.assertEqual(row["confidence"], "medium")
+        self.assertIn("jd_consensus (2 JDs)", row["notes"])
+        self.assertIn("mx:Google Workspace", row["notes"])
+        self.assertEqual(summary["jd_direct_emails"], 3)
+        self.assertEqual(summary["mail_providers"], {"Google Workspace": 1})
+
+
+class TestJsonLDAndHeadcount(unittest.TestCase):
+    def test_parses_jsonld_organization_and_skips_boilerplate_contact_point(self):
+        html = """
+        <html>
+          <head>
+            <meta name="description" content="Climate analytics startup with a team of 42 engineers." />
+            <script type="application/ld+json">
+            {
+              "@context": "https://schema.org",
+              "@type": "Organization",
+              "name": "GreenPulse",
+              "email": "hello@greenpulse.io",
+              "numberOfEmployees": {"@type": "QuantitativeValue", "minValue": 30, "maxValue": 50},
+              "sameAs": [
+                "https://twitter.com/greenpulse",
+                "https://www.linkedin.com/company/greenpulse/"
+              ],
+              "contactPoint": [
+                {"@type": "ContactPoint", "contactType": "privacy", "email": "dpo@greenpulse.io"},
+                {"@type": "ContactPoint", "contactType": "recruiting", "email": "careers@greenpulse.io"}
+              ],
+              "founder": {
+                "@type": "Person",
+                "name": "Aarav Mehta",
+                "jobTitle": "Co-Founder & CEO",
+                "email": "aarav@greenpulse.io",
+                "sameAs": ["https://www.linkedin.com/in/aarav-mehta"]
+              }
+            }
+            </script>
+          </head>
+          <body></body>
+        </html>
+        """
+        parsed = ce.parse_jsonld_and_meta(html)
+        self.assertEqual(parsed["employee_count"], 40)
+        self.assertEqual(parsed["company_linkedin_url"], "https://www.linkedin.com/company/greenpulse")
+        self.assertEqual(parsed["emails"], ["hello@greenpulse.io", "careers@greenpulse.io"])
+        self.assertEqual(len(parsed["people"]), 1)
+        self.assertEqual(parsed["people"][0]["name"], "Aarav Mehta")
+        self.assertEqual(parsed["people"][0]["email"], "aarav@greenpulse.io")
+        self.assertEqual(parsed["people"][0]["linkedin_url"], "https://www.linkedin.com/in/aarav-mehta")
+        self.assertIn("team of 42 engineers", parsed["meta_text"])
+
+    def test_headcount_regex_catches_real_sizes_and_rejects_false_positives(self):
+        positives = [
+            ("We are a team of 45 people building solar grids.", 45),
+            ("With over 120 employees worldwide, we move fast.", 120),
+            ("A 28-person startup transforming carbon accounting.", 28),
+            ("Company size: 20-40", 30),
+            ("Wir beschäftigen 85 Mitarbeiterinnen in Berlin.", 85),
+        ]
+        for text, expected in positives:
+            with self.subTest(text=text):
+                self.assertEqual(ce.extract_headcount_from_text(text), expected)
+
+        negatives = [
+            "Over 20 years of experience in renewable energy.",
+            "Operating in more than 50 countries across Europe and Asia.",
+            "We have 50 offices globally.",
+            "We have impacted 10,000 people across rural India.",
+            "Serving 500,000 people with clean water.",
+        ]
+        for text in negatives:
+            with self.subTest(text=text):
+                self.assertIsNone(ce.extract_headcount_from_text(text))
+
+    def test_site_people_and_page_discovery_limits(self):
+        html = """
+        <html><body>
+          <div class="card">
+            <h3>Maya Sen</h3>
+            <p>Co-Founder & CEO</p>
+            <a href="https://www.linkedin.com/in/maya-sen">LinkedIn</a>
+            <a href="mailto:maya@acme.io">Email</a>
+          </div>
+          <p>Former Advisor: John Doe</p>
+          <p>Geschäftsführer: Lukas Weber</p>
+          <a href="/team">Team</a>
+          <a href="/leadership">Leadership</a>
+          <a href="/founders">Founders</a>
+          <a href="/people">People</a>
+          <a href="/about">About</a>
+          <a href="/about-us">About Us</a>
+          <a href="/contact">Contact</a>
+          <a href="/careers">Careers</a>
+          <a href="/impressum">Impressum</a>
+          <a href="https://otherdomain.com/team">External</a>
+        </body></html>
+        """
+        people = ce.extract_site_people(html, domain="acme.io")
+        names = {p["name"] for p in people}
+        self.assertIn("Maya Sen", names)
+        self.assertIn("Lukas Weber", names)
+        self.assertNotIn("John Doe", names)
+
+        urls = ce.discover_site_pages(html, "https://acme.io/", "acme.io", max_pages=8)
+        self.assertEqual(len(urls), 7)
+        self.assertTrue(all("otherdomain.com" not in u for u in urls))
+
+
+class TestSizeRankingConfidenceAndMX(unittest.TestCase):
+    def test_classify_size_boundaries(self):
+        self.assertEqual(ce.classify_size(None), ("unknown", "unknown", False))
+        self.assertEqual(ce.classify_size(0), ("unknown", "unknown", False))
+        self.assertEqual(ce.classify_size(12), ("startup_lt30", "founder", False))
+        self.assertEqual(ce.classify_size(20), ("startup_lt30", "founder", True))
+        self.assertEqual(ce.classify_size(29), ("startup_lt30", "founder", True))
+        self.assertEqual(ce.classify_size(30), ("mid_30_300", "hiring_manager_or_ta", True))
+        self.assertEqual(ce.classify_size(45), ("mid_30_300", "hiring_manager_or_ta", True))
+        self.assertEqual(ce.classify_size(46), ("mid_30_300", "hiring_manager_or_ta", False))
+        self.assertEqual(ce.classify_size(300), ("mid_30_300", "hiring_manager_or_ta", False))
+        self.assertEqual(ce.classify_size(301), ("enterprise_gt300", "hiring_manager_or_ta", False))
+
+    def test_startup_picks_founder(self):
+        cands = [
+            {"name": "Riya", "title": "Talent Acquisition Manager", "email": "riya@s.io", "email_status": "verified", "provider": "apollo"},
+            {"name": "Aarav", "title": "Co-Founder & CEO", "email": "aarav@s.io", "email_status": "verified", "provider": "apollo"},
+        ]
+        out = ce.select_company_contact("startup_lt30", "founder", False, cands, mx_valid=True)
+        self.assertEqual(out["primary_name"], "Aarav")
+        self.assertEqual(out["primary_email_type"], "founder_or_exec")
+        self.assertEqual(out["primary_email_verified"], "verified")
+        self.assertEqual(out["confidence"], "high")
+
+    def test_mid_enterprise_picks_recruiter_first(self):
+        cands = [
+            {"name": "Boss", "title": "Co-Founder & CEO", "email": "boss@m.io", "email_status": "verified", "provider": "apollo"},
+            {"name": "Eng Lead", "title": "Head of Engineering", "email": "eng@m.io", "email_status": "verified", "provider": "apollo"},
+            {"name": "HR Lead", "title": "HR Manager", "email": "hr.lead@m.io", "email_status": "verified", "provider": "apollo"},
+            {"name": "Recruiter", "title": "Senior Talent Acquisition Partner", "email": "ta@m.io", "email_status": "verified", "provider": "apollo"},
+        ]
+        out = ce.select_company_contact("mid_30_300", "hiring_manager_or_ta", False, cands, mx_valid=True)
+        self.assertEqual(out["primary_name"], "Recruiter")
+        self.assertEqual(out["primary_email_type"], "recruiting_hr")
+        self.assertEqual(out["confidence"], "high")
+
+    def test_fuzzy_bucket_keeps_opposite_role_in_alts(self):
+        cands = [
+            {"name": "Founder", "title": "Founder", "email": "f@x.io", "email_status": "verified", "provider": "apollo"},
+            {"name": "TA", "title": "Technical Recruiter", "email": "ta@x.io", "email_status": "verified", "provider": "apollo"},
+            {"name": "Founder 2", "title": "Co-Founder", "email": "f2@x.io", "email_status": "verified", "provider": "apollo"},
+        ]
+        out = ce.select_company_contact("startup_lt30", "founder", True, cands, mx_valid=True)
+        self.assertEqual(out["primary_name"], "Founder")
+        self.assertEqual(out["alt_contacts"][0]["name"], "TA")
+        self.assertIn("Fuzzy headcount", out["notes"])
+
+    def test_honest_confidence_and_email_verified_tags(self):
+        verified = ce.select_company_contact(
+            "startup_lt30",
+            "founder",
+            False,
+            [{"name": "A", "title": "Founder", "email": "a@s.io", "email_status": "verified", "provider": "apollo"}],
+            mx_valid=True,
+        )
+        self.assertEqual((verified["primary_email_verified"], verified["confidence"]), ("verified", "high"))
+
+        mx_only = ce.select_company_contact(
+            "startup_lt30",
+            "founder",
+            False,
+            [{"name": "B", "title": "Founder", "email": "b@s.io", "email_status": "unverified", "provider": "site_crawl"}],
+            mx_valid=True,
+        )
+        self.assertEqual((mx_only["primary_email_verified"], mx_only["confidence"]), ("mx_valid", "medium"))
+
+        inbox_only = ce.select_company_contact(
+            "unknown",
+            "unknown",
+            False,
+            [],
+            site_info={"emails": ["careers@acme.io"]},
+            mx_valid=True,
+        )
+        self.assertEqual(inbox_only["primary_email_type"], "general_inbox")
+        self.assertEqual(inbox_only["primary_email_verified"], "mx_valid")
+        self.assertEqual(inbox_only["confidence"], "low")
+
+        li_only = ce.select_company_contact(
+            "startup_lt30",
+            "founder",
+            False,
+            [{"name": "Maya", "title": "Founder", "linkedin_url": "https://www.linkedin.com/in/maya-s", "provider": "apollo"}],
+            mx_valid=True,
+        )
+        self.assertEqual(li_only["primary_email_type"], "none")
+        self.assertEqual(li_only["primary_email_verified"], "unknown")
+        self.assertEqual(li_only["confidence"], "low")
+        self.assertIn("linkedin_only", li_only["notes"])
+
+        none_out = ce.select_company_contact("unknown", "unknown", False, [], mx_valid=False)
+        self.assertEqual(none_out["primary_email_type"], "none")
+        self.assertEqual(none_out["confidence"], "none")
+
+    def test_mx_null_mx_nxdomain_and_provider_detection(self):
+        sess = MagicMock()
+        # RFC 7505 Null MX ("0 .")
+        sess.get.return_value = _fake_resp(200, {"Status": 0, "Answer": [{"type": 15, "data": "0 ."}]})
+        self.assertEqual(ce.check_mx_details("nullmx.example", session=sess), (False, None, []))
+
+        # NXDOMAIN
+        sess.get.return_value = _fake_resp(200, {"Status": 3, "Answer": []})
+        self.assertEqual(ce.check_mx_details("missing.example", session=sess), (False, None, []))
+
+        # Empty answer with NOERROR
+        sess.get.return_value = _fake_resp(200, {"Status": 0, "Answer": []})
+        self.assertEqual(ce.check_mx_details("nomx.example", session=sess), (False, None, []))
+
+        # Microsoft 365
+        sess.get.return_value = _fake_resp(
+            200,
+            {"Status": 0, "Answer": [{"type": 15, "data": "10 acme-com.mail.protection.outlook.com."}]},
+        )
+        self.assertEqual(
+            ce.check_mx_details("acme.com", session=sess),
+            (True, "Microsoft 365", ["acme-com.mail.protection.outlook.com"]),
+        )
+        self.assertEqual(ce.detect_mail_provider(["mx.zoho.in"]), "Zoho")
+        self.assertEqual(ce.detect_mail_provider(["mail.protonmail.ch"]), "Proton")
+        self.assertEqual(ce.detect_mail_provider(["mx1.randomhost.net"]), "custom")
+
+    def test_stale_respects_manual_override_and_90_days(self):
+        now = datetime(2026, 12, 29, tzinfo=timezone.utc)
+        old = (now - timedelta(days=90)).isoformat()
+        day89 = (now - timedelta(days=89)).isoformat()
+        ancient = (now - timedelta(days=365)).isoformat()
+        self.assertTrue(ce._is_stale(None, 90, now))
+        self.assertTrue(ce._is_stale({"enriched_at": old, "manual_override": False}, 90, now))
+        self.assertFalse(ce._is_stale({"enriched_at": day89, "manual_override": False}, 90, now))
+        self.assertFalse(ce._is_stale({"enriched_at": ancient, "manual_override": True}, 90, now))
+        self.assertTrue(ce._is_stale({"enriched_at": "not-a-date", "manual_override": False}, 90, now))
+
+
+class TestBudgetFallbackAndExports(unittest.TestCase):
+    def test_credit_tracker_enforces_limit(self):
+        tracker = ce.CreditTracker(db=None, dry_run=True, limits={"hunter": 2.0})
+        self.assertTrue(tracker.can_spend("hunter", 1.0))
+        tracker.spend("hunter", 1.0)
+        tracker.spend("hunter", 1.0)
+        self.assertFalse(tracker.can_spend("hunter", 1.0))
+        self.assertEqual(tracker.remaining("hunter"), 0.0)
+
+    def test_apollo_403_health_and_search_fallback_to_hunter(self):
+        for fail_stage in ("health", "search"):
+            with self.subTest(fail_stage=fail_stage):
+                tracker = ce.CreditTracker(db=None, dry_run=True, limits={"apollo": 75.0, "hunter": 50.0})
+                apollo_sess = MagicMock()
+                if fail_stage == "health":
+                    apollo_sess.get.return_value = _fake_resp(403, {"error": "forbidden"})
+                    expected_status = "http_403_health"
+                else:
+                    apollo_sess.get.side_effect = [
+                        _fake_resp(200, {"is_logged_in": True}),
+                        _fake_resp(200, {"organization": {"estimated_num_employees": 120}}),
+                    ]
+                    apollo_sess.post.return_value = _fake_resp(403, {"error": "plan_required"})
+                    expected_status = "http_403_search"
+
+                apollo = ce.ApolloProvider("fake-apollo-key", tracker, session=apollo_sess)
+                hunter_sess = MagicMock()
+                hunter_sess.get.return_value = _fake_resp(
+                    200,
+                    {
+                        "data": {
+                            "emails": [
+                                {
+                                    "value": "meera@sungrid.in",
+                                    "first_name": "Meera",
+                                    "last_name": "Rao",
+                                    "position": "Talent Acquisition Lead",
+                                    "linkedin": "https://www.linkedin.com/in/meera-rao",
+                                    "verification": {"status": "valid"},
+                                }
+                            ]
+                        }
+                    },
+                )
+                hunter = ce.HunterProvider("fake-hunter-key", tracker, session=hunter_sess)
+
+                with patch.object(ce, "check_mx", return_value=True):
+                    row = ce.enrich_company(
+                        "sungrid.in",
+                        {"company_name": "SunGrid", "company_website": "https://sungrid.in", "source_table": "jobs", "jobs_30d": 3, "departments": set()},
+                        apollo=apollo,
+                        hunter=hunter,
+                        snov=None,
+                        skip_site_crawl=True,
+                    )
+
+                self.assertTrue(apollo.disabled)
+                self.assertEqual(tracker.last_status["apollo"], expected_status)
+                self.assertEqual(tracker.run_spend["hunter"], 1.0)
+                self.assertEqual(row["primary_email"], "meera@sungrid.in")
+                self.assertEqual(row["source_provider"], "hunter")
+                self.assertEqual(row["confidence"], "high")
+
+    def test_snov_caches_oauth_token_and_disables_on_403(self):
+        tracker = ce.CreditTracker(db=None, dry_run=True, limits={"snov": 50.0})
+        sess = MagicMock()
+        sess.post.side_effect = [
+            _fake_resp(200, {"access_token": "snov-tok-1"}),
+            _fake_resp(200, {"task_hash": "hash-1"}),
+            _fake_resp(403, {"error": "forbidden"}),
+        ]
+        sess.get.return_value = _fake_resp(
+            200,
+            {
+                "status": "completed",
+                "data": {
+                    "company_size": 55,
+                    "emails": [
+                        {
+                            "firstName": "Dev",
+                            "lastName": "Kapoor",
+                            "position": "Recruiter",
+                            "email": "dev@greenco.io",
+                            "status": "valid",
+                        }
+                    ],
+                },
+            },
+        )
+        snov = ce.SnovProvider("cid", "csec", tracker, session=sess)
+        hc, cands = snov.enrich("greenco.io")
+        self.assertEqual(hc, 55)
+        self.assertEqual(len(cands), 1)
+        self.assertFalse(snov.disabled)
+
+        hc2, cands2 = snov.enrich("blocked.io")
+        self.assertIsNone(hc2)
+        self.assertEqual(cands2, [])
+        self.assertTrue(snov.disabled)
+        self.assertEqual(tracker.last_status["snov"], "http_403_start")
+        # OAuth endpoint called exactly once across both domain lookups.
+        oauth_calls = [c for c in sess.post.call_args_list if "oauth/access_token" in c.args[0]]
+        self.assertEqual(len(oauth_calls), 1)
+
+    def test_request_with_retry_handles_429_backoff_and_does_not_retry_403(self):
+        sess = MagicMock()
+        sess.get.side_effect = [
+            _fake_resp(429, {"error": "rate_limit"}, headers={"Retry-After": "1.5"}),
+            _fake_resp(200, {"ok": True}),
+        ]
+        with patch.object(ce.time, "sleep") as sleep_mock:
+            resp = ce._request_with_retry("get", "https://api.example/x", session=sess, max_retries=2, base_delay=0.5)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(sess.get.call_count, 2)
+        sleep_mock.assert_called_once_with(1.5)
+
+        sess403 = MagicMock()
+        sess403.get.return_value = _fake_resp(403, {"error": "denied"})
+        with patch.object(ce.time, "sleep") as sleep_mock:
+            resp = ce._request_with_retry("get", "https://api.example/x", session=sess403, max_retries=2)
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(sess403.get.call_count, 1)
+        sleep_mock.assert_not_called()
+
+    def test_csv_export_summary_json_and_dry_run_zero_writes(self):
+        fake_db = _FakeSupabaseDB(
+            tables={
+                "jobs_uploadable_wp": [
+                    {
+                        "source_table": "jobs",
+                        "job_id": 1,
+                        "company_name": "SunGrid",
+                        "company_website": "https://sungrid.in",
+                        "department": "Engineering",
+                        "published_at": datetime.now(timezone.utc).date().isoformat(),
+                    }
+                ],
+                "company_contacts": [],
+                "jobs": [
+                    {
+                        "id": 1,
+                        "original_description": "Reach out to Meera Rao at meera@sungrid.in",
+                    }
+                ],
+            }
+        )
+        with tempfile.TemporaryDirectory() as td:
+            csv_path = os.path.join(td, "sub", "contacts.csv")
+            sum_path = os.path.join(td, "sub", "summary.json")
+            args = ce.parse_args(
+                ["--dry-run", "--skip-site-crawl", "--max-workers", "1", "--csv-out", csv_path, "--summary-out", sum_path]
+            )
+            buf = io.StringIO()
+            with patch.object(ce, "check_mx_details", return_value=(True, "Zoho", ["mx.zoho.in"])), \
+                 patch.dict(os.environ, {"APOLLO_API_KEY": "", "HUNTER_API_KEY": "", "SNOV_CLIENT_ID": "", "SNOV_CLIENT_SECRET": ""}), \
+                 redirect_stdout(buf):
+                summary = ce.run_pipeline(args, db=fake_db)
+
+            self.assertEqual(fake_db.write_calls(), [])
+            self.assertTrue(summary["dry_run"])
+            expected_keys = {
+                "generated_at", "dry_run", "live_jobs", "unique_domains", "skipped_no_domain",
+                "skipped_fresh_or_override", "jd_contacts_found", "jd_direct_emails",
+                "companies_processed", "actionable_contacts", "direct_named_emails",
+                "headcount_sources", "mail_providers", "confidence", "email_types",
+                "email_verified", "providers", "size_buckets", "mx_valid", "upsert_errors",
+                "providers_enabled", "credits_spent_this_run", "provider_status",
+            }
+            self.assertTrue(expected_keys.issubset(summary.keys()))
+
+            with open(sum_path, encoding="utf-8") as f:
+                disk_summary = json.load(f)
+            self.assertEqual(disk_summary["companies_processed"], 1)
+
+            with open(csv_path, newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                self.assertEqual(reader.fieldnames, ce.CSV_FIELDS)
+                rows = list(reader)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["domain"], "sungrid.in")
+            self.assertEqual(rows[0]["primary_email"], "meera@sungrid.in")
+            self.assertEqual(json.loads(rows[0]["alt_contacts_json"]), [])
+
+            # Also verify alt_contacts_json serialization when alts are present.
+            alt_csv = os.path.join(td, "alts.csv")
+            ce.write_csv(
+                [{
+                    "domain": "sungrid.in",
+                    "company_name": "SunGrid",
+                    "alt_contacts": [{"name": "Alt", "email": "alt@sungrid.in"}],
+                }],
+                alt_csv,
+            )
+            with open(alt_csv, newline="", encoding="utf-8") as f:
+                alt_rows = list(csv.DictReader(f))
+            self.assertEqual(alt_rows[0]["alt_contacts_count"], "1")
+            self.assertEqual(json.loads(alt_rows[0]["alt_contacts_json"]), [{"name": "Alt", "email": "alt@sungrid.in"}])
+
+
+class TestZohoSync(unittest.TestCase):
+    def test_missing_creds_clean_noop_exit(self):
+        buf = io.StringIO()
+        with patch.dict(os.environ, {}, clear=True), redirect_stdout(buf):
+            rc = zs.main([])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload["skipped"])
+        self.assertEqual(payload["reason"], "missing_zoho_credentials")
+        self.assertEqual(len(payload["missing"]), 4)
+
+    def test_dc_host_mapping(self):
+        self.assertEqual(
+            zs.resolve_zoho_hosts("in"),
+            ("in", ("https://accounts.zoho.in", "https://sheet.zoho.in")),
+        )
+        self.assertEqual(
+            zs.resolve_zoho_hosts("com"),
+            ("com", ("https://accounts.zoho.com", "https://sheet.zoho.com")),
+        )
+        self.assertEqual(
+            zs.resolve_zoho_hosts("eu"),
+            ("eu", ("https://accounts.zoho.eu", "https://sheet.zoho.eu")),
+        )
+        self.assertEqual(
+            zs.resolve_zoho_hosts("com.au"),
+            ("com.au", ("https://accounts.zoho.com.au", "https://sheet.zoho.com.au")),
+        )
+        self.assertEqual(
+            zs.resolve_zoho_hosts("jp"),
+            ("jp", ("https://accounts.zoho.jp", "https://sheet.zoho.jp")),
+        )
+        with self.assertRaises(ValueError):
+            zs.resolve_zoho_hosts("mars")
+
+    def test_oauth_token_cached_across_multiple_batches_and_chunked_le_1000(self):
+        clock = _FakeClock()
+        sess = MagicMock()
+        sess.post.side_effect = [
+            _fake_resp(200, {"access_token": "tok-abc-123", "expires_in": 3600}),
+            _fake_resp(200, {"status": "success"}),
+            _fake_resp(200, {"status": "success"}),
+            _fake_resp(200, {"status": "success"}),
+        ]
+        sess.get.return_value = _fake_resp(200, {"status": "success", "records": []})
+
+        client = zs.ZohoSheetClient(
+            client_id="cid",
+            client_secret="csec",
+            refresh_token="rtok",
+            workbook_id="wb123",
+            dc="eu",
+            session=sess,
+            min_interval_sec=0.0,
+            sleep_fn=lambda _s: None,
+            clock_fn=clock,
+        )
+        rows = [
+            {
+                "domain": f"co{i}.example",
+                "company_name": f"Co {i}",
+                "jobs_30d": 1,
+                "updated_at": "2026-12-29T10:00:00Z",
+                "synced_to_zoho_at": None,
+            }
+            for i in range(2500)
+        ]
+        db = _FakeSupabaseDB(tables={"company_contacts": rows})
+        summary = zs.sync_to_zoho(db=db, client=client, batch_size=1500)
+
+        self.assertEqual(summary["batches_succeeded"], 3)
+        self.assertEqual(summary["batches_failed"], 0)
+        self.assertEqual(summary["rows_synced"], 2500)
+        self.assertEqual(client.token_refreshes, 1)
+
+        oauth_posts = [c for c in sess.post.call_args_list if "accounts.zoho.eu/oauth/v2/token" in c.args[0]]
+        add_posts = [c for c in sess.post.call_args_list if "sheet.zoho.eu/api/v2/wb123?method=worksheet.records.add" in c.args[0]]
+        self.assertEqual(len(oauth_posts), 1)
+        self.assertEqual(len(add_posts), 3)
+        batch_sizes = [len(json.loads(c.kwargs["data"]["json_data"])) for c in add_posts]
+        self.assertEqual(batch_sizes, [1000, 1000, 500])
+        self.assertTrue(all(sz <= 1000 for sz in batch_sizes))
+
+        # Direct guard on add_records > 1000
+        with self.assertRaises(ValueError):
+            client.add_records([{"Domain": f"d{i}.com"} for i in range(1001)])
+
+    def test_partial_batch_failure_updates_synced_at_only_for_succeeded_batches(self):
+        rows = [
+            {"domain": "a.io", "company_name": "A", "updated_at": "2026-12-29T10:00:00Z", "synced_to_zoho_at": None},
+            {"domain": "b.io", "company_name": "B", "updated_at": "2026-12-29T10:00:00Z", "synced_to_zoho_at": None},
+            {"domain": "c.io", "company_name": "C", "updated_at": "2026-12-29T10:00:00Z", "synced_to_zoho_at": None},
+            {"domain": "d.io", "company_name": "D", "updated_at": "2026-12-29T10:00:00Z", "synced_to_zoho_at": None},
+        ]
+        db = _FakeSupabaseDB(tables={"company_contacts": rows})
+        client = MagicMock()
+        client.token_refreshes = 1
+        client.fetch_existing_rows.return_value = {}
+        client.add_records.side_effect = [
+            {"status": "success"},
+            zs.ZohoAPIError("Zoho Sheet worksheet.records.add failed with HTTP 500", status_code=500),
+        ]
+
+        summary = zs.sync_to_zoho(db=db, client=client, batch_size=2)
+        self.assertEqual(summary["batches_succeeded"], 1)
+        self.assertEqual(summary["batches_failed"], 1)
+        self.assertEqual(summary["rows_synced"], 2)
+        self.assertEqual(summary["rows_failed"], 2)
+        self.assertEqual(summary["supabase_updated"], 2)
+        self.assertEqual(len(db.updated_domains), 1)
+        self.assertEqual(db.updated_domains[0][0], ["a.io", "b.io"])
+        self.assertIn("synced_to_zoho_at", db.updated_domains[0][1])
+
+    def test_dry_run_writes_nothing_to_zoho_or_supabase(self):
+        rows = [
+            {"domain": "a.io", "company_name": "=HYPERLINK('x')", "jobs_30d": "4", "employee_count": "25", "updated_at": "2026-12-29T10:00:00Z"}
+        ]
+        db = _FakeSupabaseDB(tables={"company_contacts": rows})
+        client = MagicMock()
+        summary = zs.sync_to_zoho(db=db, client=client, dry_run=True)
+
+        self.assertTrue(summary["dry_run"])
+        self.assertEqual(summary["pending_rows"], 1)
+        self.assertEqual(summary["sample_rows"][0]["Company"], "'=HYPERLINK('x')")
+        self.assertEqual(summary["sample_rows"][0]["Jobs 30d"], 4)
+        self.assertEqual(summary["sample_rows"][0]["Employees"], 25)
+        self.assertEqual(db.write_calls(), [])
+        client.fetch_existing_rows.assert_not_called()
+        client.add_records.assert_not_called()
+        client.update_records.assert_not_called()
+
+    def test_needs_zoho_sync_and_csv_dry_run_without_creds(self):
+        self.assertTrue(zs.needs_zoho_sync({"synced_to_zoho_at": None, "updated_at": "2026-12-29T10:00:00Z"}))
+        self.assertTrue(zs.needs_zoho_sync({"synced_to_zoho_at": "2026-12-28T10:00:00Z", "updated_at": "2026-12-29T10:00:00Z"}))
+        self.assertFalse(zs.needs_zoho_sync({"synced_to_zoho_at": "2026-12-29T10:00:00Z", "updated_at": "2026-12-29T10:00:00Z"}))
+
+        with tempfile.TemporaryDirectory() as td:
+            csv_path = os.path.join(td, "contacts.csv")
+            with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=["domain", "company_name", "jobs_30d"])
+                w.writeheader()
+                w.writerow({"domain": "a.io", "company_name": "Acme", "jobs_30d": "2"})
+            buf = io.StringIO()
+            with patch.dict(os.environ, {}, clear=True), redirect_stdout(buf):
+                rc = zs.main(["--dry-run", "--csv-in", csv_path])
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertTrue(out["dry_run"])
+            self.assertEqual(out["pending_rows"], 1)
+
+    def test_401_triggers_single_refresh_and_scrubs_secrets(self):
+        clock = _FakeClock()
+        sess = MagicMock()
+        sess.post.side_effect = [
+            _fake_resp(200, {"access_token": "tok-old", "expires_in": 3600}),
+            _fake_resp(200, {"access_token": "tok-new", "expires_in": 3600}),
+        ]
+        sess.get.side_effect = [
+            _fake_resp(401, {"error_code": 2401, "error_message": "bad tok-old csec"}),
+            _fake_resp(200, {"status": "success", "records": [{"Domain": "a.io", "row_index": 2}]}),
+        ]
+        client = zs.ZohoSheetClient(
+            "cid", "csec", "rtok", "wb1", dc="in", session=sess,
+            min_interval_sec=0.0, sleep_fn=lambda _s: None, clock_fn=clock,
+        )
+        idx = client.fetch_existing_rows()
+        self.assertEqual(idx, {"a.io": 2})
+        self.assertEqual(client.token_refreshes, 2)
+        scrubbed = client._scrub("oops csec rtok tok-new")
+        self.assertNotIn("csec", scrubbed)
+        self.assertNotIn("rtok", scrubbed)
+        self.assertNotIn("tok-new", scrubbed)
+
+    def test_fetch_existing_rows_paginates_past_1000_and_guards_repeats(self):
+        clock = _FakeClock()
+        page1 = [{"Domain": f"d{i}.io", "row_index": i + 2} for i in range(1000)]
+        page2 = [{"Domain": f"d{i}.io", "row_index": i + 2} for i in range(1000, 2000)]
+        page3 = [{"Domain": f"d{i}.io", "row_index": i + 2} for i in range(2000, 2350)]
+
+        sess = MagicMock()
+        sess.post.return_value = _fake_resp(200, {"access_token": "tok-page", "expires_in": 3600})
+        sess.get.side_effect = [
+            _fake_resp(200, {"status": "success", "records": page1}),
+            _fake_resp(200, {"status": "success", "records": page2}),
+            _fake_resp(200, {"status": "success", "records": page3}),
+        ]
+        client = zs.ZohoSheetClient(
+            "cid", "csec", "rtok", "wb1", dc="in", session=sess,
+            min_interval_sec=0.0, sleep_fn=lambda _s: None, clock_fn=clock,
+        )
+        idx = client.fetch_existing_rows()
+        self.assertEqual(len(idx), 2350)
+        self.assertEqual(idx["d0.io"], 2)
+        self.assertEqual(idx["d2349.io"], 2351)
+        self.assertEqual(client.token_refreshes, 1)
+        starts = [c.kwargs["params"]["records_start_index"] for c in sess.get.call_args_list]
+        counts = [c.kwargs["params"]["count"] for c in sess.get.call_args_list]
+        self.assertEqual(starts, ["1", "1001", "2001"])
+        self.assertEqual(counts, ["1000", "1000", "1000"])
+
+        # Infinite-loop guard if server ignores records_start_index and repeats page 1.
+        sess_loop = MagicMock()
+        sess_loop.post.return_value = _fake_resp(200, {"access_token": "tok-loop", "expires_in": 3600})
+        sess_loop.get.side_effect = [
+            _fake_resp(200, {"status": "success", "records": page1}),
+            _fake_resp(200, {"status": "success", "records": page1}),
+        ]
+        client_loop = zs.ZohoSheetClient(
+            "cid", "csec", "rtok", "wb1", dc="in", session=sess_loop,
+            min_interval_sec=0.0, sleep_fn=lambda _s: None, clock_fn=clock,
+        )
+        idx_loop = client_loop.fetch_existing_rows()
+        self.assertEqual(len(idx_loop), 1000)
+        self.assertEqual(sess_loop.get.call_count, 2)
+
+
+class TestEnrichmentReport(unittest.TestCase):
+    def test_self_contained_html_kpis_svgs_and_zero_external_cdns(self):
+        rows = [
+            {
+                "domain": "alpha.io",
+                "company_name": "Alpha Solar",
+                "company_website": "https://alpha.io",
+                "jobs_30d": 5,
+                "employee_count": 20,
+                "size_bucket": "startup_lt30",
+                "primary_name": "Aarav",
+                "primary_title": "Founder",
+                "primary_email": "aarav@alpha.io",
+                "primary_email_type": "founder_or_exec",
+                "primary_email_verified": "verified",
+                "primary_linkedin_url": "https://www.linkedin.com/in/aarav",
+                "mx_valid": True,
+                "source_provider": "apollo",
+                "confidence": "high",
+                "alt_contacts_json": json.dumps([{"name": "Alt", "email": "alt@alpha.io"}]),
+            },
+            {
+                "domain": "beta.io",
+                "company_name": "Beta Grid",
+                "company_website": "https://beta.io",
+                "jobs_30d": 2,
+                "employee_count": 100,
+                "size_bucket": "mid_30_300",
+                "primary_name": "Maya",
+                "primary_title": "Recruiter",
+                "primary_email": "",
+                "primary_email_type": "none",
+                "primary_email_verified": "unknown",
+                "primary_linkedin_url": "https://www.linkedin.com/in/maya",
+                "mx_valid": True,
+                "source_provider": "jd_consensus",
+                "confidence": "low",
+                "alt_contacts_json": "[]",
+            },
+        ]
+        summary = {"dry_run": True, "live_jobs": 7, "days": 30}
+        html_doc = er.build_report_html(rows, summary=summary, title="Test Dashboard")
+
+        parser = _HTMLAuditParser()
+        parser.feed(html_doc)
+        self.assertEqual(parser.external_scripts, [])
+        self.assertEqual(parser.external_links, [])
+        self.assertEqual(parser.unsafe_hrefs, [])
+        self.assertGreaterEqual(parser.svgs, 3)
+        self.assertFalse(any(re.search(r"@import\s+url\(\s*['\"]?(?:https?:)?//", s, re.I) for s in parser.styles))
+        self.assertIn("Test Dashboard", html_doc)
+        self.assertIn("Dry run", html_doc)
+        self.assertIn("Live jobs covered", html_doc)
+        self.assertIn("Unique domains", html_doc)
+        self.assertIn("Actionable contacts", html_doc)
+        self.assertIn("Direct named emails", html_doc)
+        self.assertIn("Verified / MX valid", html_doc)
+        self.assertIn("LinkedIn-only leads", html_doc)
+        # Ensure inline JS never assigns innerHTML.
+        self.assertFalse(any("innerHTML" in js for js in parser.inline_scripts))
+
+        # Embedded JSON decodes cleanly with expected counts.
+        decoded = [json.loads(block) for block in parser.json_scripts]
+        row_blob = next(d for d in decoded if isinstance(d, list))
+        self.assertEqual(len(row_blob), 2)
+
+    def test_strict_xss_escaping_and_script_breakout_protection(self):
+        xss = "<script>alert(1)</script>"
+        breakout = "</script><img src=x onerror=alert(2)>\u2028\u2029"
+        rows = [
+            {
+                "domain": "evil.example",
+                "company_name": f"Acme {xss}",
+                "notes": f"Note {breakout}",
+                "primary_name": f"Bob {xss}",
+                "primary_title": "Founder",
+                "primary_email": "bob@evil.example",
+                "primary_email_type": "founder_or_exec",
+                "primary_email_verified": "verified",
+                "confidence": "high",
+                "alt_contacts_json": json.dumps([
+                    {"name": xss, "title": breakout, "email": "x@evil.example", "linkedin_url": "javascript:alert(3)"}
+                ]),
+            }
+        ]
+        html_doc = er.build_report_html(rows, summary=None, title=f"Report {xss}")
+        self.assertNotIn("<script>alert(1)</script>", html_doc)
+        self.assertNotIn("<img src=x onerror=alert(2)>", html_doc)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_doc)
+
+        parser = _HTMLAuditParser()
+        parser.feed(html_doc)
+        self.assertEqual(parser.unsafe_hrefs, [])
+        row_blob = next(json.loads(b) for b in parser.json_scripts if isinstance(json.loads(b), list))
+        # Ensure breakout sequence is escaped in raw JSON script block.
+        raw_row_script = next(b for b in parser.json_scripts if "evil.example" in b)
+        self.assertNotIn("</script>", raw_row_script.lower())
+        self.assertNotIn("\u2028", raw_row_script)
+        self.assertNotIn("\u2029", raw_row_script)
+        self.assertEqual(row_blob[0]["alt_contacts"][0]["linkedin_url"], "")
+
+    def test_rejects_javascript_data_and_file_urls_in_hrefs(self):
+        rows = [
+            {
+                "domain": "badurls.io",
+                "company_name": "Bad URLs",
+                "company_website": "javascript:alert(1)",
+                "primary_linkedin_url": "data:text/html,<script>alert(2)</script>",
+                "company_linkedin_url": "file:///etc/passwd",
+                "alt_contacts_json": json.dumps([{"name": "Alt", "linkedin_url": "javascript:void(0)"}]),
+            }
+        ]
+        html_doc = er.build_report_html(rows)
+        parser = _HTMLAuditParser()
+        parser.feed(html_doc)
+        self.assertEqual(parser.unsafe_hrefs, [])
+        row_blob = next(json.loads(b) for b in parser.json_scripts if isinstance(json.loads(b), list))
+        self.assertEqual(row_blob[0]["company_website"], "")
+        self.assertEqual(row_blob[0]["primary_linkedin_url"], "")
+        self.assertEqual(row_blob[0]["company_linkedin_url"], "")
+        self.assertEqual(row_blob[0]["alt_contacts"][0]["linkedin_url"], "")
+
+    def test_cli_works_with_csv_only_and_malformed_alt_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            csv_path = os.path.join(td, "contacts.csv")
+            out_path = os.path.join(td, "out", "report.html")
+            with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=ce.CSV_FIELDS)
+                w.writeheader()
+                w.writerow({
+                    "domain": "solo.io",
+                    "company_name": "Solo Co",
+                    "jobs_30d": "3",
+                    "primary_email": "hi@solo.io",
+                    "primary_email_type": "general_inbox",
+                    "primary_email_verified": "mx_valid",
+                    "confidence": "low",
+                    "alt_contacts_json": "{broken-json",
+                })
+            rc = er.main(["--csv", csv_path, "--out", out_path])
+            self.assertEqual(rc, 0)
+            with open(out_path, encoding="utf-8") as f:
+                doc = f.read()
+            self.assertIn("Solo Co", doc)
+            self.assertIn("Growth For Impact", doc)
+
+
+if __name__ == "__main__":
+    unittest.main()

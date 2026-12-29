@@ -1,0 +1,242 @@
+name: Contact enrichment
+
+on:
+  schedule:
+    # 18:30 IST daily (1.5h after the 17:00 IST level 5 runs).
+    - cron: "0 13 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run without writing to Supabase or Zoho"
+        type: boolean
+        default: false
+      days:
+        description: "Lookback window in days (0 = all live jobs)"
+        type: string
+        default: "30"
+      limit:
+        description: "Max domains to enrich (0 = no cap)"
+        type: string
+        default: "0"
+      smoke_test:
+        description: "Validate configured API keys only (no enrichment or writes)"
+        type: boolean
+        default: false
+      sync_zoho:
+        description: "Run Zoho Sheet sync (dry-run preview when dry_run=true)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  enrich:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: api_key
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements-enrichment.txt
+
+      - name: Run contact enrichment
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          APOLLO_API_KEY: ${{ secrets.APOLLO_API_KEY }}
+          HUNTER_API_KEY: ${{ secrets.HUNTER_API_KEY }}
+          SNOV_CLIENT_ID: ${{ secrets.SNOV_CLIENT_ID }}
+          SNOV_CLIENT_SECRET: ${{ secrets.SNOV_CLIENT_SECRET }}
+          APOLLO_MONTHLY_LIMIT: ${{ vars.APOLLO_MONTHLY_LIMIT || '75' }}
+          HUNTER_MONTHLY_LIMIT: ${{ vars.HUNTER_MONTHLY_LIMIT || '50' }}
+          SNOV_MONTHLY_LIMIT: ${{ vars.SNOV_MONTHLY_LIMIT || '50' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          DAYS: ${{ inputs.days || '30' }}
+          LIMIT: ${{ inputs.limit || '0' }}
+          SMOKE_TEST: ${{ inputs.smoke_test || 'false' }}
+        run: |
+          mkdir -p artifacts
+          if [ "$SMOKE_TEST" = "true" ]; then
+            python contact_enrichment.py --smoke-test --summary-out artifacts/summary.json
+          else
+            args=(--days "$DAYS" --csv-out artifacts/contacts_export.csv --summary-out artifacts/summary.json)
+            if [ "$DRY_RUN" = "true" ]; then
+              args+=(--dry-run)
+            fi
+            if [ "$LIMIT" != "0" ] && [ -n "$LIMIT" ]; then
+              args+=(--limit "$LIMIT")
+            fi
+            python contact_enrichment.py "${args[@]}"
+          fi
+
+      - name: Build HTML outreach report
+        if: inputs.smoke_test != true
+        run: |
+          if [ -f artifacts/contacts_export.csv ]; then
+            python enrichment_report.py \
+              --csv artifacts/contacts_export.csv \
+              --summary artifacts/summary.json \
+              --out artifacts/outreach_report.html
+          else
+            echo "No contacts CSV produced; skipping HTML report."
+          fi
+
+      - name: Sync contacts to Zoho Sheet
+        if: inputs.smoke_test != true
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          ZOHO_CLIENT_ID: ${{ secrets.ZOHO_CLIENT_ID }}
+          ZOHO_CLIENT_SECRET: ${{ secrets.ZOHO_CLIENT_SECRET }}
+          ZOHO_REFRESH_TOKEN: ${{ secrets.ZOHO_REFRESH_TOKEN }}
+          ZOHO_WORKBOOK_ID: ${{ secrets.ZOHO_WORKBOOK_ID }}
+          ZOHO_WORKSHEET_NAME: ${{ vars.ZOHO_WORKSHEET_NAME || 'Contacts' }}
+          ZOHO_DC: ${{ vars.ZOHO_DC || 'in' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          SYNC_ZOHO: ${{ inputs.sync_zoho || 'false' }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            if [ "$SYNC_ZOHO" = "true" ] && [ -f artifacts/contacts_export.csv ]; then
+              rc=0
+              python zoho_sync.py --dry-run --csv-in artifacts/contacts_export.csv > artifacts/zoho_summary.json || rc=$?
+              cat artifacts/zoho_summary.json
+              exit "$rc"
+            else
+              echo "Dry run active; skipping live Zoho Sheet sync."
+            fi
+            exit 0
+          fi
+          has_zoho_creds=false
+          if [ -n "$ZOHO_CLIENT_ID" ] && [ -n "$ZOHO_CLIENT_SECRET" ] && [ -n "$ZOHO_REFRESH_TOKEN" ] && [ -n "$ZOHO_WORKBOOK_ID" ]; then
+            has_zoho_creds=true
+          fi
+          if [ "$SYNC_ZOHO" = "true" ] || [ "$has_zoho_creds" = "true" ]; then
+            rc=0
+            python zoho_sync.py > artifacts/zoho_summary.json || rc=$?
+            cat artifacts/zoho_summary.json
+            exit "$rc"
+          else
+            echo "Zoho credentials not configured; skipping sync."
+          fi
+
+      - name: Write job summary
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if not summary_path:
+              raise SystemExit(0)
+
+          lines = ["## Contact Enrichment Summary", ""]
+          p = Path("artifacts/summary.json")
+          if p.exists():
+              try:
+                  data = json.loads(p.read_text(encoding="utf-8"))
+              except json.JSONDecodeError:
+                  data = None
+              if isinstance(data, dict) and data.get("mode") == "smoke_test":
+                  lines += [
+                      f"Mode: **smoke_test** (ok: `{data.get('ok')}`)",
+                      "",
+                      "| Provider | Configured | OK | Status |",
+                      "| :--- | :--- | :--- | :--- |",
+                  ]
+                  for k, v in sorted((data.get("providers") or {}).items()):
+                      if isinstance(v, dict):
+                          lines.append(
+                              f"| {k} | {v.get('configured', '')} | {v.get('ok', '')} | {v.get('status', '')} |"
+                          )
+                      else:
+                          lines.append(f"| {k} |  |  | {v} |")
+              elif isinstance(data, dict):
+                  mode = "dry_run" if data.get("dry_run") else "live"
+                  lines += [
+                      f"Mode: **{mode}**",
+                      "",
+                      "| Metric | Value |",
+                      "| :--- | ---: |",
+                      f"| Live jobs | {data.get('live_jobs', 0)} |",
+                      f"| Unique domains | {data.get('unique_domains', 0)} |",
+                      f"| Skipped (no domain) | {data.get('skipped_no_domain', 0)} |",
+                      f"| Skipped (fresh / override) | {data.get('skipped_fresh_or_override', 0)} |",
+                      f"| JD contacts found | {data.get('jd_contacts_found', 0)} |",
+                      f"| JD direct emails | {data.get('jd_direct_emails', 0)} |",
+                      f"| Companies processed | {data.get('companies_processed', 0)} |",
+                      f"| Actionable contacts | {data.get('actionable_contacts', 0)} |",
+                      f"| Direct named emails | {data.get('direct_named_emails', 0)} |",
+                      f"| Upsert errors | {data.get('upsert_errors', 0)} |",
+                  ]
+                  for label, key in (
+                      ("Confidence", "confidence"),
+                      ("Email types", "email_types"),
+                      ("Email status", "email_verified"),
+                      ("Providers", "providers"),
+                      ("Size buckets", "size_buckets"),
+                      ("Headcount sources", "headcount_sources"),
+                      ("Mail providers", "mail_providers"),
+                      ("Credits spent", "credits_spent_this_run"),
+                  ):
+                      mapping = data.get(key)
+                      if isinstance(mapping, dict) and mapping:
+                          formatted = ", ".join(f"{k}: {v}" for k, v in sorted(mapping.items()))
+                          lines.append(f"| {label} | {formatted} |")
+              else:
+                  lines.append("_Could not parse `artifacts/summary.json`._")
+          else:
+              lines.append("_No `artifacts/summary.json` generated._")
+
+          zp = Path("artifacts/zoho_summary.json")
+          if zp.exists():
+              try:
+                  z = json.loads(zp.read_text(encoding="utf-8"))
+              except json.JSONDecodeError:
+                  z = None
+              lines += ["", "### Zoho Sheet Sync", ""]
+              if not isinstance(z, dict):
+                  lines.append("_Could not parse `artifacts/zoho_summary.json`._")
+              elif z.get("skipped"):
+                  lines.append(f"Skipped (`{z.get('reason', 'unknown')}`).")
+              elif z.get("error"):
+                  lines.append(f"Error: `{z.get('error')}`")
+              else:
+                  lines += [
+                      "| Metric | Value |",
+                      "| :--- | ---: |",
+                      f"| Mode | {'dry_run' if z.get('dry_run') else 'live'} |",
+                      f"| Pending rows | {z.get('pending_rows', 0)} |",
+                      f"| Rows synced | {z.get('rows_synced', 0)} |",
+                      f"| Rows failed | {z.get('rows_failed', 0)} |",
+                      f"| Batches succeeded / failed | {z.get('batches_succeeded', 0)} / {z.get('batches_failed', 0)} |",
+                      f"| Supabase rows marked | {z.get('supabase_updated', 0)} |",
+                  ]
+
+          with open(summary_path, "a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Upload enrichment artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contact-enrichment-artifacts-${{ github.run_id }}
+          path: |
+            artifacts/contacts_export.csv
+            artifacts/summary.json
+            artifacts/outreach_report.html
+            artifacts/zoho_summary.json
+          if-no-files-found: warn
+          retention-days: 30
