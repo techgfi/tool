@@ -21,6 +21,9 @@ const SUSTAIN_DARWINBOX_CRON = "45 6,10 * * *";
 /** 13:00 and 17:00 IST (07:30 and 11:30 UTC) - an hour behind the main batch. */
 const LEVEL5_BATCH_CRON = "30 7,11 * * *";
 
+/** 18:30 IST (13:00 UTC) - 90 minutes after the 17:00 IST level 5 batch. */
+const CONTACT_ENRICHMENT_CRON = "0 13 * * *";
+
 /**
  * Which workflow files each Cron Trigger dispatches. Names must match the file
  * names in .github/workflows exactly; the API addresses a workflow by file name.
@@ -44,6 +47,7 @@ const WORKFLOWS = {
   ],
   [SUSTAIN_DARWINBOX_CRON]: ["sustain-darwinbox.yml"],
   [LEVEL5_BATCH_CRON]: ["level5.yml", "level5_sustain.yml"],
+  [CONTACT_ENRICHMENT_CRON]: ["contact-enrichment.yml"],
 };
 
 const GITHUB_API = "https://api.github.com";
@@ -141,6 +145,10 @@ export default {
         [LEVEL5_BATCH_CRON]: {
           ist: ["13:00", "17:00"],
           workflows: WORKFLOWS[LEVEL5_BATCH_CRON],
+        },
+        [CONTACT_ENRICHMENT_CRON]: {
+          ist: ["18:30"],
+          workflows: WORKFLOWS[CONTACT_ENRICHMENT_CRON],
         },
       },
     });
