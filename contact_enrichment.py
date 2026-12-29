@@ -23,6 +23,8 @@ from publishing import company_domain
 USER_AGENT = "GFIContactEnrichment/1.0 (+https://growthforimpact.co)"
 DEFAULT_REFRESH_DAYS = 90
 DEFAULT_MAX_WORKERS = 6
+DEFAULT_CRAWL_DEADLINE_SEC = 60.0
+WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
 FUZZY_MIN_EMPLOYEES = 20
 FUZZY_MAX_EMPLOYEES = 45
 MAX_PAGE_BYTES = 512 * 1024
@@ -53,7 +55,11 @@ _SKIP_DISCOVERY_PATH_RE = re.compile(
     r"/(?:case[\-_]?stud(?:y|ies)|blogs?|news|articles?|press|stor(?:y|ies)|events?|webinars?|"
     r"podcasts?|whitepapers?|resources?|insights?|portfolio|clients?|customers?|"
     r"testimonials?|projects?|gallery|videos?|media|skilldevelopment|accelerators?|"
-    r"startups?|partners?)(?:/|$|-)",
+    r"startups?|partners?|services?|solutions?|products?|software|waste[\-_]types?|"
+    r"(?:our[\-_])?locations?|awards?|governance|annual[\-_]reports?|ethics|"
+    r"company[\-_]reporting|grants?|employee[\-_]stories|our[\-_]responsibility|"
+    r"sustainability[\-_]reports?|esg[\-_]reports?|investor(?:s|[\-_]relations)?|"
+    r"fellows?|automation[\-_]systems)(?:/|$|-)",
     re.I,
 )
 _HEADCOUNT_ALLOWED_PATH_RE = re.compile(
@@ -61,20 +67,30 @@ _HEADCOUNT_ALLOWED_PATH_RE = re.compile(
     r"careers?|jobs?|karriere|ueber-uns|über-uns|who-we-are)?)?$",
     re.I,
 )
+_LOCALE_PREFIX_RE = re.compile(r"^/([a-z]{2}(?:-[a-z]{2})?)(?:/|$)", re.I)
+_SPA_MARKER_RE = re.compile(
+    r"(?:id=[\"'](?:root|app|__next|__nuxt)[\"']|data-reactroot|__NEXT_DATA__)",
+    re.I,
+)
 _SECOND_LEVEL_TLDS = {"co", "org", "net", "gov", "ac", "edu", "com"}
+_WIKIDATA_NON_ORG_DESC_RE = re.compile(
+    r"\b(?:motorcycle|electric\s+scooter|video\s+game|album|film|movie|song|"
+    r"television\s+series|novel|magazine|book|disambiguation|wikimedia)\b",
+    re.I,
+)
 _DISCOVERY_TIER1_RE = re.compile(
-    r"/(?:team|our-team|meet-the-team|leadership|leaders|founders?|people|our-people|"
-    r"management|executives|execs|who-we-are|board|impressum)(?:/|$)|"
-    r"\b(?:our\s+team|leadership|founders?|meet\s+the\s+team|management|people|impressum)\b",
+    r"/(?:team|our-team|meet-the-team|leadership|leadership-team|leaders|founders?|"
+    r"people|our-people|management|our-management|executives|execs|who-we-are|board|impressum)(?:/|\s|$)|"
+    r"\b(?:our\s+team|team|leadership|founders?|meet\s+the\s+team|our\s+people|impressum|who\s+we\s+are)\b",
     re.I,
 )
 _DISCOVERY_TIER2_RE = re.compile(
-    r"/(?:about|about-us|company|our-story|mission|ueber-uns|über-uns)(?:/|$)|"
-    r"\b(?:about(?:\s+us)?|our\s+story|company|über\s+uns)\b",
+    r"/(?:about|about-us|company|our-company|our-story|mission|ueber-uns|über-uns)(?:/|\s|$)|"
+    r"\b(?:about(?:\s+us)?|our\s+story|our\s+company|über\s+uns)\b",
     re.I,
 )
 _DISCOVERY_TIER3_RE = re.compile(
-    r"/(?:contact|contact-us|kontakt|careers?|jobs?|karriere|work-with-us|join-us|hiring)(?:/|$)|"
+    r"/(?:contact|contact-us|kontakt|careers?|jobs?|karriere|work-with-us|join-us|hiring)(?:/|\s|$)|"
     r"\b(?:contact(?:\s+us)?|kontakt|careers?|jobs?|karriere|join\s+us|work\s+with\s+us)\b",
     re.I,
 )
@@ -163,7 +179,7 @@ _NON_NAME_WORDS = {
     "platform", "analytics", "research", "insights", "stories", "events", "projects",
     "reports", "resources", "opportunities", "overview", "summary", "environment",
     "battery", "storage", "hydrogen", "nuclear", "thermal", "biomass", "recycling",
-    "circular",
+    "circular", "rewards", "total", "compensation", "benefits",
 }
 
 _HEADCOUNT_PATTERNS = (
@@ -216,17 +232,17 @@ _HEADCOUNT_PATTERNS = (
 _HEADCOUNT_PREV_REJECT_RE = re.compile(
     r"(?:\b(?:impacted|impacting|reached|reaching|helped|helping|served|serving|trained|"
     r"empowered|empowering|affected|benefited|connected|supporting|hiring\s+for|"
-    r"looking\s+for|up\s+to|target(?:ing)?|goal\s+of|plan(?:ning)?\s+to|since|founded\s+in|"
-    r"established\s+in|in|for)\s*$|"
-    r"\b(?:manufacturing\s+plants?|ftse\s+100|overseeing|prior\s+to|led\s+a\s+diverse\s+business|"
-    r"training\s+took\s+place)\b)",
+    r"looking\s+for|up\s+to|fewer\s+than|less\s+than|under|below|target(?:ing)?|"
+    r"goal\s+of|plan(?:ning)?\s+to|since|founded\s+in|established\s+in|in|for)\s*$|"
+    r"\b(?:manufacturing\s+plants?|ftse\s+100|top\s+companies|overseeing|prior\s+to|"
+    r"led\s+a\s+diverse\s+business|training\s+took\s+place)\b)",
     re.I,
 )
 _HEADCOUNT_NEXT_REJECT_RE = re.compile(
     r"^\s*(?:million|billion|thousand|years?|yrs?|months?|days?|hours?|offices?|"
     r"countries|cities|locations?|clients?|customers?|partners?|projects?|schools?|"
     r"students?|beneficiaries|farmers?|households?|communities|lives|trees|tons?|tonnes?|"
-    r"mw|gw|kw|kwh|mwh|usd|eur|inr|%|open\s+(?:roles|positions|jobs)|sites?|plants?|"
+    r"mw|gw|kw|kwh|mwh|usd|eur|inr|%|category|open\s+(?:roles|positions|jobs)|sites?|plants?|"
     r"installations?|investors?|alumni|speakers?|of\s+[A-Z])\b",
     re.I,
 )
@@ -281,11 +297,12 @@ _BOILERPLATE_KEYWORDS = {
     "grievance", "grievances", "complaint", "complaints", "posh", "vigilance",
     "nodal", "secretarial", "cosec", "procurement", "purchasing", "vendor", "vendors",
     "supplier", "suppliers", "tender", "tenders", "rfp", "ombudsman", "ombudsperson",
-    "payroll",
+    "payroll", "investor", "investors", "stockholder", "shareholder",
 }
 _BOILERPLATE_SUBSTRINGS = (
     "investorrelations", "mediarelations", "pressroom", "donotreply", "noreply",
     "grievance", "whistleblow", "datenschutz", "barrierefreiheit", "schwerbehind",
+    "stockholder", "shareholder",
 )
 _GENERIC_LOCALS = {
     "hr", "careers", "career", "jobs", "job", "talent", "people", "hiring",
@@ -1378,7 +1395,12 @@ def discover_site_pages(homepage_html, root_url, domain, max_pages=MAX_PAGES_PER
                 tier3.append(clean_url)
 
     ordered = tier1 + tier2 + tier3
-    for path in STATIC_SITE_PATHS:
+    fallback_paths = list(STATIC_SITE_PATHS)
+    loc_m = _LOCALE_PREFIX_RE.match(parsed_root.path or "")
+    if loc_m:
+        prefix = f"/{loc_m.group(1)}"
+        fallback_paths = [f"{prefix}{p}" for p in STATIC_SITE_PATHS] + fallback_paths
+    for path in fallback_paths:
         if len(ordered) >= max_pages - 1:
             break
         key = (_host_without_www(root_host), path.rstrip("/"))
@@ -1728,8 +1750,12 @@ def select_company_contact(
     notes = []
     if mail_provider:
         notes.append(f"mx:{mail_provider}")
+    if site_info.get("wikidata_qid"):
+        notes.append(f"wikidata:{site_info['wikidata_qid']}")
 
     if not ranked:
+        if site_info.get("spa_likely"):
+            notes.append("site_spa")
         notes.append("No contact found across available sources.")
         return {
             "primary_name": None,
@@ -1802,6 +1828,8 @@ def select_company_contact(
         notes.append("linkedin_only: no verified email found yet.")
     if size_bucket == "unknown":
         notes.append("headcount_unknown")
+    if site_info.get("spa_likely") and not primary.get("email") and not primary.get("linkedin_url"):
+        notes.append("site_spa")
 
     compact_alts = [
         {
@@ -1857,7 +1885,7 @@ def _query_mx_once(domain, s):
         "get",
         "https://dns.google/resolve",
         session=s,
-        max_retries=1,
+        max_retries=2,
         base_delay=0.4,
         params={"name": domain, "type": "MX"},
         timeout=(CONNECT_TIMEOUT, 6),
@@ -1940,8 +1968,311 @@ def _pick_best_company_linkedin(urls, company_name="", domain=""):
     return max(urls, key=_score)
 
 
-def crawl_company_site(domain, website, session=None, company_name=""):
-    """Fetch up to 8 public company pages (SSRF-safe, robots.txt-compliant)."""
+def _detect_spa(html):
+    if not html or not _SPA_MARKER_RE.search(html):
+        return False
+    text, _, _ = _html_to_text_and_links(html)
+    return len(re.sub(r"\s+", " ", text).strip()) < 250
+
+
+def _wikidata_time_tuple(snak):
+    try:
+        t = snak["datavalue"]["value"]["time"]
+        m = re.match(r"^[+\-]?(\d{4})-(\d{2})-(\d{2})", str(t))
+        if m:
+            return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except Exception:
+        pass
+    return (0, 0, 0)
+
+
+def _wikidata_url_matches_domain(raw_url, domain, entity_label="", company_name=""):
+    val = str(raw_url or "").strip()
+    if not val:
+        return False, False
+    if not val.startswith(("http://", "https://")):
+        val = f"https://{val}"
+    try:
+        p856_host = (urlparse(val).hostname or "").strip().lower().rstrip(".")
+    except Exception:
+        return False, False
+    if not p856_host or "." not in p856_host:
+        return False, False
+    if _is_same_or_subdomain(p856_host, domain):
+        return True, _host_without_www(p856_host) == _host_without_www(domain)
+    eb = _brand_label(p856_host)
+    cb = _brand_label(domain)
+    if eb and cb and len(cb) >= 5 and eb == cb:
+        label_words = {w for w in re.split(r"[^a-z0-9]+", (entity_label or "").lower()) if len(w) >= 3}
+        comp_words = _company_brand_tokens(company_name, domain)
+        if label_words and comp_words and (label_words & comp_words):
+            return True, False
+    return False, False
+
+
+def _wikidata_entity_claims(claims, prop):
+    return [st for st in (claims.get(prop) or []) if st.get("rank") != "deprecated"]
+
+
+def _wikidata_best_headcount(claims):
+    best = None
+    for st in _wikidata_entity_claims(claims, "P1128"):
+        try:
+            dv = st["mainsnak"]["datavalue"]["value"]
+            raw_amount = str(dv.get("amount", "")).lstrip("+")
+            count = int(float(raw_amount))
+        except Exception:
+            continue
+        if not (1 <= count <= 5_000_000):
+            continue
+        quals = st.get("qualifiers") or {}
+        has_end = bool(quals.get("P582"))
+        pit = max((_wikidata_time_tuple(q) for q in quals.get("P585") or ()), default=(0, 0, 0))
+        rank_score = 2 if st.get("rank") == "preferred" else 1
+        key = (rank_score, int(not has_end), pit)
+        if best is None or key > best[0]:
+            best = (key, count)
+    return best[1] if best else None
+
+
+def _wikidata_best_linkedin(claims):
+    ranked = sorted(
+        _wikidata_entity_claims(claims, "P4264"),
+        key=lambda st: 2 if st.get("rank") == "preferred" else 1,
+        reverse=True,
+    )
+    for st in ranked:
+        try:
+            val = str(st["mainsnak"]["datavalue"]["value"]).strip()
+        except Exception:
+            continue
+        if not val:
+            continue
+        if val.startswith(("http://", "https://")):
+            li = _clean_linkedin(val)
+        else:
+            li = _clean_linkedin(f"https://www.linkedin.com/company/{val.strip('/')}")
+        if li and "/company/" in li:
+            return li
+    return None
+
+
+def _wikidata_person_qids(claims, prop, skip_ended=False):
+    items = []
+    for st in _wikidata_entity_claims(claims, prop):
+        quals = st.get("qualifiers") or {}
+        if skip_ended and quals.get("P582"):
+            continue
+        try:
+            qid = st["mainsnak"]["datavalue"]["value"]["id"]
+        except Exception:
+            continue
+        if not qid or not str(qid).startswith("Q"):
+            continue
+        rank_score = 2 if st.get("rank") == "preferred" else 1
+        start = max((_wikidata_time_tuple(q) for q in quals.get("P580") or ()), default=(0, 0, 0))
+        items.append((rank_score, start, str(qid)))
+    items.sort(reverse=True)
+    seen = set()
+    out = []
+    for _, _, qid in items:
+        if qid not in seen:
+            seen.add(qid)
+            out.append(qid)
+    return out[:4]
+
+
+def fetch_wikidata_company(domain, company_name="", session=None):
+    """Query Wikidata (CC0, no key) with strict P856 official-website domain verification."""
+    empty = {
+        "qid": None,
+        "employee_count": None,
+        "company_linkedin_url": None,
+        "people": [],
+    }
+    if not domain:
+        return empty
+    s = session or requests.Session()
+    headers = {"User-Agent": USER_AGENT}
+    brand = _brand_label(domain)
+    queries = []
+    for raw_q in (company_name, brand):
+        q = re.sub(r"\s+", " ", str(raw_q or "")).strip()
+        if len(q) >= 2 and q.lower() not in {x.lower() for x in queries}:
+            queries.append(q)
+    if not queries:
+        return empty
+
+    brand_tokens = _company_brand_tokens(company_name, domain)
+    for query in queries:
+        try:
+            sr = _request_with_retry(
+                "get",
+                WIKIDATA_API_URL,
+                session=s,
+                max_retries=1,
+                base_delay=0.5,
+                headers=headers,
+                params={
+                    "action": "wbsearchentities",
+                    "search": query,
+                    "language": "en",
+                    "type": "item",
+                    "limit": 6,
+                    "format": "json",
+                },
+                timeout=(CONNECT_TIMEOUT, 8),
+            )
+            if sr.status_code != 200:
+                continue
+            hits = (sr.json() or {}).get("search") or []
+        except Exception:
+            continue
+
+        qids = [h["id"] for h in hits if h.get("id") and str(h["id"]).startswith("Q")]
+        if not qids:
+            continue
+        try:
+            er = _request_with_retry(
+                "get",
+                WIKIDATA_API_URL,
+                session=s,
+                max_retries=1,
+                base_delay=0.5,
+                headers=headers,
+                params={
+                    "action": "wbgetentities",
+                    "ids": "|".join(qids[:6]),
+                    "props": "claims|labels|descriptions",
+                    "languages": "en",
+                    "format": "json",
+                },
+                timeout=(CONNECT_TIMEOUT, 8),
+            )
+            if er.status_code != 200:
+                continue
+            entities = (er.json() or {}).get("entities") or {}
+        except Exception:
+            continue
+
+        verified = []
+        for idx, qid in enumerate(qids[:6]):
+            ent = entities.get(qid) or {}
+            claims = ent.get("claims") or {}
+            label = ((ent.get("labels") or {}).get("en") or {}).get("value") or ""
+            desc = ((ent.get("descriptions") or {}).get("en") or {}).get("value") or ""
+            p856_claims = _wikidata_entity_claims(claims, "P856")
+            if not p856_claims:
+                continue
+            matched = False
+            exact_host = False
+            for st in p856_claims:
+                try:
+                    raw_url = st["mainsnak"]["datavalue"]["value"]
+                except Exception:
+                    continue
+                ok, is_exact = _wikidata_url_matches_domain(raw_url, domain, label, company_name)
+                if ok:
+                    matched = True
+                    exact_host = exact_host or is_exact
+            if not matched:
+                continue
+            has_org_signal = any(claims.get(p) for p in ("P1128", "P169", "P112", "P4264"))
+            if _WIKIDATA_NON_ORG_DESC_RE.search(desc) and not has_org_signal:
+                continue
+            verified.append(((int(has_org_signal), int(exact_host), -idx), qid, claims))
+
+        if not verified:
+            continue
+
+        verified.sort(reverse=True)
+        _, chosen_qid, chosen_claims = verified[0]
+        emp_count = _wikidata_best_headcount(chosen_claims)
+        company_li = _wikidata_best_linkedin(chosen_claims)
+        ceo_qids = _wikidata_person_qids(chosen_claims, "P169", skip_ended=True)
+        # Skip historical founders when a current CEO exists or company has >=30 employees.
+        if ceo_qids or (emp_count is not None and emp_count >= 30):
+            founder_qids = []
+        else:
+            founder_qids = _wikidata_person_qids(chosen_claims, "P112", skip_ended=False)
+        person_qids = list(dict.fromkeys(founder_qids + ceo_qids))
+
+        people = []
+        if person_qids:
+            labels = {}
+            deceased = set()
+            try:
+                pr = _request_with_retry(
+                    "get",
+                    WIKIDATA_API_URL,
+                    session=s,
+                    max_retries=1,
+                    base_delay=0.5,
+                    headers=headers,
+                    params={
+                        "action": "wbgetentities",
+                        "ids": "|".join(person_qids),
+                        "props": "labels|claims",
+                        "languages": "en",
+                        "format": "json",
+                    },
+                    timeout=(CONNECT_TIMEOUT, 8),
+                )
+                if pr.status_code == 200:
+                    p_ents = (pr.json() or {}).get("entities") or {}
+                    for pq in person_qids:
+                        p_ent = p_ents.get(pq) or {}
+                        p_claims = p_ent.get("claims") or {}
+                        if _wikidata_entity_claims(p_claims, "P570"):
+                            deceased.add(pq)
+                            continue
+                        lbl = ((p_ent.get("labels") or {}).get("en") or {}).get("value")
+                        if lbl:
+                            labels[pq] = lbl.strip()
+            except Exception:
+                labels = {}
+
+            founder_set = set(founder_qids)
+            ceo_set = set(ceo_qids)
+            for pq in person_qids:
+                if pq in deceased:
+                    continue
+                nm = labels.get(pq)
+                if not nm or not _looks_like_person_name(nm, brand_tokens=brand_tokens):
+                    continue
+                if pq in founder_set and pq in ceo_set:
+                    title = "Founder & Chief Executive Officer"
+                elif pq in founder_set:
+                    title = "Founder"
+                else:
+                    title = "Chief Executive Officer"
+                people.append({
+                    "name": nm,
+                    "title": title,
+                    "email": None,
+                    "email_status": "unknown",
+                    "linkedin_url": None,
+                    "provider": "wikidata",
+                })
+
+        return {
+            "qid": chosen_qid,
+            "employee_count": emp_count,
+            "company_linkedin_url": company_li,
+            "people": people,
+        }
+
+    return empty
+
+
+def crawl_company_site(
+    domain,
+    website,
+    session=None,
+    company_name="",
+    deadline_sec=DEFAULT_CRAWL_DEADLINE_SEC,
+):
+    """Fetch up to 8 public company pages (SSRF-safe, robots.txt-compliant, bounded deadline)."""
     s = session or requests.Session()
     base = website if (website or "").startswith(("http://", "https://")) else f"https://{domain}"
     safe_hosts = {}
@@ -1954,11 +2285,14 @@ def crawl_company_site(domain, website, session=None, company_name=""):
             "employee_count": None,
             "headcount_source": None,
             "pages_fetched": 0,
+            "spa_likely": False,
         }
 
     parsed = urlparse(base)
     root = f"{parsed.scheme}://{parsed.netloc}"
     robot_cache = {}
+    spa_likely = False
+    deadline = None
 
     emails = []
     seen_emails = set()
@@ -2051,18 +2385,50 @@ def crawl_company_site(domain, website, session=None, company_name=""):
         safe_hosts=safe_hosts,
         robot_cache=robot_cache,
     )
+    if not home_html and not (parsed.hostname or "").lower().startswith("www."):
+        rem = (deadline - time.monotonic()) if deadline is not None else READ_TIMEOUT
+        if rem > 1.0:
+            www_root = f"{parsed.scheme}://www.{_host_without_www(parsed.hostname or domain)}"
+            w_url, w_html = _safe_get(
+                s,
+                urljoin(www_root, "/"),
+                timeout=(min(CONNECT_TIMEOUT, rem), min(READ_TIMEOUT, rem)),
+                safe_hosts=safe_hosts,
+                robot_cache=robot_cache,
+            )
+            if w_html:
+                home_url, home_html, root = w_url, w_html, www_root
     if home_html:
         pages_fetched += 1
+        spa_likely = _detect_spa(home_html)
         _ingest_page(home_html, home_url or root)
+    deadline = (time.monotonic() + float(deadline_sec)) if deadline_sec and deadline_sec > 0 else None
+
+    def _has_sufficient_signals():
+        has_direct = any(not is_generic_email(e) for e in emails) or any(
+            p.get("email") for p in people_by_name.values()
+        )
+        has_li = bool(jsonld_company_lis or company_lis)
+        has_hc = jsonld_headcount is not None or site_text_headcount is not None
+        return has_direct and has_li and has_hc
 
     discovery_root = home_url or root
     next_urls = discover_site_pages(home_html, discovery_root, domain, max_pages=MAX_PAGES_PER_DOMAIN)
     for target in next_urls:
         if pages_fetched >= MAX_PAGES_PER_DOMAIN:
             break
+        if _has_sufficient_signals():
+            break
+        timeout = (CONNECT_TIMEOUT, READ_TIMEOUT)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                break
+            timeout = (min(CONNECT_TIMEOUT, max(1.0, remaining)), min(READ_TIMEOUT, max(1.0, remaining)))
         final_url, page_html = _safe_get(
             s,
             target,
+            timeout=timeout,
             safe_hosts=safe_hosts,
             robot_cache=robot_cache,
         )
@@ -2100,6 +2466,7 @@ def crawl_company_site(domain, website, session=None, company_name=""):
         "employee_count": emp_count,
         "headcount_source": hc_source,
         "pages_fetched": pages_fetched,
+        "spa_likely": spa_likely,
     }
 
 
@@ -2391,6 +2758,39 @@ class HunterProvider:
             })
         return out
 
+    def verify_email(self, email):
+        """Verify a single email via Hunter /v2/email-verifier (0.5 credit, budget-gated)."""
+        cleaned = _clean_email(email)
+        if self.disabled or not cleaned:
+            return None
+        if not self.tracker.can_spend(self.name, 0.5):
+            self.tracker.record_status(self.name, "budget_exhausted")
+            return None
+        try:
+            resp = _request_with_retry(
+                "get",
+                f"{self.BASE}/email-verifier",
+                session=self.session,
+                params={"email": cleaned, "api_key": self.api_key},
+                timeout=15,
+            )
+            if resp.status_code in (401, 403):
+                self.disabled = True
+                self.tracker.record_status(self.name, f"http_{resp.status_code}_verify")
+                return None
+            if resp.status_code == 429:
+                self.tracker.record_status(self.name, "http_429_verify")
+                return None
+            if resp.status_code != 200:
+                self.tracker.record_status(self.name, f"http_{resp.status_code}_verify")
+                return None
+            status = (((resp.json() or {}).get("data") or {}).get("status") or "").strip().lower()
+        except Exception as exc:
+            self.tracker.record_status(self.name, f"verify_error_{type(exc).__name__}")
+            return None
+        self.tracker.spend(self.name, 0.5, "ok")
+        return status or None
+
 
 class SnovProvider:
     name = "snov"
@@ -2640,7 +3040,7 @@ def load_live_jobs(db, days=30):
 def load_existing_company_contacts(db):
     rows = _fetch_all_rows(
         lambda: db.table("company_contacts")
-        .select("domain,enriched_at,manual_override")
+        .select("domain,enriched_at,manual_override,employee_count,primary_email,primary_linkedin_url")
         .order("domain")
     )
     return {r["domain"]: r for r in rows}
@@ -2676,6 +3076,8 @@ def _is_stale(existing, refresh_days, now):
         return True
     if existing.get("manual_override"):
         return False
+    if refresh_days is not None and refresh_days <= 0:
+        return True
     enriched_at = existing.get("enriched_at")
     if not enriched_at:
         return True
@@ -2686,6 +3088,29 @@ def _is_stale(existing, refresh_days, now):
         return (now - dt) >= timedelta(days=refresh_days)
     except ValueError:
         return True
+
+
+def _should_process_domain(
+    existing,
+    refresh_days,
+    now,
+    *,
+    only_missing_headcount=False,
+    only_missing_contacts=False,
+):
+    if existing and existing.get("manual_override"):
+        return False
+    if only_missing_headcount or only_missing_contacts:
+        if not existing:
+            return True
+        needs_hc = existing.get("employee_count") is None
+        needs_contact = not (existing.get("primary_email") or existing.get("primary_linkedin_url"))
+        if only_missing_headcount and only_missing_contacts:
+            return needs_hc or needs_contact
+        if only_missing_headcount:
+            return needs_hc
+        return needs_contact
+    return _is_stale(existing, refresh_days, now)
 
 
 def write_csv(rows, path):
@@ -2707,8 +3132,8 @@ def write_summary(summary, path):
         json.dump(summary, f, indent=2, sort_keys=True, ensure_ascii=False)
 
 
-def _fetch_free_signals(domain, info, skip_site_crawl=False):
-    """Thread-safe free checks (MX + site crawl) using an isolated Session."""
+def _fetch_free_signals(domain, info, skip_site_crawl=False, skip_wikidata=False):
+    """Thread-safe free checks (MX + site crawl + Wikidata) using an isolated Session."""
     errors = []
     mx_valid, mail_provider = None, None
     site_info = {
@@ -2717,8 +3142,11 @@ def _fetch_free_signals(domain, info, skip_site_crawl=False):
         "people": [],
         "employee_count": None,
         "headcount_source": None,
+        "spa_likely": False,
+        "wikidata_qid": None,
         "departments": sorted(info["departments"]),
     }
+    wikidata_info = {"qid": None, "employee_count": None, "company_linkedin_url": None, "people": []}
     session = requests.Session()
     try:
         try:
@@ -2740,9 +3168,16 @@ def _fetch_free_signals(domain, info, skip_site_crawl=False):
                 )
             except Exception as exc:
                 errors.append(f"crawl:{type(exc).__name__}")
+        if not skip_wikidata:
+            try:
+                wikidata_info = fetch_wikidata_company(
+                    domain, company_name=info.get("company_name", ""), session=session
+                )
+            except Exception as exc:
+                errors.append(f"wikidata:{type(exc).__name__}")
     finally:
         session.close()
-    return mx_valid, mail_provider, site_info, errors
+    return mx_valid, mail_provider, site_info, wikidata_info, errors
 
 
 def enrich_company(
@@ -2754,12 +3189,14 @@ def enrich_company(
     skip_site_crawl=False,
     session=None,
     *,
+    skip_wikidata=False,
     precomputed_mx=None,
     precomputed_site=None,
+    precomputed_wikidata=None,
     jd_candidates=None,
     precomputed_errors=None,
 ):
-    """Run free checks + JD consensus + optional API waterfall for a single company domain."""
+    """Run free checks + JD consensus + Wikidata + credit-gated API waterfall."""
     errors = list(precomputed_errors or [])
     candidates = list(jd_candidates or [])
 
@@ -2780,6 +3217,7 @@ def enrich_company(
             "people": [],
             "employee_count": None,
             "headcount_source": None,
+            "spa_likely": False,
             "departments": sorted(info["departments"]),
         }
         if not skip_site_crawl:
@@ -2795,11 +3233,44 @@ def enrich_company(
             except Exception as exc:
                 errors.append(f"crawl:{type(exc).__name__}")
 
+    if precomputed_wikidata is not None:
+        wikidata_info = precomputed_wikidata
+    elif not skip_wikidata:
+        try:
+            wikidata_info = fetch_wikidata_company(
+                domain, company_name=info.get("company_name", ""), session=session
+            )
+        except Exception as exc:
+            errors.append(f"wikidata:{type(exc).__name__}")
+            wikidata_info = {}
+    else:
+        wikidata_info = {}
+
+    if wikidata_info.get("qid"):
+        site_info["wikidata_qid"] = wikidata_info["qid"]
+    if wikidata_info.get("company_linkedin_url") and not site_info.get("company_linkedin_url"):
+        site_info["company_linkedin_url"] = wikidata_info["company_linkedin_url"]
+    if wikidata_info.get("people"):
+        candidates.extend(wikidata_info["people"])
+
     employee_count = site_info.get("employee_count")
     headcount_source = site_info.get("headcount_source")
+    # Headcount precedence: apollo > jsonld > wikidata > snov > site_text
+    if wikidata_info.get("employee_count") is not None and headcount_source in (None, "site_text"):
+        employee_count = int(wikidata_info["employee_count"])
+        headcount_source = "wikidata"
     size_bucket, target_role, is_fuzzy = classify_size(employee_count)
 
-    if apollo and not apollo.disabled:
+    # Smart credit gating: never spend domain-search credits when jd_consensus already has a direct email.
+    has_jd_direct = mx_valid is not False and any(
+        c.get("provider") == "jd_consensus"
+        and c.get("email")
+        and not is_generic_email(c["email"])
+        and not is_boilerplate_email(c["email"])
+        for c in candidates
+    )
+
+    if not has_jd_direct and apollo and not apollo.disabled:
         try:
             emp, ap_li, ap_cands = apollo.enrich(domain, target_role, is_fuzzy=is_fuzzy)
             if emp is not None:
@@ -2847,6 +3318,26 @@ def enrich_company(
         mx_valid=mx_valid,
         mail_provider=mail_provider,
     )
+
+    # Optional Hunter /v2/email-verifier (0.5 credit) to upgrade mx_valid direct emails.
+    if (
+        hunter
+        and not hunter.disabled
+        and picked.get("primary_email")
+        and picked.get("primary_email_verified") == "mx_valid"
+        and picked.get("primary_email_type")
+        in {"founder_or_exec", "hiring_manager_jd", "recruiting_hr", "direct_named"}
+        and picked.get("source_provider") in {"site_crawl", "jd_consensus"}
+    ):
+        verif_raw = hunter.verify_email(picked["primary_email"])
+        if verif_raw:
+            new_status = normalize_email_status(verif_raw, picked["primary_email"], mx_valid)
+            picked["primary_email_verified"] = new_status
+            picked["confidence"] = _compute_confidence(
+                picked["primary_email_type"], new_status, picked.get("primary_linkedin_url")
+            )
+            tag = f"hunter_verify:{verif_raw}"
+            picked["notes"] = f"{picked['notes']} {tag}" if picked.get("notes") else tag
 
     now_iso = datetime.now(timezone.utc).isoformat()
     return {
@@ -2927,6 +3418,9 @@ def _run_enrichment_core(
     limit=0,
     dry_run=True,
     skip_site_crawl=False,
+    skip_wikidata=False,
+    only_missing_headcount=False,
+    only_missing_contacts=False,
     csv_out="",
     summary_out="",
     max_workers=DEFAULT_MAX_WORKERS,
@@ -2970,11 +3464,17 @@ def _run_enrichment_core(
 
     jd_by_domain = build_jd_consensus_candidates(jd_rows)
 
-    # Step 2: Parallel free checks (MX + site crawl) for new/stale domains.
+    # Step 2: Parallel free checks (MX + site crawl + Wikidata) for new/stale/missing domains.
     todo = [
         (dom, info)
         for dom, info in sorted(groups.items(), key=lambda kv: (-kv[1]["jobs_30d"], kv[0]))
-        if _is_stale(existing_map.get(dom), refresh_days, now)
+        if _should_process_domain(
+            existing_map.get(dom),
+            refresh_days,
+            now,
+            only_missing_headcount=only_missing_headcount,
+            only_missing_contacts=only_missing_contacts,
+        )
     ]
     skipped_fresh = len(groups) - len(todo)
     if limit and limit > 0:
@@ -2985,11 +3485,15 @@ def _run_enrichment_core(
     if todo:
         if workers == 1 or len(todo) == 1:
             for dom, info in todo:
-                free_results[dom] = _fetch_free_signals(dom, info, skip_site_crawl=skip_site_crawl)
+                free_results[dom] = _fetch_free_signals(
+                    dom, info, skip_site_crawl=skip_site_crawl, skip_wikidata=skip_wikidata
+                )
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(todo))) as pool:
                 future_map = {
-                    pool.submit(_fetch_free_signals, dom, info, skip_site_crawl): dom
+                    pool.submit(
+                        _fetch_free_signals, dom, info, skip_site_crawl, skip_wikidata
+                    ): dom
                     for dom, info in todo
                 }
                 for fut in concurrent.futures.as_completed(future_map):
@@ -3001,6 +3505,7 @@ def _run_enrichment_core(
                             None,
                             None,
                             {"emails": [], "company_linkedin_url": None, "people": [], "departments": []},
+                            {},
                             [f"free:{type(exc).__name__}"],
                         )
 
@@ -3008,10 +3513,16 @@ def _run_enrichment_core(
     results = []
     mail_providers = Counter()
     upsert_errors = 0
+    wikidata_hits = 0
+    spa_detected = 0
     for dom, info in todo:
-        mx_valid, mail_provider, site_info, free_errors = free_results[dom]
+        mx_valid, mail_provider, site_info, wikidata_info, free_errors = free_results[dom]
         if mail_provider:
             mail_providers[mail_provider] += 1
+        if wikidata_info.get("qid"):
+            wikidata_hits += 1
+        if site_info.get("spa_likely"):
+            spa_detected += 1
         row = enrich_company(
             dom,
             info,
@@ -3019,8 +3530,10 @@ def _run_enrichment_core(
             hunter=hunter,
             snov=snov,
             skip_site_crawl=skip_site_crawl,
+            skip_wikidata=skip_wikidata,
             precomputed_mx=(mx_valid, mail_provider),
             precomputed_site=site_info,
+            precomputed_wikidata=wikidata_info,
             jd_candidates=jd_by_domain.get(dom, []),
             precomputed_errors=free_errors,
         )
@@ -3054,6 +3567,11 @@ def _run_enrichment_core(
         "direct_named_emails": sum(1 for r in results if r.get("primary_email_type") in direct_types),
         "headcount_sources": dict(Counter(r.get("headcount_source") or "none" for r in results)),
         "mail_providers": dict(mail_providers),
+        "wikidata_hits": wikidata_hits,
+        "spa_detected": spa_detected,
+        "hunter_verifications": sum(
+            1 for r in results if "hunter_verify:" in str(r.get("notes") or "")
+        ),
         "confidence": dict(Counter(r["confidence"] for r in results)),
         "email_types": dict(Counter(r["primary_email_type"] for r in results)),
         "email_verified": dict(Counter(r["primary_email_verified"] for r in results)),
@@ -3083,6 +3601,9 @@ def enrich_from_snapshot(
     refresh_days=DEFAULT_REFRESH_DAYS,
     limit=0,
     skip_site_crawl=False,
+    skip_wikidata=False,
+    only_missing_headcount=False,
+    only_missing_contacts=False,
     dry_run=True,
     csv_out="",
     summary_out="",
@@ -3123,6 +3644,9 @@ def enrich_from_snapshot(
         limit=limit,
         dry_run=dry_run,
         skip_site_crawl=skip_site_crawl,
+        skip_wikidata=skip_wikidata,
+        only_missing_headcount=only_missing_headcount,
+        only_missing_contacts=only_missing_contacts,
         csv_out=csv_out,
         summary_out=summary_out,
         max_workers=max_workers,
@@ -3167,6 +3691,9 @@ def run_pipeline(args, db=None):
         limit=args.limit,
         dry_run=args.dry_run,
         skip_site_crawl=args.skip_site_crawl,
+        skip_wikidata=getattr(args, "skip_wikidata", False),
+        only_missing_headcount=getattr(args, "only_missing_headcount", False),
+        only_missing_contacts=getattr(args, "only_missing_contacts", False),
         csv_out=args.csv_out,
         summary_out=getattr(args, "summary_out", ""),
         max_workers=getattr(args, "max_workers", DEFAULT_MAX_WORKERS),
@@ -3190,6 +3717,17 @@ def parse_args(argv=None):
     p.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS, help="Parallel free-check workers (1-12)")
     p.add_argument("--dry-run", action="store_true", help="Do not write anything to Supabase")
     p.add_argument("--skip-site-crawl", action="store_true", help="Skip crawling company websites")
+    p.add_argument("--skip-wikidata", action="store_true", help="Skip free Wikidata company enrichment")
+    p.add_argument(
+        "--only-missing-headcount",
+        action="store_true",
+        help="Process only non-override domains missing employee_count",
+    )
+    p.add_argument(
+        "--only-missing-contacts",
+        action="store_true",
+        help="Process only non-override domains missing primary_email and primary_linkedin_url",
+    )
     p.add_argument("--csv-out", default="", help="Write processed company rows to CSV path")
     p.add_argument("--summary-out", default="", help="Write JSON run summary to path")
     p.add_argument("--smoke-test", action="store_true", help="Validate configured API keys without spending credits")

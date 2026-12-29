@@ -326,7 +326,11 @@ class TestSSRFGuard(unittest.TestCase):
     def test_boilerplate_substrings_and_subdomain_mx_fallback(self):
         self.assertTrue(ce.is_boilerplate_email("grievances@farmersforforests.org"))
         self.assertTrue(ce.is_boilerplate_email("jllinvestorrelations@jll.com"))
+        self.assertTrue(ce.is_boilerplate_email("nexcatalyst-investor@newenergynexus.com"))
+        self.assertTrue(ce.is_boilerplate_email("stockholdercommunications@ul.com"))
         self.assertTrue(ce.is_generic_email("reachus@faclon.com"))
+        self.assertTrue(ce._looks_like_person_name("Smaël Auam"))
+        self.assertFalse(ce._looks_like_person_name("Total Rewards"))
 
         sess = MagicMock()
         sess.get.side_effect = [
@@ -427,6 +431,7 @@ class TestJDExtractionAndConsensus(unittest.TestCase):
                 raw_descs=raw_descs,
                 existing={},
                 skip_site_crawl=True,
+                skip_wikidata=True,
                 dry_run=True,
                 max_workers=1,
                 now=now,
@@ -509,6 +514,8 @@ class TestJsonLDAndHeadcount(unittest.TestCase):
             "We have 50 offices globally.",
             "We have impacted 10,000 people across rural India.",
             "Serving 500,000 people with clean water.",
+            "LinkedIn Top Companies List in India under fewer than 5000 employees category.",
+            "Operating 500 MW of solar capacity and 2000 MWh storage.",
         ]
         for text in negatives:
             with self.subTest(text=text):
@@ -735,6 +742,7 @@ class TestBudgetFallbackAndExports(unittest.TestCase):
                         hunter=hunter,
                         snov=None,
                         skip_site_crawl=True,
+                        skip_wikidata=True,
                     )
 
                 self.assertTrue(apollo.disabled)
@@ -831,7 +839,7 @@ class TestBudgetFallbackAndExports(unittest.TestCase):
             csv_path = os.path.join(td, "sub", "contacts.csv")
             sum_path = os.path.join(td, "sub", "summary.json")
             args = ce.parse_args(
-                ["--dry-run", "--skip-site-crawl", "--max-workers", "1", "--csv-out", csv_path, "--summary-out", sum_path]
+                ["--dry-run", "--skip-site-crawl", "--skip-wikidata", "--max-workers", "1", "--csv-out", csv_path, "--summary-out", sum_path]
             )
             buf = io.StringIO()
             with patch.object(ce, "check_mx_details", return_value=(True, "Zoho", ["mx.zoho.in"])), \
@@ -934,7 +942,10 @@ class TestZohoSync(unittest.TestCase):
             _fake_resp(200, {"status": "success"}),
             _fake_resp(200, {"status": "success"}),
         ]
-        sess.get.return_value = _fake_resp(200, {"status": "success", "records": []})
+        sess.get.side_effect = [
+            _fake_resp(200, {"status": "success", "range_details": []}),
+            _fake_resp(200, {"status": "success", "records": []}),
+        ]
 
         client = zs.ZohoSheetClient(
             client_id="cid",
@@ -987,6 +998,7 @@ class TestZohoSync(unittest.TestCase):
         db = _FakeSupabaseDB(tables={"company_contacts": rows})
         client = MagicMock()
         client.token_refreshes = 1
+        client.fetch_headers.return_value = []
         client.fetch_existing_rows.return_value = {}
         client.add_records.side_effect = [
             {"status": "success"},
@@ -1104,6 +1116,331 @@ class TestZohoSync(unittest.TestCase):
         idx_loop = client_loop.fetch_existing_rows()
         self.assertEqual(len(idx_loop), 1000)
         self.assertEqual(sess_loop.get.call_count, 2)
+
+    def test_verify_headers_exact_trailing_blank_and_mismatch(self):
+        expected = [label for label, _ in zs.SHEET_COLUMNS]
+        # Blank sheet allowed.
+        blank_client = MagicMock()
+        blank_client.fetch_headers.return_value = []
+        self.assertTrue(zs.verify_headers(blank_client)["blank"])
+
+        # Exact match plus trailing custom note column allowed.
+        ok_client = MagicMock()
+        ok_client.fetch_headers.return_value = expected + ["Manual Notes"]
+        res = zs.verify_headers(ok_client)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["blank"])
+
+        # Mismatched header rejected.
+        bad_client = MagicMock()
+        bad_headers = list(expected)
+        bad_headers[1] = "Org Name"
+        bad_client.fetch_headers.return_value = bad_headers
+        with self.assertRaises(zs.ZohoAPIError) as ctx:
+            zs.verify_headers(bad_client)
+        self.assertIn("col 2", str(ctx.exception))
+
+    def test_verify_cli_missing_creds_mismatch_and_valid(self):
+        buf = io.StringIO()
+        with patch.dict(os.environ, {}, clear=True), redirect_stdout(buf):
+            rc = zs.main(["--verify"])
+        self.assertEqual(rc, 1)
+        out = json.loads(buf.getvalue())
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["reason"], "missing_zoho_credentials")
+
+        expected = [label for label, _ in zs.SHEET_COLUMNS]
+        ok_client = MagicMock()
+        ok_client.token_refreshes = 1
+        ok_client.fetch_headers.return_value = expected
+        ok_res = zs.verify_zoho_setup(client=ok_client, env={"ZOHO_DC": "in"})
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(ok_res["mode"], "verify")
+        self.assertEqual(ok_res["headers_checked"], len(expected))
+
+        bad_client = MagicMock()
+        bad_client.fetch_headers.return_value = ["Wrong"] + expected[1:]
+        with self.assertRaises(zs.ZohoAPIError):
+            zs.verify_zoho_setup(client=bad_client, env={"ZOHO_DC": "in"})
+
+    def test_only_actionable_filters_before_limit(self):
+        rows = [
+            {"domain": "empty1.io", "company_name": "Empty 1", "primary_email": "", "primary_linkedin_url": "", "updated_at": "2026-12-29T10:00:00Z"},
+            {"domain": "email.io", "company_name": "Has Email", "primary_email": "hi@email.io", "primary_linkedin_url": "", "updated_at": "2026-12-29T10:00:00Z"},
+            {"domain": "li.io", "company_name": "Has LI", "primary_email": "", "primary_linkedin_url": "https://www.linkedin.com/in/bob", "updated_at": "2026-12-29T10:00:00Z"},
+            {"domain": "email2.io", "company_name": "Has Email 2", "primary_email": "yo@email2.io", "primary_linkedin_url": "", "updated_at": "2026-12-29T10:00:00Z"},
+        ]
+        db = _FakeSupabaseDB(tables={"company_contacts": rows})
+        client = MagicMock()
+        client.token_refreshes = 1
+        client.fetch_headers.return_value = []
+        client.fetch_existing_rows.return_value = {}
+        summary = zs.sync_to_zoho(db=db, client=client, only_actionable=True, limit=2)
+        self.assertEqual(summary["filtered_non_actionable"], 1)
+        self.assertEqual(summary["rows_synced"], 2)
+        synced_domains = [r["Domain"] for r in client.add_records.call_args.args[0]]
+        self.assertEqual(synced_domains, ["email.io", "li.io"])
+
+
+class TestWikidataAndCreditOpt(unittest.TestCase):
+    def test_wikidata_p856_match_extracts_headcount_linkedin_founder_and_ceo(self):
+        sess = MagicMock()
+        sess.get.side_effect = [
+            _fake_resp(200, {"search": [{"id": "Q100"}]}),
+            _fake_resp(
+                200,
+                {
+                    "entities": {
+                        "Q100": {
+                            "labels": {"en": {"value": "GreenGrid"}},
+                            "descriptions": {"en": {"value": "renewable energy company"}},
+                            "claims": {
+                                "P856": [{"mainsnak": {"datavalue": {"value": "https://www.greengrid.io/"}}}],
+                                "P1128": [
+                                    {
+                                        "rank": "normal",
+                                        "mainsnak": {"datavalue": {"value": {"amount": "+120"}}},
+                                        "qualifiers": {"P585": [{"datavalue": {"value": {"time": "+2022-01-01T00:00:00Z"}}}]},
+                                    },
+                                    {
+                                        "rank": "preferred",
+                                        "mainsnak": {"datavalue": {"value": {"amount": "+240"}}},
+                                        "qualifiers": {"P585": [{"datavalue": {"value": {"time": "+2025-01-01T00:00:00Z"}}}]},
+                                    },
+                                ],
+                                "P4264": [{"mainsnak": {"datavalue": {"value": "greengrid-io"}}}],
+                                "P112": [{"mainsnak": {"datavalue": {"value": {"id": "Q1"}}}}],
+                                "P169": [
+                                    {
+                                        "mainsnak": {"datavalue": {"value": {"id": "Q2"}}},
+                                        "qualifiers": {"P582": [{"datavalue": {"value": {"time": "+2023-01-01T00:00:00Z"}}}]},
+                                    },
+                                    {"mainsnak": {"datavalue": {"value": {"id": "Q3"}}}},
+                                ],
+                            },
+                        }
+                    }
+                },
+            ),
+            _fake_resp(
+                200,
+                {
+                    "entities": {
+                        "Q1": {
+                            "labels": {"en": {"value": "Samuel Osgood"}},
+                            "claims": {"P570": [{"mainsnak": {"datavalue": {"value": {"time": "+1813-08-12T00:00:00Z"}}}}]},
+                        },
+                        "Q3": {"labels": {"en": {"value": "Rohan Verma"}}, "claims": {}},
+                    }
+                },
+            ),
+        ]
+        wd = ce.fetch_wikidata_company("greengrid.io", "GreenGrid", session=sess)
+        self.assertEqual(wd["qid"], "Q100")
+        self.assertEqual(wd["employee_count"], 240)
+        self.assertEqual(wd["company_linkedin_url"], "https://www.linkedin.com/company/greengrid-io")
+        # For >=30 / CEO present (and P570 deceased), historical P112 founder is skipped.
+        people = {p["name"]: p["title"] for p in wd["people"]}
+        self.assertEqual(people, {"Rohan Verma": "Chief Executive Officer"})
+        # Single batched label lookup (search + entity claims + person labels = 3 GETs total).
+        self.assertEqual(sess.get.call_count, 3)
+
+    def test_wikidata_keeps_living_founder_for_small_startup_and_drops_deceased(self):
+        sess = MagicMock()
+        sess.get.side_effect = [
+            _fake_resp(200, {"search": [{"id": "Q300"}]}),
+            _fake_resp(
+                200,
+                {
+                    "entities": {
+                        "Q300": {
+                            "labels": {"en": {"value": "TinySun"}},
+                            "descriptions": {"en": {"value": "solar startup"}},
+                            "claims": {
+                                "P856": [{"mainsnak": {"datavalue": {"value": "https://tinysun.io/"}}}],
+                                "P1128": [{"mainsnak": {"datavalue": {"value": {"amount": "+18"}}}}],
+                                "P112": [
+                                    {"mainsnak": {"datavalue": {"value": {"id": "Q10"}}}},
+                                    {"mainsnak": {"datavalue": {"value": {"id": "Q11"}}}},
+                                ],
+                            },
+                        }
+                    }
+                },
+            ),
+            _fake_resp(
+                200,
+                {
+                    "entities": {
+                        "Q10": {"labels": {"en": {"value": "Priya Nair"}}, "claims": {}},
+                        "Q11": {
+                            "labels": {"en": {"value": "Arthur Surveyer"}},
+                            "claims": {"P570": [{"mainsnak": {"datavalue": {"value": {"time": "+1968-03-11T00:00:00Z"}}}}]},
+                        },
+                    }
+                },
+            ),
+        ]
+        wd = ce.fetch_wikidata_company("tinysun.io", "TinySun", session=sess)
+        self.assertEqual(wd["employee_count"], 18)
+        self.assertEqual([p["name"] for p in wd["people"]], ["Priya Nair"])
+
+        # Contact-less Wikidata hit still records wikidata:<QID> in notes.
+        empty_pick = ce.select_company_contact(
+            "enterprise_gt300",
+            "hiring_manager_or_ta",
+            False,
+            [],
+            site_info={"wikidata_qid": "Q300"},
+            mx_valid=True,
+            mail_provider="Microsoft 365",
+        )
+        self.assertEqual(empty_pick["confidence"], "none")
+        self.assertIn("wikidata:Q300", empty_pick["notes"])
+
+    def test_wikidata_rejects_mismatched_or_missing_p856(self):
+        sess = MagicMock()
+        sess.get.side_effect = [
+            _fake_resp(200, {"search": [{"id": "Q200"}, {"id": "Q201"}]}),
+            _fake_resp(
+                200,
+                {
+                    "entities": {
+                        "Q200": {
+                            "labels": {"en": {"value": "SolarOne"}},
+                            "descriptions": {"en": {"value": "company"}},
+                            "claims": {"P1128": [{"mainsnak": {"datavalue": {"value": {"amount": "+9000"}}}}]},
+                        },
+                        "Q201": {
+                            "labels": {"en": {"value": "SolarOne"}},
+                            "descriptions": {"en": {"value": "company"}},
+                            "claims": {
+                                "P856": [{"mainsnak": {"datavalue": {"value": "https://solarone-different.org/"}}}],
+                                "P1128": [{"mainsnak": {"datavalue": {"value": {"amount": "+500"}}}}],
+                            },
+                        },
+                    }
+                },
+            ),
+            _fake_resp(200, {"search": []}),
+        ]
+        wd = ce.fetch_wikidata_company("solarone.in", "SolarOne", session=sess)
+        self.assertIsNone(wd["qid"])
+        self.assertIsNone(wd["employee_count"])
+        self.assertEqual(wd["people"], [])
+
+    def test_jd_consensus_direct_email_skips_paid_providers(self):
+        apollo = MagicMock()
+        apollo.disabled = False
+        hunter = MagicMock()
+        hunter.disabled = False
+        snov = MagicMock()
+        snov.disabled = False
+        jd_cands = [
+            {
+                "name": "Priya Nair",
+                "title": "Hiring Contact (JD)",
+                "email": "priya@sunleaf.io",
+                "email_status": "unverified",
+                "provider": "jd_consensus",
+                "source_kind": "jd",
+                "jd_count": 2,
+            }
+        ]
+        with patch.object(ce, "check_mx_details", return_value=(True, "Google Workspace", ["aspmx.l.google.com"])):
+            row = ce.enrich_company(
+                "sunleaf.io",
+                {"company_name": "SunLeaf", "company_website": "https://sunleaf.io", "source_table": "jobs", "jobs_30d": 2, "departments": set()},
+                apollo=apollo,
+                hunter=hunter,
+                snov=snov,
+                skip_site_crawl=True,
+                skip_wikidata=True,
+                jd_candidates=jd_cands,
+            )
+        apollo.enrich.assert_not_called()
+        hunter.enrich.assert_not_called()
+        snov.enrich.assert_not_called()
+        self.assertEqual(row["primary_email"], "priya@sunleaf.io")
+        self.assertEqual(row["source_provider"], "jd_consensus")
+
+    def test_hunter_email_verifier_half_credit_budget_and_upgrade(self):
+        tracker = ce.CreditTracker(db=None, dry_run=True, limits={"hunter": 0.5})
+        sess = MagicMock()
+        sess.get.return_value = _fake_resp(200, {"data": {"status": "valid"}})
+        hunter = ce.HunterProvider("fake-key", tracker, session=sess)
+
+        self.assertEqual(hunter.verify_email("priya@sunleaf.io"), "valid")
+        self.assertEqual(tracker.run_spend["hunter"], 0.5)
+        # Budget exhausted for a second 0.5-credit check.
+        self.assertIsNone(hunter.verify_email("rohan@sunleaf.io"))
+        self.assertEqual(tracker.last_status["hunter"], "budget_exhausted")
+        self.assertEqual(sess.get.call_count, 1)
+
+    def test_only_missing_flags_refresh_zero_and_manual_override(self):
+        now = datetime(2026, 12, 29, tzinfo=timezone.utc)
+        recent = (now - timedelta(days=2)).isoformat()
+        manual = {"enriched_at": recent, "manual_override": True, "employee_count": None, "primary_email": None, "primary_linkedin_url": None}
+        full = {"enriched_at": recent, "manual_override": False, "employee_count": 50, "primary_email": "a@x.io", "primary_linkedin_url": None}
+        no_hc = {"enriched_at": recent, "manual_override": False, "employee_count": None, "primary_email": "a@x.io", "primary_linkedin_url": None}
+        no_ct = {"enriched_at": recent, "manual_override": False, "employee_count": 50, "primary_email": None, "primary_linkedin_url": None}
+
+        self.assertFalse(ce._should_process_domain(manual, 0, now, only_missing_headcount=True, only_missing_contacts=True))
+        self.assertTrue(ce._should_process_domain(full, 0, now))
+        self.assertFalse(ce._should_process_domain(full, 90, now, only_missing_headcount=True))
+        self.assertTrue(ce._should_process_domain(no_hc, 90, now, only_missing_headcount=True))
+        self.assertFalse(ce._should_process_domain(no_hc, 90, now, only_missing_contacts=True))
+        self.assertTrue(ce._should_process_domain(no_ct, 90, now, only_missing_contacts=True))
+
+        parsed = ce.parse_args(["--skip-wikidata", "--only-missing-headcount", "--only-missing-contacts", "--refresh-days", "0"])
+        self.assertTrue(parsed.skip_wikidata)
+        self.assertTrue(parsed.only_missing_headcount)
+        self.assertTrue(parsed.only_missing_contacts)
+        self.assertEqual(parsed.refresh_days, 0)
+
+    def test_crawl_early_stop_and_deadline(self):
+        def _fake_addrinfo(*_args, **_kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        requested = []
+
+        def _fake_get_complete(url, **_kwargs):
+            requested.append(url)
+            if url.endswith("/robots.txt"):
+                return _fake_resp(200, text="User-agent: *\nAllow: /\n", headers={"Content-Type": "text/plain"})
+            return _fake_resp(
+                200,
+                text=(
+                    '<html><head><script type="application/ld+json">'
+                    '{"@type":"Organization","numberOfEmployees":40,"sameAs":["https://www.linkedin.com/company/fastco"]}'
+                    '</script></head><body><a href="mailto:maya@fastco.io">Maya</a><a href="/team">Team</a></body></html>'
+                ),
+                headers={"Content-Type": "text/html"},
+            )
+
+        sess = MagicMock()
+        sess.get.side_effect = _fake_get_complete
+        with patch.object(ce.socket, "getaddrinfo", side_effect=_fake_addrinfo):
+            info = ce.crawl_company_site("fastco.io", "https://fastco.io", session=sess)
+        self.assertEqual(info["pages_fetched"], 1)
+        self.assertNotIn("https://fastco.io/team", requested)
+
+        # Deadline exceeded skips remaining discovered pages.
+        requested.clear()
+        sess2 = MagicMock()
+        sess2.get.side_effect = lambda url, **_kw: (
+            requested.append(url) or (
+                _fake_resp(200, text="User-agent: *\nAllow: /\n", headers={"Content-Type": "text/plain"})
+                if url.endswith("/robots.txt")
+                else _fake_resp(200, text='<html><body><a href="/team">Team</a><a href="/about">About</a></body></html>', headers={"Content-Type": "text/html"})
+            )
+        )
+        fake_mono = iter([100.0, 130.0, 130.0])
+        with patch.object(ce.socket, "getaddrinfo", side_effect=_fake_addrinfo), \
+             patch.object(ce.time, "monotonic", side_effect=lambda: next(fake_mono, 130.0)):
+            info2 = ce.crawl_company_site("slowco.io", "https://slowco.io", session=sess2, deadline_sec=10.0)
+        self.assertEqual(info2["pages_fetched"], 1)
+        self.assertNotIn("https://slowco.io/team", requested)
 
 
 class TestEnrichmentReport(unittest.TestCase):
@@ -1251,6 +1588,87 @@ class TestEnrichmentReport(unittest.TestCase):
                 doc = f.read()
             self.assertIn("Solo Co", doc)
             self.assertIn("Growth For Impact", doc)
+
+    def test_priority_queue_p0_p1_p2_p3_and_filter_pills(self):
+        rows = [
+            {
+                "domain": "p0.io", "company_name": "P0 Co", "jobs_30d": 4,
+                "primary_name": "Priya", "primary_email": "priya@p0.io",
+                "primary_email_type": "hiring_manager_jd", "primary_email_verified": "mx_valid", "mx_valid": True,
+            },
+            {
+                "domain": "p1.io", "company_name": "P1 Co", "jobs_30d": 3,
+                "primary_name": "Aarav", "primary_email": "careers@p1.io",
+                "primary_email_type": "general_inbox", "primary_email_verified": "mx_valid",
+                "primary_linkedin_url": "https://www.linkedin.com/in/aarav-p1", "mx_valid": True,
+            },
+            {
+                "domain": "p2.io", "company_name": "P2 Co", "jobs_30d": 2,
+                "primary_name": "", "primary_email": "careers@p2.io",
+                "primary_email_type": "general_inbox", "primary_email_verified": "mx_valid", "mx_valid": True,
+            },
+            {
+                "domain": "p3.io", "company_name": "P3 Co", "jobs_30d": 1,
+                "primary_name": "", "primary_email": "", "primary_email_type": "none", "mx_valid": False,
+            },
+        ]
+        html_doc = er.build_report_html(rows, summary=None)
+        parser = _HTMLAuditParser()
+        parser.feed(html_doc)
+        row_blob = next(json.loads(b) for b in parser.json_scripts if isinstance(json.loads(b), list))
+        by_dom = {r["domain"]: r["priority"] for r in row_blob}
+        self.assertEqual(by_dom, {"p0.io": "p0", "p1.io": "p1", "p2.io": "p2", "p3.io": "p3"})
+        self.assertIn("P0 Ready to email", html_doc)
+        self.assertIn("P1 Connect on LinkedIn", html_doc)
+        self.assertIn("P2 Generic inbox", html_doc)
+        self.assertIn("P3 Needs research", html_doc)
+
+    def test_draft_modal_mailto_crlf_xss_and_keyboard_shortcuts(self):
+        self.assertFalse(er._is_safe_email("a@b.com\r\nBcc:evil@x.com"))
+        self.assertFalse(er._is_safe_email("a@b.com%0aBcc:evil@x.com"))
+        self.assertFalse(er._is_safe_email("a@b.com\x00"))
+        self.assertEqual(er._safe_mailto_url("bad\r\n@x.com", "hi", "body"), "")
+        mailto = er._safe_mailto_url("priya@sun.io", "Hello\r\nBcc:evil@x.com", "Line 1\nLine 2")
+        self.assertTrue(mailto.startswith("mailto:priya@sun.io?subject="))
+        self.assertNotIn("\r", mailto)
+        self.assertNotIn("\n", mailto)
+
+        html_doc = er.build_report_html(
+            [{"domain": "sun.io", "company_name": "Sun <script>alert(9)</script>", "primary_email": "priya@sun.io", "primary_email_type": "direct_named", "primary_email_verified": "verified"}]
+        )
+        parser = _HTMLAuditParser()
+        parser.feed(html_doc)
+        self.assertEqual(parser.external_scripts, [])
+        self.assertEqual(parser.external_links, [])
+        self.assertFalse(any("innerHTML" in js for js in parser.inline_scripts))
+        joined_js = "\n".join(parser.inline_scripts)
+        self.assertIn("isSafeEmail", joined_js)
+        self.assertIn("buildMailtoUrl", joined_js)
+        self.assertIn("keydown", joined_js)
+
+    def test_mail_providers_diagnostics_summary_and_csv_fallback(self):
+        rows = [
+            {"domain": "a.io", "company_name": "A", "mx_valid": True, "notes": "mx:Google Workspace jd_consensus (2 JDs)"},
+            {"domain": "b.io", "company_name": "B", "mx_valid": True, "notes": "mx:Microsoft 365"},
+            {"domain": "c.io", "company_name": "C", "mx_valid": False, "last_error": "mx:Timeout"},
+        ]
+        # CSV-only fallback parses mx:* from notes and skips error tokens.
+        csv_only_doc = er.build_report_html(rows, summary=None)
+        self.assertIn("Parsed from CSV notes", csv_only_doc)
+        self.assertIn("Google Workspace", csv_only_doc)
+        self.assertIn("Microsoft 365", csv_only_doc)
+        self.assertIn("Missing headcount", csv_only_doc)
+        self.assertIn("Domains with errors", csv_only_doc)
+
+        # Summary JSON mail_providers + Wikidata source mix rendered directly.
+        rows_wd = rows + [{"domain": "w.io", "company_name": "W", "source_provider": "wikidata", "employee_count": 240, "headcount_source": "wikidata"}]
+        sum_doc = er.build_report_html(
+            rows_wd,
+            summary={"mail_providers": {"Zoho": 3, "Proofpoint": 1}, "headcount_sources": {"wikidata": 1}},
+        )
+        self.assertIn("Zoho", sum_doc)
+        self.assertIn("Proofpoint", sum_doc)
+        self.assertIn("Wikidata", sum_doc)
 
 
 if __name__ == "__main__":

@@ -24,6 +24,22 @@ on:
         description: "Run Zoho Sheet sync (dry-run preview when dry_run=true)"
         type: boolean
         default: false
+      refresh_days:
+        description: "Re-enrich domains older than N days (0 = force refresh)"
+        type: string
+        default: "90"
+      only_missing_headcount:
+        description: "Only process domains missing employee_count"
+        type: boolean
+        default: false
+      only_missing_contacts:
+        description: "Only process domains missing email and LinkedIn"
+        type: boolean
+        default: false
+      zoho_verify:
+        description: "Verify Zoho OAuth, tab access, and Row 1 headers only (read-only)"
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -48,6 +64,7 @@ jobs:
         run: python -m pip install --upgrade pip && pip install -r requirements-enrichment.txt
 
       - name: Run contact enrichment
+        if: inputs.zoho_verify != true
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
@@ -61,24 +78,33 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
           DAYS: ${{ inputs.days || '30' }}
           LIMIT: ${{ inputs.limit || '0' }}
+          REFRESH_DAYS: ${{ inputs.refresh_days || '90' }}
+          ONLY_MISSING_HEADCOUNT: ${{ inputs.only_missing_headcount || 'false' }}
+          ONLY_MISSING_CONTACTS: ${{ inputs.only_missing_contacts || 'false' }}
           SMOKE_TEST: ${{ inputs.smoke_test || 'false' }}
         run: |
           mkdir -p artifacts
           if [ "$SMOKE_TEST" = "true" ]; then
             python contact_enrichment.py --smoke-test --summary-out artifacts/summary.json
           else
-            args=(--days "$DAYS" --csv-out artifacts/contacts_export.csv --summary-out artifacts/summary.json)
+            args=(--days "$DAYS" --refresh-days "$REFRESH_DAYS" --csv-out artifacts/contacts_export.csv --summary-out artifacts/summary.json)
             if [ "$DRY_RUN" = "true" ]; then
               args+=(--dry-run)
             fi
             if [ "$LIMIT" != "0" ] && [ -n "$LIMIT" ]; then
               args+=(--limit "$LIMIT")
             fi
+            if [ "$ONLY_MISSING_HEADCOUNT" = "true" ]; then
+              args+=(--only-missing-headcount)
+            fi
+            if [ "$ONLY_MISSING_CONTACTS" = "true" ]; then
+              args+=(--only-missing-contacts)
+            fi
             python contact_enrichment.py "${args[@]}"
           fi
 
       - name: Build HTML outreach report
-        if: inputs.smoke_test != true
+        if: inputs.smoke_test != true && inputs.zoho_verify != true
         run: |
           if [ -f artifacts/contacts_export.csv ]; then
             python enrichment_report.py \
@@ -102,7 +128,15 @@ jobs:
           ZOHO_DC: ${{ vars.ZOHO_DC || 'in' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
           SYNC_ZOHO: ${{ inputs.sync_zoho || 'false' }}
+          ZOHO_VERIFY: ${{ inputs.zoho_verify || 'false' }}
         run: |
+          mkdir -p artifacts
+          if [ "$ZOHO_VERIFY" = "true" ]; then
+            rc=0
+            python zoho_sync.py --verify > artifacts/zoho_summary.json || rc=$?
+            cat artifacts/zoho_summary.json
+            exit "$rc"
+          fi
           if [ "$DRY_RUN" = "true" ]; then
             if [ "$SYNC_ZOHO" = "true" ] && [ -f artifacts/contacts_export.csv ]; then
               rc=0
@@ -176,6 +210,9 @@ jobs:
                       f"| Companies processed | {data.get('companies_processed', 0)} |",
                       f"| Actionable contacts | {data.get('actionable_contacts', 0)} |",
                       f"| Direct named emails | {data.get('direct_named_emails', 0)} |",
+                      f"| Wikidata hits | {data.get('wikidata_hits', 0)} |",
+                      f"| SPA detected | {data.get('spa_detected', 0)} |",
+                      f"| Hunter verifications | {data.get('hunter_verifications', 0)} |",
                       f"| Upsert errors | {data.get('upsert_errors', 0)} |",
                   ]
                   for label, key in (
@@ -206,6 +243,14 @@ jobs:
               lines += ["", "### Zoho Sheet Sync", ""]
               if not isinstance(z, dict):
                   lines.append("_Could not parse `artifacts/zoho_summary.json`._")
+              elif z.get("mode") == "verify":
+                  status_text = "PASS" if z.get("ok") else f"FAIL ({z.get('reason') or z.get('error', 'unknown')})"
+                  lines += [
+                      f"Verify: **{status_text}**",
+                      f"- Worksheet: `{z.get('worksheet_name', '')}` (`{z.get('dc', '')}`)",
+                      f"- Blank sheet: `{z.get('blank_sheet', '')}`",
+                      f"- Headers checked: `{z.get('headers_checked', 0)}`",
+                  ]
               elif z.get("skipped"):
                   lines.append(f"Skipped (`{z.get('reason', 'unknown')}`).")
               elif z.get("error"):
@@ -216,6 +261,7 @@ jobs:
                       "| :--- | ---: |",
                       f"| Mode | {'dry_run' if z.get('dry_run') else 'live'} |",
                       f"| Pending rows | {z.get('pending_rows', 0)} |",
+                      f"| Filtered non-actionable | {z.get('filtered_non_actionable', 0)} |",
                       f"| Rows synced | {z.get('rows_synced', 0)} |",
                       f"| Rows failed | {z.get('rows_failed', 0)} |",
                       f"| Batches succeeded / failed | {z.get('batches_succeeded', 0)} / {z.get('batches_failed', 0)} |",

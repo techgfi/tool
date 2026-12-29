@@ -400,6 +400,57 @@ class ZohoSheetClient:
                 )
             return data
 
+    def fetch_headers(self):
+        """Return Row 1 header values (1..len(SHEET_COLUMNS)), or [] when Row 1 is blank."""
+        try:
+            data = self._sheet_request(
+                "GET",
+                "range.content.get",
+                params={
+                    "worksheet_name": self.worksheet_name,
+                    "start_row": "1",
+                    "end_row": "1",
+                    "start_column": "1",
+                    "end_column": str(len(SHEET_COLUMNS)),
+                },
+            )
+        except ZohoAPIError as exc:
+            msg = str(exc).lower()
+            if (
+                exc.status_code in (401, 403, 404)
+                or (exc.error_code in AUTH_ERROR_CODES)
+                or ("worksheet" in msg and "not found" in msg)
+            ):
+                raise
+            if any(hint in msg for hint in ("no record", "empty", "no data", "no content", "blank")):
+                return []
+            raise
+
+        by_col = {}
+        for row_obj in data.get("range_details") or []:
+            if not isinstance(row_obj, dict):
+                continue
+            try:
+                r_idx = int(row_obj.get("row_index") or 1)
+            except (TypeError, ValueError):
+                continue
+            if r_idx != 1:
+                continue
+            for cell in row_obj.get("row_details") or []:
+                if not isinstance(cell, dict) or cell.get("column_index") is None:
+                    continue
+                try:
+                    c_idx = int(cell["column_index"])
+                except (TypeError, ValueError):
+                    continue
+                val = "" if cell.get("content") is None else str(cell.get("content")).strip()
+                if c_idx >= 1 and val:
+                    by_col[c_idx] = val
+
+        if not by_col:
+            return []
+        return [by_col.get(i, "") for i in range(1, max(by_col) + 1)]
+
     def fetch_existing_rows(self):
         """Return mapping of lowercased Domain -> 1-based row_index across all pages."""
         index = {}
@@ -552,6 +603,93 @@ def _mark_synced(db, domains, synced_at_iso):
     return updated
 
 
+def verify_headers(client):
+    """Verify Row 1 headers match SHEET_COLUMNS in order; blank Row 1 is allowed for new sheets."""
+    expected = [label for label, _ in SHEET_COLUMNS]
+    raw_headers = client.fetch_headers()
+    actual = [str(h if h is not None else "").strip() for h in (raw_headers or [])]
+    if not any(actual):
+        return {
+            "ok": True,
+            "blank": True,
+            "expected": expected,
+            "actual": [],
+            "mismatches": [],
+        }
+
+    mismatches = []
+    for idx, exp in enumerate(expected, start=1):
+        got = actual[idx - 1] if idx - 1 < len(actual) else ""
+        if got != exp:
+            mismatches.append({"column": idx, "expected": exp, "actual": got})
+
+    if mismatches:
+        preview = "; ".join(
+            f"col {m['column']} expected {m['expected']!r}, got {m['actual']!r}"
+            for m in mismatches[:5]
+        )
+        suffix = f" (+{len(mismatches) - 5} more)" if len(mismatches) > 5 else ""
+        raise ZohoAPIError(
+            f"Zoho Sheet Row 1 header mismatch: {preview}{suffix}"
+        )
+
+    return {
+        "ok": True,
+        "blank": False,
+        "expected": expected,
+        "actual": actual,
+        "mismatches": [],
+    }
+
+
+def is_actionable_contact(row):
+    """Return True when a contact row has a non-empty primary email or LinkedIn URL."""
+    return bool(
+        str(row.get("primary_email") or "").strip()
+        or str(row.get("primary_linkedin_url") or "").strip()
+    )
+
+
+def verify_zoho_setup(client=None, env=None, sleep_fn=time.sleep):
+    """Read-only check: OAuth token, workbook/worksheet reachability, and Row 1 headers."""
+    cfg = os.environ if env is None else env
+    dc, _ = resolve_zoho_hosts(cfg.get("ZOHO_DC") or DEFAULT_DC)
+    worksheet_name = (cfg.get("ZOHO_WORKSHEET_NAME") or DEFAULT_WORKSHEET_NAME).strip()
+
+    if client is None:
+        missing = _missing_zoho_env(cfg)
+        if missing:
+            return {
+                "ok": False,
+                "mode": "verify",
+                "skipped": False,
+                "reason": "missing_zoho_credentials",
+                "missing": missing,
+            }
+        client = ZohoSheetClient(
+            client_id=cfg["ZOHO_CLIENT_ID"].strip(),
+            client_secret=cfg["ZOHO_CLIENT_SECRET"].strip(),
+            refresh_token=cfg["ZOHO_REFRESH_TOKEN"].strip(),
+            workbook_id=cfg["ZOHO_WORKBOOK_ID"].strip(),
+            worksheet_name=worksheet_name,
+            dc=dc,
+            sleep_fn=sleep_fn,
+        )
+
+    client.get_access_token()
+    header_check = verify_headers(client)
+    return {
+        "ok": True,
+        "mode": "verify",
+        "skipped": False,
+        "dc": dc,
+        "worksheet_name": worksheet_name,
+        "blank_sheet": header_check["blank"],
+        "headers_checked": len(header_check["expected"]),
+        "token_refreshes": getattr(client, "token_refreshes", 0),
+    }
+
+
 def sync_to_zoho(
     db=None,
     client=None,
@@ -559,6 +697,7 @@ def sync_to_zoho(
     csv_in=None,
     limit=0,
     batch_size=MAX_BATCH_SIZE,
+    only_actionable=False,
     env=None,
     sleep_fn=time.sleep,
 ):
@@ -584,6 +723,11 @@ def sync_to_zoho(
         rows = fetch_pending_contacts(db)
 
     rows = _dedupe_rows(rows)
+    filtered_non_actionable = 0
+    if only_actionable:
+        kept = [r for r in rows if is_actionable_contact(r)]
+        filtered_non_actionable = len(rows) - len(kept)
+        rows = kept
     if limit and int(limit) > 0:
         rows = rows[: int(limit)]
 
@@ -595,6 +739,7 @@ def sync_to_zoho(
             "dc": dc,
             "worksheet_name": worksheet_name,
             "pending_rows": len(rows),
+            "filtered_non_actionable": filtered_non_actionable,
             "rows_to_add": len(rows),
             "rows_to_update": 0,
             "rows_synced": 0,
@@ -616,6 +761,7 @@ def sync_to_zoho(
             "dc": dc,
             "worksheet_name": worksheet_name,
             "pending_rows": 0,
+            "filtered_non_actionable": filtered_non_actionable,
             "rows_to_add": 0,
             "rows_to_update": 0,
             "rows_synced": 0,
@@ -638,6 +784,7 @@ def sync_to_zoho(
             sleep_fn=sleep_fn,
         )
 
+    verify_headers(client)
     existing_index = client.fetch_existing_rows()
     to_add = []
     to_update = []
@@ -691,6 +838,7 @@ def sync_to_zoho(
         "dc": dc,
         "worksheet_name": worksheet_name,
         "pending_rows": len(rows),
+        "filtered_non_actionable": filtered_non_actionable,
         "rows_to_add": len(to_add),
         "rows_to_update": len(to_update),
         "rows_synced": rows_synced,
@@ -708,6 +856,16 @@ def parse_args(argv=None):
         description="Batch-export enriched company contacts to Zoho Sheet Data API v2."
     )
     p.add_argument("--dry-run", action="store_true", help="Never write to Zoho or Supabase")
+    p.add_argument(
+        "--verify",
+        action="store_true",
+        help="Read-only check of OAuth token, workbook/tab access, and Row 1 headers",
+    )
+    p.add_argument(
+        "--only-actionable",
+        action="store_true",
+        help="Sync only rows with a primary email or LinkedIn URL",
+    )
     p.add_argument("--csv-in", default="", help="Read contacts from a local CSV instead of Supabase")
     p.add_argument("--limit", type=int, default=0, help="Max pending domains to sync (0 = no cap)")
     p.add_argument(
@@ -722,11 +880,17 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     try:
+        if args.verify:
+            summary = verify_zoho_setup()
+            print(json.dumps(summary, indent=2, sort_keys=True))
+            return 0 if summary.get("ok") else 1
+
         summary = sync_to_zoho(
             dry_run=args.dry_run,
             csv_in=args.csv_in or None,
             limit=args.limit,
             batch_size=args.batch_size,
+            only_actionable=args.only_actionable,
         )
     except Exception as exc:
         detail = (
@@ -734,16 +898,14 @@ def main(argv=None):
             if isinstance(exc, (ZohoAPIError, ValueError, FileNotFoundError))
             else "unexpected_error"
         )
-        print(
-            json.dumps(
-                {
-                    "skipped": False,
-                    "error": f"{type(exc).__name__}: {detail}",
-                },
-                indent=2,
-                sort_keys=True,
-            )
-        )
+        payload = {
+            "skipped": False,
+            "error": f"{type(exc).__name__}: {detail}",
+        }
+        if args.verify:
+            payload["ok"] = False
+            payload["mode"] = "verify"
+        print(json.dumps(payload, indent=2, sort_keys=True))
         return 1
 
     print(json.dumps(summary, indent=2, sort_keys=True))
