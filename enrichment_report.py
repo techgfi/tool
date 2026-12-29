@@ -11,9 +11,17 @@ import re
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 DEFAULT_TITLE = "Growth For Impact — Outreach Intelligence"
+
+PRIORITY_ORDER = ("p0", "p1", "p2", "p3")
+PRIORITY_META = {
+    "p0": ("P0", "Ready to email", "Direct or JD email, verified or MX valid"),
+    "p1": ("P1", "Connect on LinkedIn", "Named person with /in/ profile, no direct email"),
+    "p2": ("P2", "Generic inbox", "Valid role inbox such as careers@ or hr@"),
+    "p3": ("P3", "Needs research", "Unverified, invalid, or missing actionable lead"),
+}
 
 CONFIDENCE_ORDER = ("high", "medium", "low", "none")
 CONFIDENCE_LABELS = {
@@ -31,13 +39,14 @@ SIZE_LABELS = {
     "unknown": "Unknown",
 }
 
-SOURCE_ORDER = ("jd_consensus", "site_crawl", "apollo", "hunter", "snov", "none")
+SOURCE_ORDER = ("jd_consensus", "site_crawl", "apollo", "hunter", "snov", "wikidata", "none")
 SOURCE_LABELS = {
     "jd_consensus": "JD Consensus",
     "site_crawl": "Site Crawl",
     "apollo": "Apollo",
     "hunter": "Hunter",
     "snov": "Snov",
+    "wikidata": "Wikidata",
     "none": "None",
     "other": "Other",
 }
@@ -56,10 +65,41 @@ _SOURCE_ALIASES = {
     "hunter": "hunter",
     "snov": "snov",
     "snov_io": "snov",
+    "wikidata": "wikidata",
     "": "none",
     "none": "none",
 }
 
+_MAIL_PROVIDER_CANON = {
+    "microsoft 365": "Microsoft 365",
+    "m365": "Microsoft 365",
+    "google workspace": "Google Workspace",
+    "proofpoint": "Proofpoint",
+    "mimecast": "Mimecast",
+    "fastmail": "Fastmail",
+    "proton": "Proton",
+    "zoho": "Zoho",
+    "custom": "Custom",
+}
+
+_MX_KNOWN_RE = re.compile(
+    r"\bmx:(Microsoft 365|Google Workspace|Proofpoint|Mimecast|Fastmail|Proton|Zoho|custom)(?=$|[\s;,|])",
+    re.I,
+)
+_MX_GENERIC_RE = re.compile(r"\bmx:([A-Za-z][A-Za-z0-9_\-]{1,24})(?=$|[\s;,|])")
+_MX_ERROR_TOKENS = {
+    "timeout",
+    "readtimeout",
+    "connecttimeout",
+    "connectionerror",
+    "httperror",
+    "requestexception",
+    "error",
+    "valueerror",
+    "jsondecodeerror",
+}
+
+_SAFE_EMAIL_RE = re.compile(r"^[A-Za-z0-9._+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,63}$")
 _PLACEHOLDER_RE = re.compile(r"__([A-Z0-9_]+)__")
 
 
@@ -116,6 +156,33 @@ def _safe_http_url(raw: Any) -> str:
     return url
 
 
+def _is_safe_email(raw: Any) -> bool:
+    if raw is None:
+        return False
+    text = str(raw)
+    if any(ch in text for ch in ("\r", "\n", "\x00")):
+        return False
+    low = text.lower()
+    if "%0a" in low or "%0d" in low or "%00" in low:
+        return False
+    return bool(_SAFE_EMAIL_RE.match(text.strip()))
+
+
+def _safe_mailto_url(email: Any, subject: str = "", body: str = "") -> str:
+    """Build an injection-safe mailto: URI, returning empty string if email is invalid."""
+    if not _is_safe_email(email):
+        return ""
+    clean_email = str(email).strip()
+    clean_subject = re.sub(r"[\r\n\x00]+", " ", subject or "").strip()
+    clean_body = (body or "").replace("\x00", "")
+    params: list[str] = []
+    if clean_subject:
+        params.append(f"subject={quote(clean_subject, safe='')}")
+    if clean_body:
+        params.append(f"body={quote(clean_body, safe='')}")
+    return f"mailto:{quote(clean_email, safe='@._+-')}" + (f"?{'&'.join(params)}" if params else "")
+
+
 def _safe_json_for_script(obj: Any) -> str:
     raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
     return (
@@ -150,6 +217,27 @@ def _normalize_source(value: Any) -> str:
     if raw in _SOURCE_ALIASES:
         return _SOURCE_ALIASES[raw]
     return "other"
+
+
+def _canonical_mail_provider(raw: Any) -> str:
+    val = _str(raw)
+    if not val:
+        return ""
+    return _MAIL_PROVIDER_CANON.get(val.lower(), val)
+
+
+def _extract_mail_provider_from_notes(notes: str) -> str:
+    if not notes:
+        return ""
+    m = _MX_KNOWN_RE.search(notes)
+    if m:
+        return _canonical_mail_provider(m.group(1))
+    m2 = _MX_GENERIC_RE.search(notes)
+    if m2:
+        token = m2.group(1).strip()
+        if token.lower() not in _MX_ERROR_TOKENS and not token.lower().endswith("error"):
+            return _canonical_mail_provider(token)
+    return ""
 
 
 def _parse_alt_contacts(row: dict[str, Any]) -> tuple[list[dict[str, str]], bool]:
@@ -191,6 +279,31 @@ def _parse_alt_contacts(row: dict[str, Any]) -> tuple[list[dict[str, str]], bool
     return cleaned, parse_error
 
 
+def _classify_priority(
+    *,
+    primary_name: str,
+    primary_email: str,
+    primary_email_type: str,
+    primary_email_verified: str,
+    primary_linkedin_url: str,
+    mx_valid: bool | None,
+    is_direct_email: bool,
+    is_verified_or_mx: bool,
+) -> str:
+    if is_direct_email and is_verified_or_mx:
+        return "p0"
+    if primary_name and primary_linkedin_url and "linkedin.com/in/" in primary_linkedin_url.lower():
+        return "p1"
+    if (
+        primary_email
+        and primary_email_type == "general_inbox"
+        and primary_email_verified != "invalid"
+        and mx_valid is not False
+    ):
+        return "p2"
+    return "p3"
+
+
 def _normalize_row(raw: dict[str, Any]) -> dict[str, Any]:
     emp_count = _parse_int(raw.get("employee_count"), None)
     jobs_30d = _parse_int(raw.get("jobs_30d"), 0)
@@ -205,7 +318,9 @@ def _normalize_row(raw: dict[str, Any]) -> dict[str, Any]:
     source_raw = _str(raw.get("source_provider"))
     source_bucket = _normalize_source(source_raw)
 
-    primary_email = _str(raw.get("primary_email"))
+    primary_name = _str(raw.get("primary_name"))
+    primary_email = "" if raw.get("primary_email") is None else str(raw.get("primary_email")).strip()
+    primary_email_safe = _is_safe_email(primary_email)
     primary_email_type = _str(raw.get("primary_email_type")).lower() or ("none" if not primary_email else "direct_named")
     primary_email_verified = _str(raw.get("primary_email_verified")).lower() or "unknown"
     primary_li = _safe_http_url(raw.get("primary_linkedin_url"))
@@ -213,6 +328,7 @@ def _normalize_row(raw: dict[str, Any]) -> dict[str, Any]:
     mx_valid = _parse_bool(raw.get("mx_valid"))
     notes = _str(raw.get("notes"))
     last_error = _str(raw.get("last_error"))
+    mail_provider = _extract_mail_provider_from_notes(notes)
 
     alts, alt_parse_err = _parse_alt_contacts(raw)
     alt_count_raw = _parse_int(raw.get("alt_contacts_count"), None)
@@ -223,6 +339,16 @@ def _normalize_row(raw: dict[str, Any]) -> dict[str, Any]:
     is_actionable = bool(primary_email) or bool(primary_li)
     is_verified_or_mx = bool(primary_email) and (
         primary_email_verified in {"verified", "mx_valid"} or (primary_email_verified == "unknown" and mx_valid is True)
+    )
+    priority = _classify_priority(
+        primary_name=primary_name,
+        primary_email=primary_email,
+        primary_email_type=primary_email_type,
+        primary_email_verified=primary_email_verified,
+        primary_linkedin_url=primary_li,
+        mx_valid=mx_valid,
+        is_direct_email=is_direct_email,
+        is_verified_or_mx=is_verified_or_mx,
     )
     notes_lower = notes.lower()
     needs_review = (
@@ -244,20 +370,23 @@ def _normalize_row(raw: dict[str, Any]) -> dict[str, Any]:
         "headcount_source": _str(raw.get("headcount_source")),
         "size_bucket": size_bucket,
         "target_role": _str(raw.get("target_role")).lower() or "unknown",
-        "primary_name": _str(raw.get("primary_name")),
+        "primary_name": primary_name,
         "primary_title": _str(raw.get("primary_title")),
         "primary_email": primary_email,
+        "primary_email_safe": primary_email_safe,
         "primary_email_type": primary_email_type,
         "primary_email_verified": primary_email_verified,
         "primary_linkedin_url": primary_li,
         "company_linkedin_url": company_li,
         "mx_valid": mx_valid,
+        "mail_provider": mail_provider,
         "source_provider": source_raw,
         "source_bucket": source_bucket,
         "source_label": SOURCE_LABELS.get(source_bucket, source_raw or "None")
         if source_bucket != "other"
         else (source_raw.replace("_", " ").title() if source_raw else "Other"),
         "confidence": confidence,
+        "priority": priority,
         "alt_contacts_count": alt_count,
         "alt_contacts": alts,
         "alt_parse_error": alt_parse_err,
@@ -283,15 +412,47 @@ def _compute_metrics(rows: list[dict[str, Any]], summary: dict[str, Any] | None)
     linkedin_only = sum(1 for r in rows if r["is_linkedin_only"])
     high_conf = sum(1 for r in rows if r["confidence"] == "high")
     needs_review = sum(1 for r in rows if r["needs_review"])
+    missing_headcount = sum(1 for r in rows if r["employee_count"] is None)
+    error_domains = sum(1 for r in rows if r["last_error"])
 
     conf_counts = Counter(r["confidence"] for r in rows)
     size_counts = Counter(r["size_bucket"] for r in rows)
     source_counts = Counter(r["source_bucket"] for r in rows)
+    priority_counts = Counter(r["priority"] for r in rows)
 
     summary_dict = summary if isinstance(summary, dict) else {}
     live_jobs_summary = _parse_int(summary_dict.get("live_jobs"), None)
     skipped_no_domain = _parse_int(summary_dict.get("skipped_no_domain"), 0) or 0
     skipped_fresh = _parse_int(summary_dict.get("skipped_fresh_or_override"), 0) or 0
+
+    raw_mail_providers = summary_dict.get("mail_providers")
+    mail_provider_counts: Counter[str] = Counter()
+    mail_providers_from_notes = False
+    if isinstance(raw_mail_providers, dict) and raw_mail_providers:
+        for k, v in raw_mail_providers.items():
+            cnt = _parse_int(v, 0) or 0
+            label = _canonical_mail_provider(k)
+            if label and cnt > 0:
+                mail_provider_counts[label] += cnt
+    else:
+        mail_providers_from_notes = True
+        for r in rows:
+            if r["mail_provider"]:
+                mail_provider_counts[r["mail_provider"]] += 1
+
+    raw_hc_sources = summary_dict.get("headcount_sources")
+    headcount_sources: Counter[str] = Counter()
+    if isinstance(raw_hc_sources, dict) and raw_hc_sources:
+        for k, v in raw_hc_sources.items():
+            cnt = _parse_int(v, 0) or 0
+            key = _str(k).lower() or "none"
+            if key != "none" and cnt > 0:
+                headcount_sources[key] += cnt
+    else:
+        for r in rows:
+            if r["employee_count"] is not None:
+                key = r["headcount_source"].lower() or "unspecified"
+                headcount_sources[key] += 1
 
     return {
         "total_domains": total_domains,
@@ -308,9 +469,15 @@ def _compute_metrics(rows: list[dict[str, Any]], summary: dict[str, Any] | None)
         "linkedin_only": linkedin_only,
         "high_conf": high_conf,
         "needs_review": needs_review,
+        "missing_headcount": missing_headcount,
+        "error_domains": error_domains,
         "conf_counts": {k: conf_counts.get(k, 0) for k in CONFIDENCE_ORDER},
         "size_counts": {k: size_counts.get(k, 0) for k in SIZE_ORDER},
+        "priority_counts": {k: priority_counts.get(k, 0) for k in PRIORITY_ORDER},
         "source_counts": dict(source_counts),
+        "mail_providers": sorted(mail_provider_counts.items(), key=lambda kv: (-kv[1], kv[0].lower())),
+        "mail_providers_from_notes": mail_providers_from_notes,
+        "headcount_sources": sorted(headcount_sources.items(), key=lambda kv: (-kv[1], kv[0])),
     }
 
 
@@ -372,6 +539,48 @@ def _render_segmented_svg(segments: list[tuple[str, int, str]], total: int, aria
     )
 
 
+def _render_priority_queue(metrics: dict[str, Any]) -> str:
+    total = metrics["total_domains"]
+    cls_map = {
+        "p0": ("prio-p0", "fill-emerald"),
+        "p1": ("prio-p1", "fill-teal"),
+        "p2": ("prio-p2", "fill-ochre"),
+        "p3": ("prio-p3", "fill-muted"),
+    }
+    cards: list[str] = []
+    for key in PRIORITY_ORDER:
+        code, label, desc = PRIORITY_META[key]
+        cnt = metrics["priority_counts"][key]
+        pct_val = _pct_num(cnt, total)
+        card_cls, bar_cls = cls_map[key]
+        cards.append(
+            f'<button type="button" class="prio-card {card_cls}" data-priority-target="{key}" '
+            f'aria-pressed="false" title="Filter to {_esc(code)} {_esc(label)}">'
+            f'<div class="prio-top">'
+            f'<span class="prio-pill {card_cls}">{_esc(code)}</span>'
+            f'<span class="prio-share">{_pct(cnt, total)}</span>'
+            f"</div>"
+            f'<div class="prio-count-row">'
+            f'<span class="prio-count">{cnt:,}</span>'
+            f'<span class="prio-name">{_esc(label)}</span>'
+            f"</div>"
+            f'<div class="prio-desc">{_esc(desc)}</div>'
+            f'<span class="prio-track" aria-hidden="true">'
+            f'<span class="prio-fill {bar_cls}" style="width:{pct_val:.1f}%"></span>'
+            f"</span>"
+            f"</button>"
+        )
+    return (
+        '<section class="prio-strip" aria-label="Outreach priority queue">'
+        '<div class="prio-head">'
+        '<h2 class="panel-title">Outreach priority queue</h2>'
+        '<span class="panel-meta">Click a tier to filter the directory</span>'
+        "</div>"
+        f'<div class="prio-grid">{"".join(cards)}</div>'
+        "</section>"
+    )
+
+
 def _render_charts(metrics: dict[str, Any]) -> str:
     total = metrics["total_domains"]
 
@@ -421,10 +630,11 @@ def _render_charts(metrics: dict[str, Any]) -> str:
         "apollo": "fill-slate",
         "hunter": "fill-moss",
         "snov": "fill-ochre",
+        "wikidata": "fill-plum",
         "none": "fill-muted",
         "other": "fill-slate-soft",
     }
-    src_keys = list(SOURCE_ORDER)
+    src_keys = [k for k in SOURCE_ORDER if k != "wikidata" or metrics["source_counts"].get("wikidata", 0) > 0]
     if metrics["source_counts"].get("other", 0) > 0:
         src_keys.append("other")
 
@@ -445,6 +655,7 @@ def _render_charts(metrics: dict[str, Any]) -> str:
             f"</li>"
         )
 
+    founders_cnt = metrics["size_counts"]["startup_lt30"]
     return (
         '<section class="charts-grid" aria-label="Enrichment breakdown">'
         '<div class="panel">'
@@ -458,7 +669,7 @@ def _render_charts(metrics: dict[str, Any]) -> str:
         '<div class="panel">'
         '<div class="panel-head">'
         '<h2 class="panel-title">Company size split</h2>'
-        f'<span class="panel-meta">{metrics["size_counts"]["startup_lt30"]} {"founder" if metrics["size_counts"]["startup_lt30"] == 1 else "founders"}</span>'
+        f'<span class="panel-meta">{founders_cnt} {"founder" if founders_cnt == 1 else "founders"}</span>'
         "</div>"
         f"{size_svg}"
         f'<ul class="legend-list">{size_legend}</ul>'
@@ -469,6 +680,122 @@ def _render_charts(metrics: dict[str, Any]) -> str:
         f'<span class="panel-meta">{total} domains</span>'
         "</div>"
         f'<ul class="source-list">{"".join(src_rows)}</ul>'
+        "</div>"
+        "</section>"
+    )
+
+
+def _render_diagnostics(metrics: dict[str, Any], summary: dict[str, Any] | None) -> str:
+    total = metrics["total_domains"]
+    mx_items = metrics["mail_providers"]
+    mx_total = sum(cnt for _, cnt in mx_items) or total
+    mx_colors = {
+        "Microsoft 365": "fill-slate",
+        "Google Workspace": "fill-emerald",
+        "Proofpoint": "fill-teal",
+        "Zoho": "fill-ochre",
+        "Mimecast": "fill-moss",
+        "Proton": "fill-plum",
+        "Fastmail": "fill-teal",
+        "Custom": "fill-muted",
+    }
+
+    if mx_items:
+        mx_rows = "".join(
+            f'<li class="source-row mx-row">'
+            f'<span class="source-label">{_esc(name)}</span>'
+            f'<svg class="mini-bar" viewBox="0 0 120 8" preserveAspectRatio="none" aria-hidden="true">'
+            f'<rect x="0" y="0" width="120" height="8" rx="3" class="seg-empty"/>'
+            f'<rect x="0" y="0" width="{(_pct_num(cnt, mx_total) * 1.2):.2f}" height="8" rx="3" class="{mx_colors.get(name, "fill-slate-soft")}"/>'
+            f"</svg>"
+            f'<span class="legend-val">{cnt}<span class="legend-pct">{_pct(cnt, mx_total)}</span></span>'
+            f"</li>"
+            for name, cnt in mx_items
+        )
+        mx_body = f'<ul class="source-list">{mx_rows}</ul>'
+    else:
+        mx_body = '<p class="diag-empty">No mail provider hints recorded in summary JSON or CSV notes.</p>'
+
+    mx_meta = "Parsed from CSV notes" if metrics["mail_providers_from_notes"] and mx_items else f"{mx_total} MX detected" if mx_items else "No data"
+
+    hc_pills = ""
+    if metrics["headcount_sources"]:
+        hc_chips = "".join(
+            f'<span class="hc-chip">{_esc(src)} <strong>{cnt}</strong></span>'
+            for src, cnt in metrics["headcount_sources"]
+        )
+        hc_pills = f'<div class="hc-row">{hc_chips}</div>'
+
+    summary_dict = summary if isinstance(summary, dict) else {}
+    enabled = summary_dict.get("providers_enabled") if isinstance(summary_dict.get("providers_enabled"), dict) else {}
+    spent = summary_dict.get("credits_spent_this_run") if isinstance(summary_dict.get("credits_spent_this_run"), dict) else {}
+    used = summary_dict.get("credits_used") if isinstance(summary_dict.get("credits_used"), dict) else {}
+    limits = (
+        summary_dict.get("credit_limits")
+        if isinstance(summary_dict.get("credit_limits"), dict)
+        else (summary_dict.get("monthly_limits") if isinstance(summary_dict.get("monthly_limits"), dict) else {})
+    )
+    statuses = summary_dict.get("provider_status") if isinstance(summary_dict.get("provider_status"), dict) else {}
+    upsert_errors = _parse_int(summary_dict.get("upsert_errors"), None)
+
+    prov_names = list(dict.fromkeys(list(enabled.keys()) + list(spent.keys()) + list(used.keys()) + list(limits.keys()) + list(statuses.keys())))
+    prov_html = ""
+    if prov_names:
+        items: list[str] = []
+        for pname in prov_names:
+            state_txt = "Active" if enabled.get(pname) else ("Off" if pname in enabled else "")
+            if statuses.get(pname):
+                state_txt = _str(statuses.get(pname))
+            credit_parts: list[str] = []
+            if pname in spent:
+                credit_parts.append(f"{spent[pname]} run")
+            if pname in used and pname in limits:
+                credit_parts.append(f"{used[pname]}/{limits[pname]} mo")
+            elif pname in limits:
+                credit_parts.append(f"cap {limits[pname]}/mo")
+            detail = " · ".join(p for p in (state_txt, ", ".join(credit_parts)) if p) or "Configured"
+            dot_cls = "dot-on" if enabled.get(pname) else "dot-off"
+            items.append(
+                f'<div class="prov-item">'
+                f'<span class="prov-name"><span class="prov-dot {dot_cls}" aria-hidden="true"></span>{_esc(pname.title())}</span>'
+                f'<span class="prov-detail">{_esc(detail)}</span>'
+                f"</div>"
+            )
+        prov_html = f'<div class="prov-grid">{"".join(items)}</div>'
+
+    health_cells = [
+        ("Missing headcount", f"{metrics['missing_headcount']:,}", _pct(metrics["missing_headcount"], total), metrics["missing_headcount"] > 0),
+        ("Domains with errors", f"{metrics['error_domains']:,}", _pct(metrics["error_domains"], total), metrics["error_domains"] > 0),
+        ("MX valid domains", f"{metrics['domains_mx_valid']:,}", _pct(metrics["domains_mx_valid"], total), False),
+    ]
+    if upsert_errors is not None:
+        health_cells.append(("Upsert errors", f"{upsert_errors:,}", "DB write", upsert_errors > 0))
+
+    health_html = "".join(
+        f'<div class="health-stat">'
+        f'<div class="health-label">{_esc(lbl)}</div>'
+        f'<div class="health-val{" is-warn" if warn else ""}">{_esc(val)} <span class="health-pct">{_esc(sub)}</span></div>'
+        f"</div>"
+        for lbl, val, sub, warn in health_cells
+    )
+
+    return (
+        '<section class="diag-grid" aria-label="Data health and mail provider diagnostics">'
+        '<div class="panel">'
+        '<div class="panel-head">'
+        '<h2 class="panel-title">Mail providers</h2>'
+        f'<span class="panel-meta">{_esc(mx_meta)}</span>'
+        "</div>"
+        f"{mx_body}"
+        "</div>"
+        '<div class="panel">'
+        '<div class="panel-head">'
+        '<h2 class="panel-title">Data health &amp; API status</h2>'
+        f'<span class="panel-meta">{total - metrics["missing_headcount"]} with headcount</span>'
+        "</div>"
+        f'<div class="health-grid">{health_html}</div>'
+        f"{hc_pills}"
+        f"{prov_html}"
         "</div>"
         "</section>"
     )
@@ -530,7 +857,7 @@ def _render_footer_meta(summary: dict[str, Any] | None) -> str:
         parts.append(
             f"Paid APIs active: {_esc(', '.join(active))}"
             if active
-            else "Paid APIs active: None (free-tier crawl and JD consensus only)"
+            else "Paid APIs active: None (free-tier crawl, Wikidata, and JD consensus)"
         )
 
     credits = summary.get("credits_spent_this_run")
@@ -585,9 +912,7 @@ def build_report_html(
         mode_badge = '<span class="mode-badge mode-live">Live run</span>'
 
     lookback_days = _parse_int(summary.get("days"), None) if isinstance(summary, dict) else None
-    lookback_html = (
-        f'<span class="meta-item">Window: {lookback_days} days</span>' if lookback_days else ""
-    )
+    lookback_html = f'<span class="meta-item">Window: {lookback_days} days</span>' if lookback_days else ""
 
     fallback_rows = ""
     if not normalized:
@@ -599,7 +924,9 @@ def build_report_html(
         "LOOKBACK_HTML": lookback_html,
         "MODE_BADGE": mode_badge,
         "KPI_HTML": _render_kpis(metrics),
+        "PRIORITY_HTML": _render_priority_queue(metrics),
         "CHARTS_HTML": _render_charts(metrics),
+        "DIAG_HTML": _render_diagnostics(metrics, summary),
         "FALLBACK_HTML": fallback_rows,
         "FOOTER_META": _render_footer_meta(summary),
         "TOTAL_COUNT": str(metrics["total_domains"]),
@@ -667,7 +994,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     --canvas: #f7f8f6;
     --surface: #ffffff;
     --surface-subtle: #eff2ee;
-    --surface-hover: #f5f7f4;
+    --surface-hover: #f4f7f3;
     --ink: #111c18;
     --ink-muted: #4b5b54;
     --ink-subtle: #596a62;
@@ -681,6 +1008,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     --slate: #435769;
     --slate-soft: #ebeff3;
     --moss: #487344;
+    --plum: #5d516e;
     --ochre: #8c5710;
     --ochre-soft: #f7eee0;
     --brick: #962f26;
@@ -688,6 +1016,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     --muted-bar: #c4cdc7;
     --pill-active-bg: #111c18;
     --pill-active-fg: #f7f8f6;
+    --backdrop: rgba(17, 28, 24, 0.44);
     --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     --font-serif: ui-serif, "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
     --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -714,6 +1043,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       --slate: #89a0b4;
       --slate-soft: #1b252d;
       --moss: #79b174;
+      --plum: #a495bb;
       --ochre: #d89b46;
       --ochre-soft: #2c2315;
       --brick: #df776e;
@@ -721,6 +1051,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       --muted-bar: #415049;
       --pill-active-bg: #eaf0ec;
       --pill-active-fg: #0e1412;
+      --backdrop: rgba(0, 0, 0, 0.64);
     }
   }
 
@@ -741,6 +1072,10 @@ _HTML_TEMPLATE = r"""<!doctype html>
   body {
     margin: 0;
     padding: 0 0 48px;
+  }
+
+  body.modal-open {
+    overflow: hidden;
   }
 
   a {
@@ -765,7 +1100,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   }
 
   .shell {
-    max-width: 1380px;
+    max-width: 1400px;
     margin: 0 auto;
     padding: 0 24px;
   }
@@ -775,7 +1110,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     border-bottom: 1px solid var(--border);
     background: var(--surface);
     padding: 20px 0;
-    margin-bottom: 24px;
+    margin-bottom: 22px;
   }
 
   .header-inner {
@@ -879,6 +1214,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   .btn {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 6px;
     padding: 7px 12px;
     border-radius: var(--radius-sm);
@@ -895,6 +1231,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   .btn:hover {
     background: var(--surface-subtle);
     border-color: var(--border-strong);
+    text-decoration: none;
   }
 
   .btn-primary {
@@ -906,10 +1243,18 @@ _HTML_TEMPLATE = r"""<!doctype html>
   .btn-primary:hover {
     background: var(--accent-hover);
     border-color: var(--accent-hover);
+    color: #ffffff;
+  }
+
+  .btn-disabled,
+  .btn[aria-disabled="true"] {
+    opacity: 0.45;
+    pointer-events: none;
   }
 
   @media (prefers-color-scheme: dark) {
-    .btn-primary {
+    .btn-primary,
+    .btn-primary:hover {
       color: #08120e;
     }
   }
@@ -972,10 +1317,162 @@ _HTML_TEMPLATE = r"""<!doctype html>
     text-overflow: ellipsis;
   }
 
-  /* Analytical Charts */
+  /* Priority Queue */
+  .prio-strip {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 15px 18px 17px;
+    margin-bottom: 18px;
+  }
+
+  .prio-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+
+  .prio-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .prio-card {
+    text-align: left;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--canvas);
+    padding: 12px 14px 10px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: background 120ms ease, border-color 120ms ease;
+    min-width: 0;
+  }
+
+  .prio-card:hover {
+    background: var(--surface-subtle);
+    border-color: var(--border-strong);
+  }
+
+  .prio-card[aria-pressed="true"] {
+    background: var(--surface);
+    border-color: var(--ink);
+    box-shadow: inset 0 0 0 1px var(--ink);
+  }
+
+  .prio-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .prio-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 0.73rem;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+
+  .prio-pill.prio-p0 {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+  }
+
+  .prio-pill.prio-p1 {
+    background: var(--teal-soft);
+    color: var(--teal);
+    border-color: color-mix(in srgb, var(--teal) 26%, transparent);
+  }
+
+  .prio-pill.prio-p2 {
+    background: var(--ochre-soft);
+    color: var(--ochre);
+    border-color: color-mix(in srgb, var(--ochre) 28%, transparent);
+  }
+
+  .prio-pill.prio-p3 {
+    background: var(--surface-subtle);
+    color: var(--ink-subtle);
+    border-color: var(--border);
+  }
+
+  .prio-share {
+    font-size: 0.786rem;
+    color: var(--ink-subtle);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .prio-count-row {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .prio-count {
+    font-size: 1.4rem;
+    font-weight: 600;
+    line-height: 1.1;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .prio-name {
+    font-size: 0.857rem;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .prio-desc {
+    font-size: 0.76rem;
+    color: var(--ink-subtle);
+    line-height: 1.35;
+    flex: 1;
+  }
+
+  .prio-track {
+    display: block;
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--surface-subtle);
+    overflow: hidden;
+    margin-top: 2px;
+  }
+
+  .prio-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+  }
+
+  /* Analytical Charts & Diagnostics */
   .charts-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+    margin-bottom: 18px;
+  }
+
+  .diag-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
     gap: 16px;
     margin-bottom: 22px;
   }
@@ -1024,6 +1521,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   .fill-teal { fill: var(--teal); background: var(--teal); }
   .fill-slate { fill: var(--slate); background: var(--slate); }
   .fill-moss { fill: var(--moss); background: var(--moss); }
+  .fill-plum { fill: var(--plum); background: var(--plum); }
   .fill-ochre { fill: var(--ochre); background: var(--ochre); }
   .fill-muted { fill: var(--muted-bar); background: var(--muted-bar); }
   .fill-slate-soft { fill: var(--ink-subtle); background: var(--ink-subtle); }
@@ -1093,6 +1591,10 @@ _HTML_TEMPLATE = r"""<!doctype html>
     font-size: 0.83rem;
   }
 
+  .mx-row {
+    grid-template-columns: 122px minmax(48px, 1fr) 68px;
+  }
+
   .source-label {
     color: var(--ink-muted);
     white-space: nowrap;
@@ -1108,6 +1610,126 @@ _HTML_TEMPLATE = r"""<!doctype html>
 
   .source-row .legend-val {
     text-align: right;
+  }
+
+  .diag-empty {
+    margin: 6px 0 0;
+    font-size: 0.84rem;
+    color: var(--ink-subtle);
+  }
+
+  .health-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+    gap: 10px;
+  }
+
+  .health-stat {
+    background: var(--canvas);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    min-width: 0;
+  }
+
+  .health-label {
+    font-size: 0.76rem;
+    color: var(--ink-subtle);
+    margin-bottom: 4px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .health-val {
+    font-size: 1.15rem;
+    font-weight: 600;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .health-val.is-warn {
+    color: var(--ochre);
+  }
+
+  .health-pct {
+    font-size: 0.76rem;
+    font-weight: 400;
+    color: var(--ink-subtle);
+  }
+
+  .hc-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+
+  .hc-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    color: var(--ink-muted);
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .hc-chip strong {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .prov-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 8px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+
+  .prov-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 0.78rem;
+    background: var(--canvas);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 6px 10px;
+    min-width: 0;
+  }
+
+  .prov-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .prov-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .dot-on { background: var(--accent); }
+  .dot-off { background: var(--muted-bar); }
+
+  .prov-detail {
+    color: var(--ink-subtle);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   /* Directory Section */
@@ -1201,8 +1823,39 @@ _HTML_TEMPLATE = r"""<!doctype html>
   .toolbar-right {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 14px;
     flex-wrap: wrap;
+  }
+
+  .kbd-hints {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.76rem;
+    color: var(--ink-subtle);
+    flex-wrap: wrap;
+  }
+
+  .kbd-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 4px;
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    line-height: 1;
+    color: var(--ink-muted);
+    background: var(--canvas);
+    border: 1px solid var(--border-strong);
+    border-radius: 4px;
   }
 
   .result-count {
@@ -1218,6 +1871,13 @@ _HTML_TEMPLATE = r"""<!doctype html>
     flex-wrap: wrap;
   }
 
+  .pill-sep {
+    width: 1px;
+    height: 18px;
+    background: var(--border);
+    margin: 0 3px;
+  }
+
   .pill {
     display: inline-flex;
     align-items: center;
@@ -1227,7 +1887,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     border: 1px solid var(--border);
     background: var(--surface);
     color: var(--ink-muted);
-    font-size: 0.82rem;
+    font-size: 0.81rem;
     font-weight: 500;
     cursor: pointer;
     transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
@@ -1248,7 +1908,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
 
   .pill-count {
     font-variant-numeric: tabular-nums;
-    font-size: 0.75rem;
+    font-size: 0.74rem;
     opacity: 0.78;
   }
 
@@ -1261,7 +1921,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   table {
     width: 100%;
     border-collapse: collapse;
-    min-width: 1020px;
+    min-width: 1080px;
   }
 
   thead th {
@@ -1334,15 +1994,20 @@ _HTML_TEMPLATE = r"""<!doctype html>
     background: var(--surface-hover);
   }
 
+  tbody tr.data-row.row-focused {
+    background: var(--surface-hover);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+
   tbody tr.data-row[data-expanded="true"] {
     background: var(--surface-hover);
     border-bottom-color: transparent;
   }
 
   tbody td {
-    padding: 11px 12px;
+    padding: 11px 11px;
     vertical-align: top;
-    font-size: 0.875rem;
+    font-size: 0.87rem;
   }
 
   td.num-cell {
@@ -1355,7 +2020,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     font-weight: 600;
     color: var(--ink);
     line-height: 1.3;
-    max-width: 260px;
+    max-width: 240px;
     overflow-wrap: anywhere;
   }
 
@@ -1389,7 +2054,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
 
   .sub-meta {
     margin-top: 2px;
-    font-size: 0.76rem;
+    font-size: 0.75rem;
     color: var(--ink-subtle);
   }
 
@@ -1401,9 +2066,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
 
   .contact-title {
     margin-top: 2px;
-    font-size: 0.8rem;
+    font-size: 0.79rem;
     color: var(--ink-muted);
-    max-width: 240px;
+    max-width: 220px;
   }
 
   .role-tag {
@@ -1420,7 +2085,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   .email-row {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     flex-wrap: nowrap;
   }
 
@@ -1430,29 +2095,35 @@ _HTML_TEMPLATE = r"""<!doctype html>
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 270px;
+    max-width: 250px;
   }
 
-  .copy-btn {
+  .row-action-btn {
     flex-shrink: 0;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 3px;
     padding: 3px 7px;
     border-radius: 5px;
     border: 1px solid var(--border);
     background: var(--surface);
     color: var(--ink-muted);
-    font-size: 0.74rem;
+    font-size: 0.73rem;
     font-weight: 500;
     cursor: pointer;
     transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
   }
 
-  .copy-btn:hover {
+  .row-action-btn:hover {
     background: var(--accent-soft);
     border-color: color-mix(in srgb, var(--accent) 35%, transparent);
     color: var(--accent);
+  }
+
+  .draft-btn {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+    background: color-mix(in srgb, var(--accent-soft) 50%, var(--surface));
   }
 
   .status-row {
@@ -1468,7 +2139,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     align-items: center;
     padding: 2px 7px;
     border-radius: 999px;
-    font-size: 0.73rem;
+    font-size: 0.72rem;
     font-weight: 600;
     white-space: nowrap;
     border: 1px solid transparent;
@@ -1509,7 +2180,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   }
 
   .source-text {
-    font-size: 0.82rem;
+    font-size: 0.81rem;
     color: var(--ink-muted);
     white-space: nowrap;
   }
@@ -1525,7 +2196,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   }
 
   .expand-cell {
-    width: 40px;
+    width: 38px;
     text-align: center;
     vertical-align: middle;
   }
@@ -1681,6 +2352,167 @@ _HTML_TEMPLATE = r"""<!doctype html>
     text-align: center;
   }
 
+  /* Draft Modal */
+  .draft-backdrop {
+    position: fixed;
+    inset: 0;
+    background: var(--backdrop);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    z-index: 80;
+  }
+
+  .draft-backdrop[hidden] {
+    display: none;
+  }
+
+  .draft-dialog {
+    width: 100%;
+    max-width: 600px;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .draft-head {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .draft-title {
+    margin: 0;
+    font-size: 1rem;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .modal-close {
+    width: 30px;
+    height: 30px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .modal-close:hover {
+    background: var(--surface-subtle);
+    color: var(--ink);
+  }
+
+  .draft-body {
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .draft-recipient {
+    background: var(--canvas);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 9px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 0.84rem;
+  }
+
+  .draft-to {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    word-break: break-all;
+  }
+
+  .draft-to-label {
+    color: var(--ink-subtle);
+    font-weight: 500;
+  }
+
+  .draft-badges {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .field-label {
+    display: block;
+    font-size: 0.786rem;
+    font-weight: 600;
+    color: var(--ink-muted);
+    margin-bottom: 5px;
+  }
+
+  .draft-input,
+  .draft-textarea {
+    width: 100%;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--canvas);
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 0.893rem;
+    line-height: 1.5;
+    padding: 8px 11px;
+  }
+
+  .draft-textarea {
+    min-height: 150px;
+    resize: vertical;
+  }
+
+  .draft-input:focus,
+  .draft-textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+    background: var(--surface);
+  }
+
+  .draft-notice {
+    font-size: 0.786rem;
+    color: var(--ink-subtle);
+    margin: 0;
+  }
+
+  .draft-warn {
+    font-size: 0.79rem;
+    color: var(--brick);
+    background: var(--brick-soft);
+    border: 1px solid color-mix(in srgb, var(--brick) 25%, transparent);
+    border-radius: var(--radius-sm);
+    padding: 7px 10px;
+    margin: 0;
+  }
+
+  .draft-foot {
+    padding: 12px 18px;
+    border-top: 1px solid var(--border);
+    background: var(--surface-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
   /* Footer */
   .report-footer {
     margin-top: 20px;
@@ -1722,7 +2554,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     transform: translateY(8px);
     pointer-events: none;
     transition: opacity 150ms ease, transform 150ms ease;
-    z-index: 50;
+    z-index: 90;
     max-width: 340px;
     word-break: break-word;
   }
@@ -1746,9 +2578,11 @@ _HTML_TEMPLATE = r"""<!doctype html>
     .kpi-cell:nth-last-child(-n+3) {
       border-bottom: none;
     }
-    .charts-grid {
-      grid-template-columns: 1fr;
+    .prio-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
+    .charts-grid,
+    .diag-grid,
     .drawer-inner {
       grid-template-columns: 1fr;
     }
@@ -1776,8 +2610,13 @@ _HTML_TEMPLATE = r"""<!doctype html>
     .kpi-cell:nth-last-child(-n+2) {
       border-bottom: none;
     }
-    .legend-list {
+    .prio-grid,
+    .legend-list,
+    .health-grid {
       grid-template-columns: 1fr;
+    }
+    .kbd-hints {
+      display: none;
     }
   }
 
@@ -1796,8 +2635,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
     }
     .header-actions,
     .toolbar,
-    .copy-btn,
+    .row-action-btn,
     .expand-cell,
+    .draft-backdrop,
     .toast {
       display: none !important;
     }
@@ -1812,8 +2652,15 @@ _HTML_TEMPLATE = r"""<!doctype html>
       margin-bottom: 14px;
       padding: 10px 0;
     }
+    .prio-grid {
+      grid-template-columns: repeat(4, 1fr);
+    }
     .charts-grid {
       grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }
+    .diag-grid {
+      grid-template-columns: 1fr 1.35fr;
       gap: 10px;
     }
     .kpi-strip {
@@ -1851,7 +2698,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
 
 <main class="shell">
   __KPI_HTML__
+  __PRIORITY_HTML__
   __CHARTS_HTML__
+  __DIAG_HTML__
 
   <section class="directory" aria-label="Company outreach directory">
     <div class="toolbar">
@@ -1869,6 +2718,12 @@ _HTML_TEMPLATE = r"""<!doctype html>
           </button>
         </div>
         <div class="toolbar-right">
+          <div class="kbd-hints" aria-label="Keyboard shortcuts">
+            <span class="kbd-group"><kbd>/</kbd><span>Search</span></span>
+            <span class="kbd-group"><kbd>j</kbd><kbd>k</kbd><span>Move</span></span>
+            <span class="kbd-group"><kbd>Enter</kbd><span>Details</span></span>
+            <span class="kbd-group"><kbd>Esc</kbd><span>Close</span></span>
+          </div>
           <span class="result-count" id="result-count">Showing __TOTAL_COUNT__ of __TOTAL_COUNT__ companies</span>
         </div>
       </div>
@@ -1879,6 +2734,12 @@ _HTML_TEMPLATE = r"""<!doctype html>
       <table>
         <thead>
           <tr>
+            <th data-sort="priority" aria-sort="none">
+              <button type="button" class="sort-btn" data-sort-key="priority">
+                <span>Priority</span>
+                <svg class="sort-ind" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+            </th>
             <th data-sort="company" aria-sort="none">
               <button type="button" class="sort-btn" data-sort-key="company">
                 <span>Company</span>
@@ -1926,6 +2787,43 @@ _HTML_TEMPLATE = r"""<!doctype html>
   </footer>
 </main>
 
+<div class="draft-backdrop" id="draft-modal" hidden>
+  <div class="draft-dialog" role="dialog" aria-modal="true" aria-labelledby="draft-modal-title">
+    <div class="draft-head">
+      <h2 class="draft-title" id="draft-modal-title">Draft outreach email</h2>
+      <button type="button" class="modal-close" id="draft-close" aria-label="Close draft dialog">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+        </svg>
+      </button>
+    </div>
+    <div class="draft-body">
+      <div class="draft-recipient">
+        <div class="draft-to">
+          <span class="draft-to-label">To</span>
+          <strong id="draft-to-email"></strong>
+        </div>
+        <div class="draft-badges" id="draft-badges"></div>
+      </div>
+      <div>
+        <label class="field-label" for="draft-subject">Subject</label>
+        <input type="text" id="draft-subject" class="draft-input" autocomplete="off">
+      </div>
+      <div>
+        <label class="field-label" for="draft-text">Message</label>
+        <textarea id="draft-text" class="draft-textarea"></textarea>
+      </div>
+      <p class="draft-warn" id="draft-invalid-warn" hidden>This address failed email safety validation. Review it manually before sending.</p>
+      <p class="draft-notice">Review and personalize before sending. This helper never sends email automatically.</p>
+    </div>
+    <div class="draft-foot">
+      <button type="button" class="btn" id="draft-cancel">Close</button>
+      <button type="button" class="btn" id="draft-copy">Copy draft</button>
+      <a class="btn btn-primary" id="draft-mailto" rel="noopener noreferrer">Open in mail client</a>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script type="application/json" id="report-data">__DATA_JSON__</script>
@@ -1938,6 +2836,13 @@ _HTML_TEMPLATE = r"""<!doctype html>
   const rowsData = JSON.parse(document.getElementById("report-data").textContent || "[]");
 
   const CONF_RANK = { high: 4, medium: 3, low: 2, none: 1 };
+  const PRIO_RANK = { p0: 1, p1: 2, p2: 3, p3: 4 };
+  const PRIO_LABELS = {
+    p0: { code: "P0", name: "Ready to email", cls: "prio-pill prio-p0" },
+    p1: { code: "P1", name: "Connect on LinkedIn", cls: "prio-pill prio-p1" },
+    p2: { code: "P2", name: "Generic inbox", cls: "prio-pill prio-p2" },
+    p3: { code: "P3", name: "Needs research", cls: "prio-pill prio-p3" }
+  };
   const SIZE_LABELS = {
     startup_lt30: "<30 Founders",
     mid_30_300: "30\u2013300 Mid",
@@ -1965,9 +2870,14 @@ _HTML_TEMPLATE = r"""<!doctype html>
     unknown: "Unknown"
   };
   const CONF_LABELS = { high: "High", medium: "Medium", low: "Low", none: "None" };
+  const SAFE_EMAIL_RE = /^[A-Za-z0-9._+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,63}$/;
 
   const FILTERS = [
     { id: "all", label: "All", test: () => true },
+    { id: "p0", label: "P0 Ready", test: (r) => r.priority === "p0" },
+    { id: "p1", label: "P1 LinkedIn", test: (r) => r.priority === "p1" },
+    { id: "p2", label: "P2 Inbox", test: (r) => r.priority === "p2" },
+    { id: "p3", label: "P3 Research", test: (r) => r.priority === "p3", sepAfter: true },
     { id: "startup", label: "<30 Startups", test: (r) => r.size_bucket === "startup_lt30" },
     { id: "midlarge", label: ">=30 Mid/Large", test: (r) => r.size_bucket === "mid_30_300" || r.size_bucket === "enterprise_gt300" },
     { id: "unknown_size", label: "Unknown Size", test: (r) => r.size_bucket === "unknown" },
@@ -1983,11 +2893,15 @@ _HTML_TEMPLATE = r"""<!doctype html>
     sortKey: "jobs_30d",
     sortDir: "desc",
     expanded: new Set(),
-    filtered: rowsData.slice()
+    filtered: rowsData.slice(),
+    focusedIndex: -1,
+    activeDraftRow: null,
+    lastDraftTrigger: null
   };
 
   const els = {
     pills: document.getElementById("filter-pills"),
+    prioCards: Array.from(document.querySelectorAll(".prio-card[data-priority-target]")),
     search: document.getElementById("search-input"),
     searchWrap: document.getElementById("search-wrap"),
     searchClear: document.getElementById("search-clear"),
@@ -1998,7 +2912,17 @@ _HTML_TEMPLATE = r"""<!doctype html>
     btnExportTop: document.getElementById("btn-export-top"),
     btnPrint: document.getElementById("btn-print"),
     btnReset: document.getElementById("btn-reset"),
-    sortHeaders: Array.from(document.querySelectorAll("thead th[data-sort]"))
+    sortHeaders: Array.from(document.querySelectorAll("thead th[data-sort]")),
+    draftModal: document.getElementById("draft-modal"),
+    draftClose: document.getElementById("draft-close"),
+    draftCancel: document.getElementById("draft-cancel"),
+    draftCopy: document.getElementById("draft-copy"),
+    draftMailto: document.getElementById("draft-mailto"),
+    draftToEmail: document.getElementById("draft-to-email"),
+    draftBadges: document.getElementById("draft-badges"),
+    draftSubject: document.getElementById("draft-subject"),
+    draftText: document.getElementById("draft-text"),
+    draftInvalidWarn: document.getElementById("draft-invalid-warn")
   };
 
   let toastTimer = null;
@@ -2052,6 +2976,25 @@ _HTML_TEMPLATE = r"""<!doctype html>
     }
   }
 
+  function isSafeEmail(raw) {
+    if (!raw || typeof raw !== "string") return false;
+    if (/[\r\n\x00]/.test(raw)) return false;
+    const low = raw.toLowerCase();
+    if (low.indexOf("%0a") !== -1 || low.indexOf("%0d") !== -1 || low.indexOf("%00") !== -1) return false;
+    return SAFE_EMAIL_RE.test(raw.trim());
+  }
+
+  function buildMailtoUrl(email, subject, body) {
+    if (!isSafeEmail(email)) return "";
+    const cleanEmail = email.trim();
+    const cleanSubject = String(subject || "").replace(/[\r\n\x00]+/g, " ").trim();
+    const cleanBody = String(body || "").replace(/\x00/g, "");
+    const parts = [];
+    if (cleanSubject) parts.push("subject=" + encodeURIComponent(cleanSubject));
+    if (cleanBody) parts.push("body=" + encodeURIComponent(cleanBody));
+    return "mailto:" + cleanEmail + (parts.length ? "?" + parts.join("&") : "");
+  }
+
   function externalLink(url, label, className) {
     const safe = safeHttpUrl(url);
     if (!safe) return null;
@@ -2062,19 +3005,20 @@ _HTML_TEMPLATE = r"""<!doctype html>
     return a;
   }
 
-  function copyText(text) {
+  function copyText(text, successMsg) {
     if (!text) return;
+    const msg = successMsg || ("Copied " + text);
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
       navigator.clipboard.writeText(text).then(
-        () => showToast("Copied " + text),
-        () => fallbackCopy(text)
+        () => showToast(msg),
+        () => fallbackCopy(text, msg)
       );
       return;
     }
-    fallbackCopy(text);
+    fallbackCopy(text, msg);
   }
 
-  function fallbackCopy(text) {
+  function fallbackCopy(text, successMsg) {
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("readonly", "");
@@ -2085,22 +3029,126 @@ _HTML_TEMPLATE = r"""<!doctype html>
     ta.select();
     try {
       document.execCommand("copy");
-      showToast("Copied " + text);
+      showToast(successMsg);
     } catch (_) {
       showToast("Copy unavailable in this browser");
     }
     document.body.removeChild(ta);
   }
 
+  function firstNameOf(fullName) {
+    const clean = String(fullName || "").trim();
+    if (!clean) return "";
+    const token = clean.split(/\s+/)[0];
+    return token.replace(/[<>&"'`]/g, "");
+  }
+
+  function buildDraftTemplate(r) {
+    const company = String(r.company_name || r.domain || "your team").trim();
+    const count = Number(r.jobs_30d || 0);
+    const rolePhrase = count === 1 ? "1 open role" : (count + " open roles");
+    const first = firstNameOf(r.primary_name);
+    const isFounder = r.size_bucket === "startup_lt30" || r.target_role === "founder";
+    const isRecruiter = r.size_bucket === "mid_30_300" || r.size_bucket === "enterprise_gt300" || r.target_role === "hiring_manager_or_ta";
+    const greeting = first ? ("Hi " + first + ",") : ("Hi " + company + " team,");
+
+    if (isFounder) {
+      return {
+        subject: "Reaching climate candidates for " + company + "'s " + rolePhrase,
+        body:
+          greeting + "\n\n" +
+          "We are featuring " + company + " on Growth For Impact across your " + rolePhrase + " from the last 30 days, and wanted to check who is best to connect with as we surface relevant sustainability talent.\n\n" +
+          "Are you prioritizing any must-have skills or timelines for these hires? Happy to share a quick note on the candidates seeing your listings.\n\n" +
+          "Best,"
+      };
+    }
+    if (isRecruiter) {
+      return {
+        subject: "Visibility for " + company + "'s " + rolePhrase + " on Growth For Impact",
+        body:
+          greeting + "\n\n" +
+          "Growth For Impact currently lists " + rolePhrase + " for " + company + " from the past 30 days for our sustainability and climate talent community.\n\n" +
+          "If there is a priority role or updated hiring contact we should highlight for candidates, let me know and we will align our listing right away.\n\n" +
+          "Best,"
+      };
+    }
+    return {
+      subject: company + " roles featured on Growth For Impact (" + rolePhrase + ")",
+      body:
+        greeting + "\n\n" +
+        "We currently feature " + rolePhrase + " at " + company + " on Growth For Impact for climate and impact professionals.\n\n" +
+        "Could you point me to the right hiring or talent lead if there are priority roles we should highlight?\n\n" +
+        "Best,"
+    };
+  }
+
+  function syncDraftMailto() {
+    const r = state.activeDraftRow;
+    if (!r) return;
+    const href = buildMailtoUrl(r.primary_email, els.draftSubject.value, els.draftText.value);
+    if (href) {
+      els.draftMailto.setAttribute("href", href);
+      els.draftMailto.removeAttribute("aria-disabled");
+      els.draftMailto.classList.remove("btn-disabled");
+      els.draftInvalidWarn.hidden = true;
+    } else {
+      els.draftMailto.removeAttribute("href");
+      els.draftMailto.setAttribute("aria-disabled", "true");
+      els.draftMailto.classList.add("btn-disabled");
+      els.draftInvalidWarn.hidden = false;
+    }
+  }
+
+  function openDraftModal(r, triggerBtn) {
+    state.activeDraftRow = r;
+    state.lastDraftTrigger = triggerBtn || null;
+    const tpl = buildDraftTemplate(r);
+    els.draftToEmail.textContent = r.primary_email || "";
+    els.draftBadges.textContent = "";
+    const pMeta = PRIO_LABELS[r.priority] || PRIO_LABELS.p3;
+    els.draftBadges.appendChild(el("span", pMeta.cls, pMeta.code));
+    els.draftBadges.appendChild(el("span", "badge b-none", SIZE_LABELS[r.size_bucket] || "Unknown"));
+    els.draftSubject.value = tpl.subject;
+    els.draftText.value = tpl.body;
+    syncDraftMailto();
+    els.draftModal.hidden = false;
+    document.body.classList.add("modal-open");
+    els.draftSubject.focus();
+  }
+
+  function closeDraftModal() {
+    if (els.draftModal.hidden) return;
+    els.draftModal.hidden = true;
+    document.body.classList.remove("modal-open");
+    const trigger = state.lastDraftTrigger;
+    state.activeDraftRow = null;
+    state.lastDraftTrigger = null;
+    if (trigger && typeof trigger.focus === "function") {
+      trigger.focus();
+    }
+  }
+
   function makeCopyButton(email) {
-    const btn = el("button", "copy-btn");
+    const btn = el("button", "row-action-btn");
     btn.type = "button";
     btn.setAttribute("aria-label", "Copy " + email);
-    btn.appendChild(svgIcon(["M8 8h12v12H8z", "M4 16H3a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v1"], 12, 1.9));
+    btn.appendChild(svgIcon(["M8 8h12v12H8z", "M4 16H3a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v1"], 11, 1.9));
     btn.appendChild(el("span", "", "Copy"));
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       copyText(email);
+    });
+    return btn;
+  }
+
+  function makeDraftButton(r) {
+    const btn = el("button", "row-action-btn draft-btn");
+    btn.type = "button";
+    btn.setAttribute("aria-label", "Draft email to " + r.primary_email);
+    btn.appendChild(el("span", "", "Draft"));
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      openDraftModal(r, btn);
     });
     return btn;
   }
@@ -2133,6 +3181,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   function matchesQuery(r, q) {
     if (!q) return true;
     const hay = [
+      r.priority,
       r.company_name,
       r.domain,
       r.primary_name,
@@ -2140,6 +3189,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       r.primary_email,
       r.notes,
       r.source_label,
+      r.mail_provider,
       r.last_error
     ].join(" ").toLowerCase();
     return hay.indexOf(q) !== -1;
@@ -2150,7 +3200,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
     const key = state.sortKey;
     return list.slice().sort((a, b) => {
       let cmp = 0;
-      if (key === "jobs_30d") {
+      if (key === "priority") {
+        cmp = (PRIO_RANK[a.priority] || 9) - (PRIO_RANK[b.priority] || 9);
+      } else if (key === "jobs_30d") {
         cmp = (a.jobs_30d || 0) - (b.jobs_30d || 0);
       } else if (key === "employee_count") {
         const av = a.employee_count;
@@ -2170,6 +3222,13 @@ _HTML_TEMPLATE = r"""<!doctype html>
     });
   }
 
+  function setFilter(filterId) {
+    state.filter = filterId;
+    state.focusedIndex = -1;
+    updatePillStates();
+    applyAndRender();
+  }
+
   function renderPills() {
     els.pills.textContent = "";
     for (const f of FILTERS) {
@@ -2180,19 +3239,22 @@ _HTML_TEMPLATE = r"""<!doctype html>
       btn.setAttribute("aria-pressed", state.filter === f.id ? "true" : "false");
       btn.appendChild(el("span", "", f.label));
       btn.appendChild(el("span", "pill-count", String(count)));
-      btn.addEventListener("click", () => {
-        state.filter = f.id;
-        updatePillStates();
-        applyAndRender();
-      });
+      btn.addEventListener("click", () => setFilter(f.id));
       els.pills.appendChild(btn);
+      if (f.sepAfter) {
+        const sep = el("span", "pill-sep");
+        sep.setAttribute("aria-hidden", "true");
+        els.pills.appendChild(sep);
+      }
     }
   }
 
   function updatePillStates() {
-    const buttons = els.pills.querySelectorAll(".pill");
-    for (const btn of buttons) {
+    for (const btn of els.pills.querySelectorAll(".pill")) {
       btn.setAttribute("aria-pressed", btn.dataset.filterId === state.filter ? "true" : "false");
+    }
+    for (const card of els.prioCards) {
+      card.setAttribute("aria-pressed", card.dataset.priorityTarget === state.filter ? "true" : "false");
     }
   }
 
@@ -2209,10 +3271,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
   function buildDrawerRow(r) {
     const tr = el("tr", "drawer-row");
     const td = el("td");
-    td.colSpan = 9;
+    td.colSpan = 10;
     const inner = el("div", "drawer-inner");
 
-    // Column 1: Alternate contacts
     const secAlts = el("div", "drawer-section");
     secAlts.appendChild(el("h3", "", "Alternate contacts (" + r.alt_contacts.length + ")"));
     if (r.alt_parse_error) {
@@ -2237,7 +3298,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
           meta.appendChild(makeCopyButton(alt.email));
         }
         if (alt.email_status) {
-          meta.appendChild(el("span", verifiedBadgeClass(alt.email_status.toLowerCase()), VERIFIED_LABELS[alt.email_status.toLowerCase()] || alt.email_status));
+          const stKey = alt.email_status.toLowerCase();
+          meta.appendChild(el("span", verifiedBadgeClass(stKey), VERIFIED_LABELS[stKey] || alt.email_status));
         }
         const altLi = externalLink(alt.linkedin_url, "LinkedIn");
         if (altLi) meta.appendChild(altLi);
@@ -2248,7 +3310,6 @@ _HTML_TEMPLATE = r"""<!doctype html>
     }
     inner.appendChild(secAlts);
 
-    // Column 2: Diagnostics
     const secDiag = el("div", "drawer-section");
     secDiag.appendChild(el("h3", "", "Enrichment diagnostics"));
     const dl = el("dl", "kv-grid");
@@ -2259,10 +3320,13 @@ _HTML_TEMPLATE = r"""<!doctype html>
       else dd.textContent = v || "\u2014";
       dl.appendChild(dd);
     };
+    const pMeta = PRIO_LABELS[r.priority] || PRIO_LABELS.p3;
+    addKv("Priority", pMeta.code + " " + pMeta.name);
     addKv("Domain", r.domain);
     addKv("Headcount source", r.headcount_source || "Not recorded");
     addKv("Size bucket", SIZE_LABELS[r.size_bucket] || r.size_bucket);
     addKv("MX valid", formatMx(r.mx_valid));
+    if (r.mail_provider) addKv("Mail provider", r.mail_provider);
     addKv("Email type", EMAIL_TYPE_LABELS[r.primary_email_type] || r.primary_email_type);
     addKv("Email status", VERIFIED_LABELS[r.primary_email_verified] || r.primary_email_verified);
     addKv("Source provider", r.source_provider || "None");
@@ -2274,7 +3338,6 @@ _HTML_TEMPLATE = r"""<!doctype html>
     secDiag.appendChild(dl);
     inner.appendChild(secDiag);
 
-    // Column 3: Notes & errors
     const secNotes = el("div", "drawer-section");
     secNotes.appendChild(el("h3", "", "Notes & errors"));
     secNotes.appendChild(el("div", "notes-box", r.notes || "No notes recorded."));
@@ -2288,13 +3351,15 @@ _HTML_TEMPLATE = r"""<!doctype html>
     return tr;
   }
 
-  function buildDataRow(r) {
+  function buildDataRow(r, idx) {
     const key = rowKey(r);
     const expanded = state.expanded.has(key);
-    const tr = el("tr", "data-row");
+    const tr = el("tr", "data-row" + (state.focusedIndex === idx ? " row-focused" : ""));
     tr.setAttribute("data-expanded", expanded ? "true" : "false");
+    tr.setAttribute("data-row-index", String(idx));
 
     const toggleExpand = () => {
+      state.focusedIndex = idx;
       if (state.expanded.has(key)) state.expanded.delete(key);
       else state.expanded.add(key);
       renderTable();
@@ -2306,7 +3371,15 @@ _HTML_TEMPLATE = r"""<!doctype html>
       toggleExpand();
     });
 
-    // 1. Company
+    // 1. Priority
+    const tdPrio = el("td");
+    const pMeta = PRIO_LABELS[r.priority] || PRIO_LABELS.p3;
+    const pBadge = el("span", pMeta.cls, pMeta.code);
+    pBadge.setAttribute("title", pMeta.name);
+    tdPrio.appendChild(pBadge);
+    tr.appendChild(tdPrio);
+
+    // 2. Company
     const tdComp = el("td");
     tdComp.appendChild(el("div", "company-name", r.company_name));
     const sub = el("div", "company-sub");
@@ -2324,22 +3397,21 @@ _HTML_TEMPLATE = r"""<!doctype html>
     tdComp.appendChild(sub);
     tr.appendChild(tdComp);
 
-    // 2. Jobs 30d
+    // 3. Jobs 30d
     const tdJobs = el("td", "num-cell");
     tdJobs.appendChild(el("span", "jobs-num", String(r.jobs_30d)));
     tr.appendChild(tdJobs);
 
-    // 3. Employees
+    // 4. Employees
     const tdEmp = el("td", "num-cell");
     tdEmp.appendChild(el("div", "emp-main", r.employee_count !== null ? r.employee_count.toLocaleString() : "\u2014"));
-    const bucketLine = SIZE_LABELS[r.size_bucket] || "Unknown";
-    tdEmp.appendChild(el("div", "sub-meta", bucketLine));
+    tdEmp.appendChild(el("div", "sub-meta", SIZE_LABELS[r.size_bucket] || "Unknown"));
     if (r.headcount_source) {
       tdEmp.appendChild(el("div", "sub-meta", r.headcount_source));
     }
     tr.appendChild(tdEmp);
 
-    // 4. Contact & target
+    // 5. Contact & target
     const tdContact = el("td");
     if (r.primary_name) {
       tdContact.appendChild(el("div", "contact-name", r.primary_name));
@@ -2352,7 +3424,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     tdContact.appendChild(el("span", "role-tag", ROLE_LABELS[r.target_role] || ROLE_LABELS.unknown));
     tr.appendChild(tdContact);
 
-    // 5. Email & status
+    // 6. Email & status
     const tdEmail = el("td");
     if (r.primary_email) {
       const eRow = el("div", "email-row");
@@ -2360,6 +3432,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       eAddr.setAttribute("title", r.primary_email);
       eRow.appendChild(eAddr);
       eRow.appendChild(makeCopyButton(r.primary_email));
+      eRow.appendChild(makeDraftButton(r));
       tdEmail.appendChild(eRow);
 
       const sRow = el("div", "status-row");
@@ -2377,7 +3450,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     }
     tr.appendChild(tdEmail);
 
-    // 6. LinkedIn
+    // 7. LinkedIn
     const tdLi = el("td");
     const personLi = externalLink(r.primary_linkedin_url, "Profile");
     if (personLi) {
@@ -2396,10 +3469,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
     }
     tr.appendChild(tdLi);
 
-    // 7. Source
+    // 8. Source
     const tdSrc = el("td");
-    const srcSpan = el("span", "source-text", r.source_label || "None");
-    tdSrc.appendChild(srcSpan);
+    tdSrc.appendChild(el("span", "source-text", r.source_label || "None"));
     if (r.last_error) {
       const dot = el("span", "err-dot");
       dot.setAttribute("title", "Has enrichment error (expand row for details)");
@@ -2410,12 +3482,12 @@ _HTML_TEMPLATE = r"""<!doctype html>
     }
     tr.appendChild(tdSrc);
 
-    // 8. Confidence
+    // 9. Confidence
     const tdConf = el("td");
     tdConf.appendChild(el("span", confidenceBadgeClass(r.confidence), CONF_LABELS[r.confidence] || "None"));
     tr.appendChild(tdConf);
 
-    // 9. Expand button
+    // 10. Expand
     const tdExp = el("td", "expand-cell");
     const expBtn = el("button", "expand-btn");
     expBtn.type = "button";
@@ -2432,6 +3504,17 @@ _HTML_TEMPLATE = r"""<!doctype html>
     return tr;
   }
 
+  function updateRowFocusHighlight(scroll) {
+    const dataRows = els.tbody.querySelectorAll("tr.data-row");
+    for (const tr of dataRows) {
+      const isFocused = Number(tr.dataset.rowIndex) === state.focusedIndex;
+      tr.classList.toggle("row-focused", isFocused);
+      if (isFocused && scroll && typeof tr.scrollIntoView === "function") {
+        tr.scrollIntoView({ block: "nearest" });
+      }
+    }
+  }
+
   function renderTable() {
     els.tbody.textContent = "";
     const list = state.filtered;
@@ -2444,12 +3527,12 @@ _HTML_TEMPLATE = r"""<!doctype html>
     els.empty.hidden = true;
 
     const frag = document.createDocumentFragment();
-    for (const r of list) {
-      frag.appendChild(buildDataRow(r));
+    list.forEach((r, idx) => {
+      frag.appendChild(buildDataRow(r, idx));
       if (state.expanded.has(rowKey(r))) {
         frag.appendChild(buildDrawerRow(r));
       }
-    }
+    });
     els.tbody.appendChild(frag);
   }
 
@@ -2458,6 +3541,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     const q = state.query.trim().toLowerCase();
     const matched = rowsData.filter((r) => activeFilter.test(r) && matchesQuery(r, q));
     state.filtered = sortRows(matched);
+    if (state.focusedIndex >= state.filtered.length) state.focusedIndex = -1;
     updateSortHeaders();
     renderTable();
   }
@@ -2475,10 +3559,10 @@ _HTML_TEMPLATE = r"""<!doctype html>
 
   function exportFilteredCsv() {
     const cols = [
-      "domain", "company_name", "company_website", "jobs_30d", "employee_count",
+      "priority", "domain", "company_name", "company_website", "jobs_30d", "employee_count",
       "headcount_source", "size_bucket", "target_role", "primary_name", "primary_title",
       "primary_email", "primary_email_type", "primary_email_verified",
-      "primary_linkedin_url", "company_linkedin_url", "mx_valid",
+      "primary_linkedin_url", "company_linkedin_url", "mx_valid", "mail_provider",
       "source_provider", "confidence", "alt_contacts_count", "notes", "last_error"
     ];
     const lines = [cols.join(",")];
@@ -2486,6 +3570,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       lines.push(
         cols.map((k) => {
           if (k === "mx_valid") return csvCell(r.mx_valid === null ? "" : String(r.mx_valid));
+          if (k === "priority") return csvCell((PRIO_LABELS[r.priority] || PRIO_LABELS.p3).code);
           return csvCell(r[k]);
         }).join(",")
       );
@@ -2502,9 +3587,18 @@ _HTML_TEMPLATE = r"""<!doctype html>
     showToast("Exported " + state.filtered.length + " rows to CSV");
   }
 
-  // Events
+  // Priority card click toggles filter
+  for (const card of els.prioCards) {
+    card.addEventListener("click", () => {
+      const target = card.dataset.priorityTarget;
+      setFilter(state.filter === target ? "all" : target);
+    });
+  }
+
+  // Search & Reset
   els.search.addEventListener("input", () => {
     state.query = els.search.value;
+    state.focusedIndex = -1;
     els.searchWrap.classList.toggle("has-value", Boolean(state.query));
     applyAndRender();
   });
@@ -2512,6 +3606,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   els.searchClear.addEventListener("click", () => {
     els.search.value = "";
     state.query = "";
+    state.focusedIndex = -1;
     els.searchWrap.classList.remove("has-value");
     applyAndRender();
     els.search.focus();
@@ -2520,12 +3615,14 @@ _HTML_TEMPLATE = r"""<!doctype html>
   els.btnReset.addEventListener("click", () => {
     state.filter = "all";
     state.query = "";
+    state.focusedIndex = -1;
     els.search.value = "";
     els.searchWrap.classList.remove("has-value");
     updatePillStates();
     applyAndRender();
   });
 
+  // Sort headers
   for (const th of els.sortHeaders) {
     const btn = th.querySelector(".sort-btn");
     btn.addEventListener("click", () => {
@@ -2534,29 +3631,95 @@ _HTML_TEMPLATE = r"""<!doctype html>
         state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
       } else {
         state.sortKey = key;
-        state.sortDir = key === "company" ? "asc" : "desc";
+        state.sortDir = (key === "company" || key === "priority") ? "asc" : "desc";
       }
+      state.focusedIndex = -1;
       applyAndRender();
     });
   }
 
+  // Draft modal events
+  els.draftClose.addEventListener("click", closeDraftModal);
+  els.draftCancel.addEventListener("click", closeDraftModal);
+  els.draftModal.addEventListener("click", (ev) => {
+    if (ev.target === els.draftModal) closeDraftModal();
+  });
+  els.draftSubject.addEventListener("input", syncDraftMailto);
+  els.draftText.addEventListener("input", syncDraftMailto);
+  els.draftCopy.addEventListener("click", () => {
+    const text = "Subject: " + els.draftSubject.value + "\n\n" + els.draftText.value;
+    copyText(text, "Copied draft");
+  });
+
   els.btnExportTop.addEventListener("click", exportFilteredCsv);
   els.btnPrint.addEventListener("click", () => window.print());
 
+  // Keyboard shortcuts
   document.addEventListener("keydown", (ev) => {
-    const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : "";
-    if (ev.key === "/" && tag !== "input" && tag !== "textarea") {
+    const target = ev.target;
+    const tag = (target && target.tagName) ? target.tagName.toLowerCase() : "";
+    const inEditable = tag === "input" || tag === "textarea" || tag === "select" || Boolean(target && target.isContentEditable);
+
+    if (ev.key === "Escape") {
+      if (!els.draftModal.hidden) {
+        ev.preventDefault();
+        closeDraftModal();
+        return;
+      }
+      if (document.activeElement === els.search) {
+        if (els.search.value) {
+          els.search.value = "";
+          state.query = "";
+          els.searchWrap.classList.remove("has-value");
+          applyAndRender();
+        }
+        els.search.blur();
+        return;
+      }
+      if (state.expanded.size > 0) {
+        state.expanded.clear();
+        renderTable();
+      }
+      return;
+    }
+
+    if (!els.draftModal.hidden || inEditable || ev.metaKey || ev.ctrlKey || ev.altKey) {
+      return;
+    }
+
+    if (ev.key === "/") {
       ev.preventDefault();
       els.search.focus();
-    } else if (ev.key === "Escape" && document.activeElement === els.search && els.search.value) {
-      els.search.value = "";
-      state.query = "";
-      els.searchWrap.classList.remove("has-value");
-      applyAndRender();
+      return;
+    }
+
+    if (ev.key === "j" && state.filtered.length) {
+      ev.preventDefault();
+      state.focusedIndex = state.focusedIndex < 0 ? 0 : Math.min(state.filtered.length - 1, state.focusedIndex + 1);
+      updateRowFocusHighlight(true);
+      return;
+    }
+
+    if (ev.key === "k" && state.filtered.length) {
+      ev.preventDefault();
+      state.focusedIndex = state.focusedIndex <= 0 ? 0 : state.focusedIndex - 1;
+      updateRowFocusHighlight(true);
+      return;
+    }
+
+    if (ev.key === "Enter" && state.focusedIndex >= 0 && state.focusedIndex < state.filtered.length) {
+      if (tag === "button" || tag === "a") return;
+      ev.preventDefault();
+      const row = state.filtered[state.focusedIndex];
+      const key = rowKey(row);
+      if (state.expanded.has(key)) state.expanded.delete(key);
+      else state.expanded.add(key);
+      renderTable();
     }
   });
 
   renderPills();
+  updatePillStates();
   applyAndRender();
 })();
 </script>
