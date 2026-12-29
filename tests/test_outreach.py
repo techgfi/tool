@@ -356,6 +356,108 @@ class CacheAndCostTests(unittest.TestCase):
             snapshot([listing(), listing(2, department="Sales")], raw, company=company, apollo=apollo)
             self.assertEqual(apollo.enrich.call_args.kwargs["departments"], ["Sales"])
 
+    def test_paid_cooldown_prevents_weekly_reburn_and_budget_exhaustion_leaves_domain_eligible(self):
+        from unittest.mock import MagicMock, patch
+        company = cached(
+            200,
+            enriched_at="2026-12-19T00:00:00Z",
+            last_error="crawl:Timeout",
+            discovery={
+                "version": 3,
+                "departments": ["Engineering"],
+                "manager_names": [],
+                "paid_attempted_at": "2026-12-19T00:00:00Z",
+                "paid_departments": ["Engineering"],
+                "paid_manager_names": [],
+                "checks": {"maya@northgrid.io": "verified"},
+            },
+        )
+        apollo = MagicMock(name="apollo", disabled=False)
+        apollo.name = "apollo"
+        apollo.tracker = ce.CreditTracker(limits={"apollo": 1})
+        hunter = MagicMock(name="hunter", disabled=False)
+        hunter.name = "hunter"
+        hunter.tracker = apollo.tracker
+        raw = {("jobs", 1): "Hiring Manager: Maya Sen, maya@northgrid.io"}
+
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])):
+            # Within 90-day window (even with last_error & uncovered dept), do not re-run paid discovery.
+            _, _, stats = snapshot([listing(department="Engineering")], company=company, apollo=apollo, hunter=hunter)
+            self.assertEqual(stats["companies_processed"], 0)
+            apollo.enrich.assert_not_called()
+            hunter.enrich.assert_not_called()
+
+            # Cached Hunter verification verdict is reused without calling verify_email again.
+            ce.enrich_company(
+                DOMAIN,
+                {**listing(), "jobs_30d": 1, "departments": {"Engineering"}, "existing": company,
+                 "search_departments": ["Engineering"], "manager_names": [], "reporting_titles": [],
+                 "job_managers": [{"email": "maya@northgrid.io", "title": "Hiring Manager"}],
+                 "all_jobs_have_manager": True},
+                apollo, hunter, None,
+                precomputed_mx=(True, None),
+                precomputed_site={"employee_count": 200, "headcount_source": "apollo"},
+                precomputed_wikidata={},
+                refresh_days=90,
+                now=NOW,
+            )
+            hunter.verify_email.assert_not_called()
+
+            # A domain previously run in --skip-paid (no paid_attempted_at) becomes eligible when paid is on.
+            free_only = cached(
+                200,
+                enriched_at="2026-12-28T00:00:00Z",
+                discovery={"version": 3, "departments": ["Engineering"], "manager_names": [], "checks": {}},
+            )
+            apollo.tracker.record_status("apollo", "budget_exhausted")
+            apollo.enrich.return_value = (None, None, [])
+            saved, _, stats2 = snapshot([listing(department="Engineering")], company=free_only, apollo=apollo)
+            self.assertEqual(stats2["companies_processed"], 1)
+            self.assertIsNone(saved[0]["discovery"]["paid_attempted_at"])
+
+            # When budget actually allows a search, paid_attempted_at and paid_departments are recorded.
+            apollo.tracker.record_status("apollo", "ok")
+            saved2, _, _ = snapshot([listing(department="Engineering")], company=free_only, apollo=apollo)
+            self.assertEqual(saved2[0]["discovery"]["paid_attempted_at"], NOW.isoformat())
+            self.assertEqual(saved2[0]["discovery"]["paid_departments"], ["Engineering"])
+
+            # A newly added department still runs paid discovery for ONLY that new department.
+            apollo.enrich.reset_mock()
+            snapshot(
+                [listing(1, department="Engineering"), listing(2, department="Sales")],
+                company=company, apollo=apollo,
+            )
+            self.assertEqual(apollo.enrich.call_args.kwargs["departments"], ["Sales"])
+
+    def test_domain_priority_spends_credits_on_named_and_small_companies_before_enterprises(self):
+        from unittest.mock import MagicMock, patch
+        jobs = [
+            listing(i, company_name="MegaCorp", company_website="https://mega.io")
+            for i in range(1, 20)
+        ] + [
+            listing(30, company_name="NoSize", company_website="https://nosize.io"),
+            listing(40, company_name="MidCo", company_website="https://mid.io"),
+            listing(50, company_name="TinyCo", company_website="https://tiny.io"),
+            listing(60, company_name="NamedCo", company_website="https://named.io"),
+        ]
+        descs = {("jobs", 60): "Hiring Manager: Sita Kapoor"}
+        existing = [
+            {"domain": "mega.io", "company_name": "MegaCorp", "employee_count": 10000, "enriched_at": "2026-01-01T00:00:00Z"},
+            {"domain": "nosize.io", "company_name": "NoSize", "employee_count": None, "enriched_at": "2026-01-01T00:00:00Z"},
+            {"domain": "mid.io", "company_name": "MidCo", "employee_count": 80, "enriched_at": "2026-01-01T00:00:00Z"},
+            {"domain": "tiny.io", "company_name": "TinyCo", "employee_count": 12, "enriched_at": "2026-01-01T00:00:00Z"},
+            {"domain": "named.io", "company_name": "NamedCo", "employee_count": 5000, "enriched_at": "2026-01-01T00:00:00Z"},
+        ]
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])):
+            results, _, _ = ce.enrich_from_snapshot(
+                jobs, raw_descs=descs, existing=existing, now=NOW,
+                skip_site_crawl=True, skip_wikidata=True, refresh_days=90,
+            )
+        self.assertEqual(
+            [r["domain"] for r in results],
+            ["named.io", "tiny.io", "mid.io", "nosize.io", "mega.io"],
+        )
+
 
 class ExportTests(unittest.TestCase):
     def test_all_jobs_export_even_on_cache_hits_but_one_contact_per_email(self):

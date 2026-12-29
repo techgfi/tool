@@ -2252,6 +2252,18 @@ def _is_stale(existing, refresh_days, now):
         return True
 
 
+def _is_recent_iso(raw_ts, days, now):
+    if not raw_ts or days is None or days <= 0:
+        return False
+    try:
+        dt = isoparse(str(raw_ts))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (now - dt) < timedelta(days=days)
+    except ValueError:
+        return False
+
+
 def _should_process_domain(
     existing,
     refresh_days,
@@ -2260,6 +2272,7 @@ def _should_process_domain(
     only_missing_headcount=False,
     only_missing_contacts=False,
     info=None,
+    paid_enabled=False,
 ):
     if existing and existing.get("manual_override"):
         return False
@@ -2280,8 +2293,25 @@ def _should_process_domain(
                 return True
             if set(info["manager_names"]) - set(prior.get("manager_names", [])):
                 return True
-            refresh_days = min(refresh_days, 1 if existing.get("last_error") else 7)
+            # Domains enriched only in --skip-paid mode become eligible once paid is enabled.
+            if paid_enabled and not prior.get("paid_attempted_at"):
+                return True
     return _is_stale(existing, refresh_days, now)
+
+
+def _domain_priority_key(item):
+    """Spend limited credits where they convert best: named JD -> <30 -> 30-300 -> unknown -> >300."""
+    dom, info = item
+    existing = info.get("existing") or {}
+    bucket = classify_size(existing.get("employee_count"))[0]
+    tier = (
+        0 if info.get("manager_names") else
+        1 if bucket == "startup_lt30" else
+        2 if bucket == "mid_30_300" else
+        3 if bucket == "unknown" else
+        4
+    )
+    return (tier, -info["jobs_30d"], dom)
 
 
 def write_summary(summary, path):
@@ -2353,6 +2383,8 @@ def enrich_company(
     precomputed_wikidata=None,
     jd_candidates=None,
     precomputed_errors=None,
+    refresh_days=DEFAULT_REFRESH_DAYS,
+    now=None,
 ):
     """Run free checks + JD consensus + Wikidata + credit-gated API waterfall."""
     errors = list(precomputed_errors or [])
@@ -2436,21 +2468,41 @@ def enrich_company(
     manager_names = info.get("manager_names", ())
     reporting_titles = info.get("reporting_titles", ())
 
-    # A failed verification must make the next provider eligible. Apply the
-    # verdict to every copy of that address, including job-level evidence.
-    checks = {}
+    now = now or datetime.now(timezone.utc)
+    prior_discovery = old.get("discovery") if isinstance(old.get("discovery"), dict) else {}
+    prior_paid_at = prior_discovery.get("paid_attempted_at")
+    prior_paid_depts = set(prior_discovery.get("paid_departments") or ())
+    prior_paid_managers = set(prior_discovery.get("paid_manager_names") or ())
+    paid_cooldown_active = _is_recent_iso(prior_paid_at, refresh_days, now)
+    new_paid_work = (
+        bool(set(departments) - prior_paid_depts)
+        or bool(set(manager_names) - prior_paid_managers)
+    )
+    paid_allowed = (not paid_cooldown_active) or new_paid_work
+    search_depts = (
+        [d for d in departments if d not in prior_paid_depts]
+        if paid_cooldown_active and new_paid_work
+        else departments
+    )
+
+    # A failed verification must make the next provider eligible. Reuse prior
+    # verdicts so we never pay twice to verify the same address.
+    checks = dict(prior_discovery.get("checks") or {})
     if hunter and not hunter.disabled and mx_valid is True:
         for person in [*candidates, *(site_info.get("people") or []), *info.get("job_managers", ())]:
             email = work_email(person.get("email"), domain)
-            if (not email or candidate_status(person, domain, mx_valid) != "mx_valid"
-                    or not matches_target(person.get("title"), target_role, departments)):
+            if not email:
                 continue
-            if email not in checks:
-                verdict = hunter.verify_email(email)
-                if verdict:
-                    checks[email] = verdict
             if email in checks:
                 person["email_status"] = checks[email]
+                continue
+            if (candidate_status(person, domain, mx_valid) != "mx_valid"
+                    or not matches_target(person.get("title"), target_role, departments)):
+                continue
+            verdict = hunter.verify_email(email)
+            if verdict:
+                checks[email] = verdict
+                person["email_status"] = verdict
 
     def _has_direct():
         if (target_role == "hiring_manager" and info.get("all_jobs_have_manager") and mx_valid is True
@@ -2465,13 +2517,22 @@ def enrich_company(
             for c in people
         )
 
-    if not _has_direct() and apollo and not apollo.disabled:
+    def _provider_attempted(provider):
+        tracker = getattr(provider, "tracker", None)
+        if not tracker:
+            return True
+        return tracker.last_status.get(provider.name) in (None, "ok", "ok_empty", "reserved")
+
+    paid_attempted = False
+    if paid_allowed and not _has_direct() and apollo and not apollo.disabled:
         try:
             emp, ap_li, ap_cands = apollo.enrich(
-                domain, target_role, departments=departments, manager_names=manager_names,
+                domain, target_role, departments=search_depts, manager_names=manager_names,
                 reporting_titles=reporting_titles,
                 lookup_company=employee_count is None or headcount_source == "site_text",
             )
+            if _provider_attempted(apollo):
+                paid_attempted = True
             if _parse_int_count(emp):
                 employee_count = _parse_int_count(emp)
                 headcount_source = "apollo"
@@ -2482,17 +2543,21 @@ def enrich_company(
             errors.append(f"apollo:{type(exc).__name__}")
 
     size_bucket, target_role, is_fuzzy = classify_size(employee_count)
-    if not _has_direct() and hunter and not hunter.disabled:
+    if paid_allowed and not _has_direct() and hunter and not hunter.disabled:
         try:
-            candidates.extend(hunter.enrich(domain, target_role, departments=departments))
+            candidates.extend(hunter.enrich(domain, target_role, departments=search_depts))
+            if _provider_attempted(hunter):
+                paid_attempted = True
         except Exception as exc:
             errors.append(f"hunter:{type(exc).__name__}")
 
-    if not _has_direct() and snov and not snov.disabled:
+    if paid_allowed and not _has_direct() and snov and not snov.disabled:
         try:
             snov_emp, snov_cands = snov.enrich(
-                domain, target_role, departments=departments, reporting_titles=reporting_titles,
+                domain, target_role, departments=search_depts, reporting_titles=reporting_titles,
             )
+            if _provider_attempted(snov):
+                paid_attempted = True
             if snov_emp and headcount_source in (None, "site_text"):
                 employee_count = int(snov_emp)
                 headcount_source = "snov"
@@ -2524,7 +2589,17 @@ def enrich_company(
 
     if checks:
         picked["notes"] = f"{picked.get('notes') or ''} hunter_checks:{len(checks)}".strip()
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = now.isoformat()
+    paid_depts = (
+        sorted(prior_paid_depts | set(departments))
+        if paid_attempted
+        else sorted(prior_paid_depts)
+    )
+    paid_mgrs = (
+        sorted(prior_paid_managers | set(manager_names))
+        if paid_attempted
+        else sorted(prior_paid_managers)
+    )
     return {
         "domain": domain,
         "company_name": info["company_name"],
@@ -2538,8 +2613,13 @@ def enrich_company(
         "mx_valid": mx_valid,
         "last_error": "; ".join(errors) or None,
         "discovery": {
-            "version": 3, "checks": checks, "departments": sorted(info["departments"]),
+            "version": 3,
+            "checks": checks,
+            "departments": sorted(info["departments"]),
             "manager_names": list(manager_names),
+            "paid_attempted_at": now_iso if paid_attempted else prior_paid_at,
+            "paid_departments": paid_depts,
+            "paid_manager_names": paid_mgrs,
         },
         "enriched_at": now_iso,
         "updated_at": now_iso,
@@ -2707,10 +2787,11 @@ def _run_enrichment_core(
     for dom, info in groups.items():
         _prepare_domain(info, existing_map.get(dom))
 
+    paid_enabled = any(p and not getattr(p, "disabled", False) for p in (apollo, hunter, snov))
     # Step 2: Parallel free checks (MX + site crawl + Wikidata) for new/stale/missing domains.
     todo = [
         (dom, info)
-        for dom, info in sorted(groups.items(), key=lambda kv: (-kv[1]["jobs_30d"], kv[0]))
+        for dom, info in sorted(groups.items(), key=_domain_priority_key)
         if _should_process_domain(
             existing_map.get(dom),
             refresh_days,
@@ -2718,6 +2799,7 @@ def _run_enrichment_core(
             only_missing_headcount=only_missing_headcount,
             only_missing_contacts=only_missing_contacts,
             info=info,
+            paid_enabled=paid_enabled,
         )
     ]
     skipped_fresh = len(groups) - len(todo)
@@ -2780,6 +2862,8 @@ def _run_enrichment_core(
             precomputed_wikidata=wikidata_info,
             jd_candidates=jd_by_domain.get(dom, []),
             precomputed_errors=free_errors,
+            refresh_days=refresh_days,
+            now=now,
         )
         if not dry_run and db is not None:
             try:
