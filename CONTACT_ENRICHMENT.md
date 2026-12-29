@@ -18,7 +18,7 @@ flowchart LR
     E --> G["Optional Zoho Sheet Sync<br/>zoho_sync.py (<=1,000 rows/call)"]
 ```
 
-- **Schedule:** Daily at `13:00 UTC` (**18:30 IST**), 1.5 hours after the 17:00 IST Level 5 runs.
+- **Schedule:** Daily at `13:00 UTC` (**18:30 IST**), 1.5 hours after the 17:00 IST Level 5 runs, dispatched by `github-actions-scheduler` (`wrangler deploy` from `github-actions-scheduler/` after merging to activate the 4th Cron Trigger).
 - **Workflow:** `.github/workflows/contact-enrichment.yml` (uses GitHub Environment `api_key`, `permissions: {}`, non-canceling concurrency).
 - **20–45 employee fuzzy band:** Still assigns a primary contact, and keeps the opposite role (founder vs recruiter) inside `alt_contacts` for quick human switching.
 

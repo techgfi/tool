@@ -1,9 +1,7 @@
 name: Contact enrichment
 
 on:
-  schedule:
-    # 18:30 IST daily (1.5h after the 17:00 IST level 5 runs).
-    - cron: "0 13 * * *"
+  # Dispatched daily at 18:30 IST (0 13 * * * UTC) by github-actions-scheduler.
   workflow_dispatch:
     inputs:
       dry_run:
