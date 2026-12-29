@@ -17,11 +17,40 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
-      - run: pip install -r requirements-scraper.txt groq==1.0.0 httpx==0.28.1 RapidFuzz==3.14.3 langdetect==1.0.9
+      - run: pip install -r requirements-scraper.txt groq==1.0.0 httpx==0.28.1 RapidFuzz==3.14.3 langdetect==1.0.9 python-dateutil==2.9.0.post0
       - run: pip install --dry-run -r requirements.txt
       - run: python -m unittest discover -s tests
       - run: python -m playwright install --with-deps --only-shell chromium
       - run: python tests/browser_smoke.py
+
+  sql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: outreach_test
+        options: >-
+          --health-cmd "pg_isready -U postgres -d outreach_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test outreach SQL schema and RPCs
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: "5432"
+          PGUSER: postgres
+          PGPASSWORD: test
+          PGDATABASE: outreach_test
+        run: psql -v ON_ERROR_STOP=1 -f tests/outreach_db.sql
 
   scheduler:
     runs-on: ubuntu-latest

@@ -12,9 +12,10 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
-from outreach_exports import CSV_FIELDS, JOB_FIELDS, QUEUES, annotate_queue
+from contact_matching import classify_size
+from outreach_exports import CSV_FIELDS, JOB_FIELDS, QUEUES, annotate_queue, safe_http_url
 
 DEFAULT_TITLE = "Growth For Impact"
 TEMPLATES = Path(__file__).with_name("outreach_report")
@@ -28,20 +29,8 @@ PRIORITY_META = {
 }
 
 CONFIDENCE_ORDER = ("high", "medium", "low", "none")
-CONFIDENCE_LABELS = {
-    "high": "High",
-    "medium": "Medium",
-    "low": "Low",
-    "none": "None",
-}
 
 SIZE_ORDER = ("startup_lt30", "mid_30_300", "enterprise_gt300", "unknown")
-SIZE_LABELS = {
-    "startup_lt30": "<30 Founders",
-    "mid_30_300": "30–300 Mid",
-    "enterprise_gt300": ">300 Enterprise",
-    "unknown": "Unknown",
-}
 
 SOURCE_ORDER = ("jd_consensus", "site_crawl", "apollo", "hunter", "snov", "wikidata", "none")
 SOURCE_LABELS = {
@@ -146,18 +135,7 @@ def _parse_bool(value: Any) -> bool | None:
 
 
 def _safe_http_url(raw: Any) -> str:
-    url = _str(raw)
-    if not url:
-        return ""
-    if any(ch in url for ch in ("\r", "\n", "\t", "\x00")):
-        return ""
-    try:
-        parsed = urlparse(url)
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname or parsed.username:
-            return ""
-    except ValueError:
-        return ""
-    return url
+    return safe_http_url(raw)
 
 
 def _is_safe_email(raw: Any) -> bool:
@@ -208,11 +186,7 @@ def _normalize_size(value: Any, employee_count: int | None) -> str:
     if val in SIZE_ORDER:
         return val
     if employee_count is not None:
-        if employee_count < 30:
-            return "startup_lt30"
-        if employee_count <= 300:
-            return "mid_30_300"
-        return "enterprise_gt300"
+        return classify_size(employee_count)[0]
     return "unknown"
 
 

@@ -16,9 +16,9 @@ _OBFUSCATED_AT_BRACKET = r"[\[\(\{<]\s*(?:at|ät|@)\s*[\]\)\}>]"
 _OBFUSCATED_DOT_BRACKET = r"[\[\(\{<]\s*(?:dot|punkt|\.)\s*[\]\)\}>]"
 _OBFUSCATED_EMAIL_RE = re.compile(
     rf"\b([A-Za-z0-9][A-Za-z0-9._%+\-]{{0,63}})"
-    rf"(?:\s*{_OBFUSCATED_AT_BRACKET}\s*|\s+(?:AT|ät)\s+|@)"
-    rf"([A-Za-z0-9\-]+(?:\s*(?:{_OBFUSCATED_DOT_BRACKET}|\s+(?:DOT|punkt)\s+|\.)\s*[A-Za-z0-9\-]+)*"
-    rf"(?:\s*{_OBFUSCATED_DOT_BRACKET}\s*|\s+(?:DOT|punkt)\s+|\.)[A-Za-z]{{2,12}})\b"
+    rf"(?: ?{_OBFUSCATED_AT_BRACKET} ?| (?:AT|ät) |@)"
+    rf"([A-Za-z0-9\-]+(?:(?: ?{_OBFUSCATED_DOT_BRACKET} ?| (?:DOT|punkt) | ?\. ?)[A-Za-z0-9\-]+)*"
+    rf"(?: ?{_OBFUSCATED_DOT_BRACKET} ?| (?:DOT|punkt) | ?\. ?)[A-Za-z]{{2,12}})\b"
 )
 _OBFUSCATED_PLAIN_WORD_RE = re.compile(
     r"\b([A-Za-z0-9][A-Za-z0-9._%+\-]{0,63})\s+at\s+"
@@ -292,6 +292,9 @@ def _deobfuscate_line(text):
     """Replace obfuscated email tokens like 'name [at] domain [dot] com' inline."""
     if not text:
         return ""
+    collapsed = re.sub(r"[ \t\r\f\v\u00a0]+", " ", text)
+    if len(collapsed) > 4096:
+        return text
 
     def _rebuild(match):
         local = match.group(1).strip(" .")
@@ -302,9 +305,9 @@ def _deobfuscate_line(text):
         candidate = f"{local}@{dom}"
         return candidate if _clean_email(candidate) else match.group(0)
 
-    out = _OBFUSCATED_EMAIL_RE.sub(_rebuild, text)
+    out = _OBFUSCATED_EMAIL_RE.sub(_rebuild, collapsed)
     out = _OBFUSCATED_PLAIN_WORD_RE.sub(_rebuild, out)
-    return out
+    return text if out == collapsed else out
 
 
 def is_boilerplate_email(email):
@@ -350,6 +353,8 @@ def _clean_linkedin(url):
     if len(parts) < 2 or parts[0] not in {"in", "company"}:
         return ""
     slug = parts[1]
+    if not re.fullmatch(r"[A-Za-z0-9\-_%]{1,128}", slug):
+        return ""
     if slug.lower() in {"example", "linkedin", "your-profile", "company"}:
         return ""
     return f"https://www.linkedin.com/{parts[0]}/{slug}"
@@ -462,8 +467,8 @@ def _contact_name(context, email):
             choices.append(name)
     if len(choices) == 1:
         return choices[0]
-    local = email.partition("@")[0]
-    matches = [n for n in choices if n.split()[0].lower() in local]
+    local_tokens = {tok for tok in re.split(r"[._+\-]", email.partition("@")[0].lower()) if tok}
+    matches = [n for n in choices if n.split()[0].lower() in local_tokens]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -483,13 +488,46 @@ def _jd_lines(raw):
                     anchor.append(" " + email)
             elif "linkedin.com/" in href.lower():
                 links.append(href)
-        for block in soup.find_all(["p", "div", "li", "br", "tr", "section", "h2", "h3", "h4"]):
+        for block in soup.find_all([
+            "p", "div", "li", "br", "tr", "section",
+            "h1", "h2", "h3", "h4", "h5", "h6", "dt", "dd", "hr", "header", "footer",
+        ]):
             block.insert_before("\n")
             block.insert_after("\n")
         raw = soup.get_text(" ")
     links.extend(_LINKEDIN_IN_RE.findall(raw))
     lines = [_deobfuscate_line(" ".join(line.split())) for line in raw.splitlines() if line.strip()]
     return lines, links
+
+
+_PROSE_PAREN_RE = re.compile(
+    r":|\b(?:note|fyi|please|if|when|who|that|which|is|are|was|were|will|be|being|been|"
+    r"has|have|had|can|could|may|might|should|would|busy|away|unavailable|vacation|"
+    r"leave|reviews?|prefers?|reports?)\b",
+    re.I,
+)
+_STANDALONE_REPORTS_RE = re.compile(r"^\s*report(?:s|ing)?\s+(?:directly\s+)?to\b", re.I)
+
+
+def _filter_right_context(right):
+    """Drop 'reports to' clauses and prose parentheticals while keeping role labels."""
+    def _paren(m):
+        inner = m.group(1).strip(" .,:;–—-")
+        if not inner or _REPORTS_RE.search(inner) or _BOILERPLATE_LINE_RE.search(inner):
+            return ""
+        if _EXCLUDED_ROLE_RE.search(inner) or _PROSE_PAREN_RE.search(inner):
+            return ""
+        if role_category(inner) != "other" and len(inner.split()) <= 5:
+            return m.group(0)
+        return ""
+
+    # Strip any trailing unclosed parenthetical before capping length.
+    cleaned = re.sub(r"\(([^)]*)\)", _paren, right)
+    cleaned = re.sub(r"\([^)]*$", "", cleaned)
+    rep_match = re.search(r"(?:^|[,(\s–—\-])" + _REPORTS_RE.pattern, cleaned, re.I)
+    if rep_match:
+        cleaned = cleaned[:rep_match.start()]
+    return re.split(r"[;|]|(?<=[.!?])\s+", cleaned, maxsplit=1)[0][:65]
 
 
 def _contact_block(lines, index, match):
@@ -500,17 +538,19 @@ def _contact_block(lines, index, match):
     if _EMAIL_RE.search(right):
         right = ""
     else:
-        right = re.split(r"[;|]|(?<=[.!?])\s+", right, maxsplit=1)[0][:65]
+        right = _filter_right_context(right)
     # Descriptions often list a name, role and email on three consecutive lines.
     if len(left.strip()) < 65 and "@" not in line[:match.start()]:
         for previous in reversed(lines[max(0, index - 2):index]):
             if len(previous) > 95 or "@" in previous or _BOILERPLATE_LINE_RE.search(previous):
                 break
+            if _STANDALONE_REPORTS_RE.match(previous):
+                break
             if _MANAGER_RE.search(left) or _JD_RECRUITER_RE.search(left) or _FOUNDER_RE.search(left):
                 break
-            if not (_MANAGER_RE.search(previous) or _REPORTS_RE.search(previous)
-                    or _FOUNDER_RE.search(previous) or _JD_RECRUITER_RE.search(previous)
-                    or _JOB_LEAD_RE.search(previous) or _looks_like_person_name(previous)):
+            if not (_MANAGER_RE.search(previous) or _FOUNDER_RE.search(previous)
+                    or _JD_RECRUITER_RE.search(previous) or _JOB_LEAD_RE.search(previous)
+                    or _looks_like_person_name(previous)):
                 break
             left = previous + " " + left
     return " ".join((left + " " + right).split())

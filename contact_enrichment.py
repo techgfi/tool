@@ -17,6 +17,11 @@ from urllib.robotparser import RobotFileParser
 import requests
 from bs4 import BeautifulSoup
 from dateutil.parser import isoparse
+from requests.adapters import HTTPAdapter
+from urllib3 import PoolManager, connectionpool
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConnectionError
+from urllib3.util import connection as urllib3_connection
 
 from contact_matching import (
     _CONTACT_POINT_SKIP_TYPES,
@@ -26,6 +31,7 @@ from contact_matching import (
     _LINKEDIN_COMPANY_RE,
     _LINKEDIN_IN_RE,
     _RECRUITING_GENERIC_LOCALS,
+    _RESTRICTED_RE,
     _brand_label,
     candidate_status,
     company_candidates,
@@ -61,15 +67,21 @@ USER_AGENT = "GFIContactEnrichment/1.0 (+https://growthforimpact.co)"
 DEFAULT_REFRESH_DAYS = 90
 DEFAULT_MAX_WORKERS = 6
 DEFAULT_CRAWL_DEADLINE_SEC = 60.0
+DEFAULT_RUN_BUDGET_SEC = 16 * 60
 WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
 MAX_PAGE_BYTES = 512 * 1024
 MAX_ROBOTS_BYTES = 128 * 1024
+MAX_DOH_BYTES = 64 * 1024
+MAX_WIKIDATA_BYTES = 1024 * 1024
+MAX_HUNTER_VERIFICATIONS_PER_DOMAIN = 3
 MAX_PAGES_PER_DOMAIN = 8
 MAX_REDIRECTS = 4
 CONNECT_TIMEOUT = 5
 READ_TIMEOUT = 8
 RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_USE = ipaddress.ip_network("64:ff9b:1::/48")
 
 STATIC_SITE_PATHS = (
     "/about",
@@ -180,7 +192,10 @@ _HEADCOUNT_PREV_REJECT_RE = re.compile(
     r"(?:\b(?:impacted|impacting|reached|reaching|helped|helping|served|serving|trained|"
     r"empowered|empowering|affected|benefited|connected|supporting|hiring\s+for|"
     r"looking\s+for|up\s+to|fewer\s+than|less\s+than|under|below|target(?:ing)?|"
-    r"goal\s+of|plan(?:ning)?\s+to|since|founded\s+in|established\s+in|in|for)\s*$|"
+    r"goal\s+of|plan(?:ning)?\s+to|since|founded\s+in|established\s+in|in|for|"
+    r"marketing|sales|engineering|product|design|finance|hr|operations|legal|project|pod|squad)\s*$|"
+    r"\b(?:partners?|customers?|clients?)(?:\s+(?:that|who|each|having))?"
+    r"(?:\s+(?:with|of|have|has|employ(?:s|ing)?))?\s*$|"
     r"\b(?:manufacturing\s+plants?|ftse\s+100|top\s+companies|overseeing|prior\s+to|"
     r"led\s+a\s+diverse\s+business|training\s+took\s+place)\b)",
     re.I,
@@ -340,13 +355,156 @@ def _is_public_ip(ip_obj):
     mapped = getattr(ip_obj, "ipv4_mapped", None)
     if mapped is not None:
         ip_obj = mapped
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj in _NAT64_WELL_KNOWN or ip_obj in _NAT64_LOCAL_USE:
+            return False
+        sixtofour = getattr(ip_obj, "sixtofour", None)
+        if sixtofour is not None and not sixtofour.is_global:
+            return False
+        teredo = getattr(ip_obj, "teredo", None)
+        if teredo is not None and (not teredo[0].is_global or not teredo[1].is_global):
+            return False
     return ip_obj.is_global
+
+
+def _resolve_public_ips(host):
+    """Resolve host once and return validated global IP strings (rejecting any non-public IP)."""
+    host = str(host).strip("[]")
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        return [str(literal)] if _is_public_ip(literal) else []
+    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    if not infos:
+        return []
+    ips = []
+    for info in infos:
+        addr = info[4][0]
+        if not _is_public_ip(ipaddress.ip_address(addr)):
+            return []
+        if addr not in ips:
+            ips.append(addr)
+    return ips
+
+
+class _PinnedPublicConnMixin:
+    """Resolve and validate host IPs at connect time, then dial the pinned IP directly."""
+
+    def _new_conn(self):
+        try:
+            ips = _resolve_public_ips(self._dns_host)
+        except socket.gaierror as exc:
+            raise NameResolutionError(self.host, self, exc) from exc
+        except (ValueError, OSError) as exc:
+            raise NewConnectionError(self, f"Failed to resolve {self.host}") from exc
+        if not ips:
+            raise NewConnectionError(self, f"Blocked non-public IP for {self.host}")
+        last_exc = None
+        for ip_str in ips:
+            try:
+                sock = urllib3_connection.create_connection(
+                    (ip_str, self.port),
+                    self.timeout,
+                    source_address=self.source_address,
+                    socket_options=self.socket_options,
+                )
+                sys.audit("http.client.connect", self, self.host, self.port)
+                return sock
+            except socket.timeout as exc:
+                last_exc = ConnectTimeoutError(
+                    self,
+                    f"Connection to {self.host} timed out. (connect timeout={self.timeout})",
+                )
+                last_exc.__cause__ = exc
+            except OSError as exc:
+                last_exc = NewConnectionError(self, f"Failed to establish a new connection: {exc}")
+                last_exc.__cause__ = exc
+        raise last_exc
+
+
+class _PinnedHTTPConnection(_PinnedPublicConnMixin, HTTPConnection):
+    pass
+
+
+class _PinnedHTTPSConnection(_PinnedPublicConnMixin, HTTPSConnection):
+    pass
+
+
+class _PinnedHTTPConnectionPool(connectionpool.HTTPConnectionPool):
+    ConnectionCls = _PinnedHTTPConnection
+
+
+class _PinnedHTTPSConnectionPool(connectionpool.HTTPSConnectionPool):
+    ConnectionCls = _PinnedHTTPSConnection
+
+
+class _PinnedPublicIPAdapter(HTTPAdapter):
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        self._pool_connections = connections
+        self._pool_maxsize = maxsize
+        self._pool_block = block
+        self.poolmanager = PoolManager(
+            num_pools=connections,
+            maxsize=maxsize,
+            block=block,
+            **pool_kwargs,
+        )
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _PinnedHTTPConnectionPool,
+            "https": _PinnedHTTPSConnectionPool,
+        }
+
+
+def _configure_crawl_session(session):
+    if not isinstance(session, requests.Session):
+        return session
+    session.trust_env = False
+    for scheme in ("http://", "https://"):
+        if type(session.adapters.get(scheme)) is HTTPAdapter:
+            session.mount(scheme, _PinnedPublicIPAdapter())
+    return session
+
+
+def _close_response(resp):
+    if isinstance(resp, requests.Response) and getattr(resp, "raw", None) is not None:
+        resp.close()
+
+
+def _read_bounded_json(resp, max_bytes):
+    headers = getattr(resp, "headers", None) or {}
+    cl = headers.get("Content-Length")
+    if cl is not None:
+        try:
+            if int(str(cl).strip()) > max_bytes:
+                _close_response(resp)
+                return None
+        except ValueError:
+            pass
+    if not isinstance(resp, requests.Response):
+        return resp.json()
+    chunks = []
+    size = 0
+    try:
+        for chunk in resp.iter_content(chunk_size=16384):
+            if not chunk:
+                continue
+            size += len(chunk)
+            if size > max_bytes:
+                return None
+            chunks.append(chunk)
+        if not chunks:
+            return {}
+        return json.loads(b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace"))
+    finally:
+        _close_response(resp)
 
 
 def is_safe_public_url(url, resolve_dns=True, cache=None):
     """Reject non-http(s) schemes, credentials, local hostnames, and non-global IPs."""
     raw = str(url or "").strip()
-    if not raw or "\\" in raw or any(ch.isspace() for ch in raw):
+    if not raw or "\\" in raw or any(ord(ch) <= 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
         return False
     try:
         parsed = urlparse(raw)
@@ -758,7 +916,7 @@ def parse_jsonld_and_meta(html, company_name="", domain=""):
     return out
 
 
-def extract_site_people(html, domain="", company_name=""):
+def extract_site_people(html, domain="", company_name="", deadline=None):
     """Extract high-precision founder/exec/recruiter/HR cards from a company webpage."""
     if not html:
         return []
@@ -785,6 +943,8 @@ def extract_site_people(html, domain="", company_name=""):
 
     # 1. Card-like containers (single person card: <= 1 /in/ link, concise text).
     for el in soup.find_all(["article", "li", "figure", "div", "tr"]):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         text = el.get_text("\n", strip=True)
         if not (10 <= len(text) <= 320):
             continue
@@ -889,6 +1049,8 @@ def extract_site_people(html, domain="", company_name=""):
     # 2. Inline lines like "Geschäftsführer: Max Mustermann" or "Founder & CEO: Priya Nair".
     full_text = soup.get_text("\n", strip=True)
     for ln in full_text.splitlines():
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         if len(ln) > 160 or _EXCLUDED_ROLE_RE.search(ln):
             continue
         m = _INLINE_ROLE_NAME_RE.search(ln)
@@ -1008,10 +1170,15 @@ def _query_mx_once(domain, s):
         base_delay=0.4,
         params={"name": domain, "type": "MX"},
         timeout=(CONNECT_TIMEOUT, 6),
+        stream=isinstance(s, requests.Session),
     )
     if resp.status_code != 200:
+        if isinstance(resp, requests.Response):
+            resp.close()
         return None, None, []
-    data = resp.json()
+    data = _read_bounded_json(resp, MAX_DOH_BYTES)
+    if not isinstance(data, dict):
+        return None, None, []
     status = data.get("Status")
     if status == 3:
         return False, None, []
@@ -1239,10 +1406,14 @@ def fetch_wikidata_company(domain, company_name="", session=None):
                     "format": "json",
                 },
                 timeout=(CONNECT_TIMEOUT, 8),
+                stream=isinstance(s, requests.Session),
             )
             if sr.status_code != 200:
+                if isinstance(sr, requests.Response):
+                    sr.close()
                 continue
-            hits = (sr.json() or {}).get("search") or []
+            sr_data = _read_bounded_json(sr, MAX_WIKIDATA_BYTES)
+            hits = (sr_data if isinstance(sr_data, dict) else {}).get("search") or []
         except Exception:
             continue
 
@@ -1265,10 +1436,14 @@ def fetch_wikidata_company(domain, company_name="", session=None):
                     "format": "json",
                 },
                 timeout=(CONNECT_TIMEOUT, 8),
+                stream=isinstance(s, requests.Session),
             )
             if er.status_code != 200:
+                if isinstance(er, requests.Response):
+                    er.close()
                 continue
-            entities = (er.json() or {}).get("entities") or {}
+            er_data = _read_bounded_json(er, MAX_WIKIDATA_BYTES)
+            entities = (er_data if isinstance(er_data, dict) else {}).get("entities") or {}
         except Exception:
             continue
 
@@ -1334,9 +1509,11 @@ def fetch_wikidata_company(domain, company_name="", session=None):
                         "format": "json",
                     },
                     timeout=(CONNECT_TIMEOUT, 8),
+                    stream=isinstance(s, requests.Session),
                 )
                 if pr.status_code == 200:
-                    p_ents = (pr.json() or {}).get("entities") or {}
+                    pr_data = _read_bounded_json(pr, MAX_WIKIDATA_BYTES)
+                    p_ents = (pr_data if isinstance(pr_data, dict) else {}).get("entities") or {}
                     for pq in person_qids:
                         p_ent = p_ents.get(pq) or {}
                         p_claims = p_ent.get("claims") or {}
@@ -1346,6 +1523,8 @@ def fetch_wikidata_company(domain, company_name="", session=None):
                         lbl = ((p_ent.get("labels") or {}).get("en") or {}).get("value")
                         if lbl:
                             labels[pq] = lbl.strip()
+                elif isinstance(pr, requests.Response):
+                    pr.close()
             except Exception:
                 labels = {}
 
@@ -1391,201 +1570,208 @@ def crawl_company_site(
 ):
     """Fetch up to 8 public company pages (SSRF-safe, robots.txt-compliant, bounded deadline)."""
     deadline = time.monotonic() + float(deadline_sec) if deadline_sec and deadline_sec > 0 else None
-    s = session or requests.Session()
-    base = website if (website or "").startswith(("http://", "https://")) else f"https://{domain}"
-    safe_hosts = {}
-    if not is_safe_public_url(base, resolve_dns=True, cache=safe_hosts):
-        return {
-            "emails": [],
-            "company_linkedin_url": None,
-            "person_linkedin_urls": [],
-            "people": [],
-            "employee_count": None,
-            "headcount_source": None,
-            "pages_fetched": 0,
-            "spa_likely": False,
-        }
+    owns_session = session is None
+    s = _configure_crawl_session(session if session is not None else requests.Session())
+    try:
+        base = website if (website or "").startswith(("http://", "https://")) else f"https://{domain}"
+        safe_hosts = {}
+        if not is_safe_public_url(base, resolve_dns=True, cache=safe_hosts):
+            return {
+                "emails": [],
+                "company_linkedin_url": None,
+                "person_linkedin_urls": [],
+                "people": [],
+                "employee_count": None,
+                "headcount_source": None,
+                "pages_fetched": 0,
+                "spa_likely": False,
+            }
 
-    parsed = urlparse(base)
-    root = f"{parsed.scheme}://{parsed.netloc}"
-    robot_cache = {}
-    spa_likely = False
+        parsed = urlparse(base)
+        root = f"{parsed.scheme}://{parsed.netloc}"
+        robot_cache = {}
+        spa_likely = False
 
-    emails = []
-    seen_emails = set()
-    company_lis = []
-    seen_company_li = set()
-    jsonld_company_lis = []
-    person_lis = []
-    seen_person_li = set()
-    people_by_name = {}
-    jsonld_headcount = None
-    site_text_headcount = None
-    pages_fetched = 0
+        emails = []
+        seen_emails = set()
+        company_lis = []
+        seen_company_li = set()
+        jsonld_company_lis = []
+        person_lis = []
+        seen_person_li = set()
+        people_by_name = {}
+        jsonld_headcount = None
+        site_text_headcount = None
+        pages_fetched = 0
 
-    def _add_company_li(raw_li, from_jsonld=False):
-        li = _clean_linkedin(raw_li)
-        if not li or "/company/" not in li:
-            return
-        if li not in seen_company_li:
-            seen_company_li.add(li)
-            company_lis.append(li)
-        if from_jsonld and li not in jsonld_company_lis:
-            jsonld_company_lis.append(li)
+        def _add_company_li(raw_li, from_jsonld=False):
+            li = _clean_linkedin(raw_li)
+            if not li or "/company/" not in li:
+                return
+            if li not in seen_company_li:
+                seen_company_li.add(li)
+                company_lis.append(li)
+            if from_jsonld and li not in jsonld_company_lis:
+                jsonld_company_lis.append(li)
 
-    def _ingest_page(html, page_url=""):
-        nonlocal jsonld_headcount, site_text_headcount
-        jld = parse_jsonld_and_meta(html, company_name=company_name, domain=domain)
-        if jsonld_headcount is None and jld["employee_count"] is not None:
-            jsonld_headcount = jld["employee_count"]
-        for li in jld.get("company_linkedin_urls") or ():
-            _add_company_li(li, from_jsonld=True)
-        for em in jld["emails"]:
-            if em not in seen_emails and _matches_company_email_domain(em.split("@", 1)[1], domain):
+        def _ingest_page(html, page_url=""):
+            nonlocal jsonld_headcount, site_text_headcount
+            jld = parse_jsonld_and_meta(html, company_name=company_name, domain=domain)
+            if jsonld_headcount is None and jld["employee_count"] is not None:
+                jsonld_headcount = jld["employee_count"]
+            for li in jld.get("company_linkedin_urls") or ():
+                _add_company_li(li, from_jsonld=True)
+            for em in jld["emails"]:
+                if em not in seen_emails and _matches_company_email_domain(em.split("@", 1)[1], domain):
+                    seen_emails.add(em)
+                    emails.append(em)
+            for person in jld["people"]:
+                key = person["name"].lower()
+                if key not in people_by_name:
+                    people_by_name[key] = person
+
+            path = (urlparse(page_url).path or "/").rstrip("/") or "/"
+            if not _SKIP_DISCOVERY_PATH_RE.search(path):
+                for person in extract_site_people(
+                    html, domain=domain, company_name=company_name, deadline=deadline
+                ):
+                    key = person["name"].lower()
+                    prev = people_by_name.get(key)
+                    if not prev:
+                        people_by_name[key] = person
+                    else:
+                        if not prev.get("email") and person.get("email"):
+                            prev["email"] = person["email"]
+                            prev["email_status"] = person["email_status"]
+                        if not prev.get("linkedin_url") and person.get("linkedin_url"):
+                            prev["linkedin_url"] = person["linkedin_url"]
+
+            text, mailtos, href_lis = _html_to_text_and_links(html)
+            deobf_text = "\n".join(_deobfuscate_line(ln) for ln in text.splitlines() if ln.strip())
+            # Only pull site_text headcount from homepage / about / company / careers pages,
+            # avoiding prior-employer bios on /people and /leadership.
+            if site_text_headcount is None:
+                if _HEADCOUNT_ALLOWED_PATH_RE.match(path):
+                    hc = extract_headcount_from_text(f"{jld['meta_text']}\n{text}")
+                    if hc is not None:
+                        site_text_headcount = hc
+                elif jld["meta_text"]:
+                    hc = extract_headcount_from_text(jld["meta_text"])
+                    if hc is not None:
+                        site_text_headcount = hc
+
+            for raw in mailtos + _EMAIL_RE.findall(deobf_text):
+                em = _clean_email(raw)
+                if not em or is_boilerplate_email(em) or em in seen_emails:
+                    continue
+                if not _matches_company_email_domain(em.split("@", 1)[1], domain):
+                    continue
                 seen_emails.add(em)
                 emails.append(em)
-        for person in jld["people"]:
-            key = person["name"].lower()
-            if key not in people_by_name:
-                people_by_name[key] = person
 
-        path = (urlparse(page_url).path or "/").rstrip("/") or "/"
-        if not _SKIP_DISCOVERY_PATH_RE.search(path):
-            for person in extract_site_people(html, domain=domain, company_name=company_name):
-                key = person["name"].lower()
-                prev = people_by_name.get(key)
-                if not prev:
-                    people_by_name[key] = person
-                else:
-                    if not prev.get("email") and person.get("email"):
-                        prev["email"] = person["email"]
-                        prev["email_status"] = person["email_status"]
-                    if not prev.get("linkedin_url") and person.get("linkedin_url"):
-                        prev["linkedin_url"] = person["linkedin_url"]
+            for raw_li in href_lis + _LINKEDIN_COMPANY_RE.findall(text) + _LINKEDIN_IN_RE.findall(text):
+                li = _clean_linkedin(raw_li)
+                if not li:
+                    continue
+                if "/company/" in li:
+                    _add_company_li(li)
+                elif "/in/" in li and li not in seen_person_li:
+                    seen_person_li.add(li)
+                    person_lis.append(li)
 
-        text, mailtos, href_lis = _html_to_text_and_links(html)
-        deobf_text = "\n".join(_deobfuscate_line(ln) for ln in text.splitlines() if ln.strip())
-        # Only pull site_text headcount from homepage / about / company / careers pages,
-        # avoiding prior-employer bios on /people and /leadership.
-        if site_text_headcount is None:
-            if _HEADCOUNT_ALLOWED_PATH_RE.match(path):
-                hc = extract_headcount_from_text(f"{jld['meta_text']}\n{text}")
-                if hc is not None:
-                    site_text_headcount = hc
-            elif jld["meta_text"]:
-                hc = extract_headcount_from_text(jld["meta_text"])
-                if hc is not None:
-                    site_text_headcount = hc
-
-        for raw in mailtos + _EMAIL_RE.findall(deobf_text):
-            em = _clean_email(raw)
-            if not em or is_boilerplate_email(em) or em in seen_emails:
-                continue
-            if not _matches_company_email_domain(em.split("@", 1)[1], domain):
-                continue
-            seen_emails.add(em)
-            emails.append(em)
-
-        for raw_li in href_lis + _LINKEDIN_COMPANY_RE.findall(text) + _LINKEDIN_IN_RE.findall(text):
-            li = _clean_linkedin(raw_li)
-            if not li:
-                continue
-            if "/company/" in li:
-                _add_company_li(li)
-            elif "/in/" in li and li not in seen_person_li:
-                seen_person_li.add(li)
-                person_lis.append(li)
-
-    home_url, home_html = _safe_get(
-        s,
-        urljoin(root, "/"),
-        safe_hosts=safe_hosts,
-        robot_cache=robot_cache,
-        deadline=deadline, domain=domain,
-    )
-    if not home_html and not (parsed.hostname or "").lower().startswith("www."):
-        rem = (deadline - time.monotonic()) if deadline is not None else READ_TIMEOUT
-        if rem > 1.0:
-            www_root = f"{parsed.scheme}://www.{_host_without_www(parsed.hostname or domain)}"
-            w_url, w_html = _safe_get(
-                s,
-                urljoin(www_root, "/"),
-                timeout=(min(CONNECT_TIMEOUT, rem), min(READ_TIMEOUT, rem)),
-                safe_hosts=safe_hosts,
-                robot_cache=robot_cache,
-                deadline=deadline, domain=domain,
-            )
-            if w_html:
-                home_url, home_html, root = w_url, w_html, www_root
-    if home_html:
-        pages_fetched += 1
-        spa_likely = _detect_spa(home_html)
-        _ingest_page(home_html, home_url or root)
-
-    def _has_sufficient_signals():
-        # A random employee with a mailbox says nothing about a specific opening.
-        return classify_size(jsonld_headcount or site_text_headcount)[1] == "founder" and any(
-            role_category(p.get("title")) == "founder" and work_email(p.get("email"), domain)
-            for p in people_by_name.values()
-        )
-
-    discovery_root = home_url or root
-    next_urls = discover_site_pages(home_html, discovery_root, domain, max_pages=MAX_PAGES_PER_DOMAIN)
-    for target in next_urls:
-        if pages_fetched >= MAX_PAGES_PER_DOMAIN:
-            break
-        if _has_sufficient_signals():
-            break
-        timeout = (CONNECT_TIMEOUT, READ_TIMEOUT)
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.5:
-                break
-            timeout = (min(CONNECT_TIMEOUT, max(1.0, remaining)), min(READ_TIMEOUT, max(1.0, remaining)))
-        final_url, page_html = _safe_get(
+        home_url, home_html = _safe_get(
             s,
-            target,
-            timeout=timeout,
+            urljoin(root, "/"),
             safe_hosts=safe_hosts,
             robot_cache=robot_cache,
             deadline=deadline, domain=domain,
         )
-        if not page_html:
-            continue
-        pages_fetched += 1
-        _ingest_page(page_html, final_url or target)
+        if not home_html and not (parsed.hostname or "").lower().startswith("www."):
+            rem = (deadline - time.monotonic()) if deadline is not None else READ_TIMEOUT
+            if rem > 1.0:
+                www_root = f"{parsed.scheme}://www.{_host_without_www(parsed.hostname or domain)}"
+                w_url, w_html = _safe_get(
+                    s,
+                    urljoin(www_root, "/"),
+                    timeout=(min(CONNECT_TIMEOUT, rem), min(READ_TIMEOUT, rem)),
+                    safe_hosts=safe_hosts,
+                    robot_cache=robot_cache,
+                    deadline=deadline, domain=domain,
+                )
+                if w_html:
+                    home_url, home_html, root = w_url, w_html, www_root
+        if home_html:
+            pages_fetched += 1
+            spa_likely = _detect_spa(home_html)
+            _ingest_page(home_html, home_url or root)
 
-    company_li = _pick_best_company_linkedin(
-        jsonld_company_lis or company_lis, company_name=company_name, domain=domain
-    )
+        def _has_sufficient_signals():
+            # A random employee with a mailbox says nothing about a specific opening.
+            return classify_size(jsonld_headcount or site_text_headcount)[1] == "founder" and any(
+                role_category(p.get("title")) == "founder" and work_email(p.get("email"), domain)
+                for p in people_by_name.values()
+            )
 
-    # Prefer domain emails and recruiting inboxes ahead of generic info/contact emails.
-    emails.sort(
-        key=lambda e: (
-            _is_same_or_subdomain(e.split("@", 1)[1], domain),
-            not is_generic_email(e),
-            e.split("@", 1)[0] in _RECRUITING_GENERIC_LOCALS,
-        ),
-        reverse=True,
-    )
+        discovery_root = home_url or root
+        next_urls = discover_site_pages(home_html, discovery_root, domain, max_pages=MAX_PAGES_PER_DOMAIN)
+        for target in next_urls:
+            if pages_fetched >= MAX_PAGES_PER_DOMAIN:
+                break
+            if _has_sufficient_signals():
+                break
+            timeout = (CONNECT_TIMEOUT, READ_TIMEOUT)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.5:
+                    break
+                timeout = (min(CONNECT_TIMEOUT, max(1.0, remaining)), min(READ_TIMEOUT, max(1.0, remaining)))
+            final_url, page_html = _safe_get(
+                s,
+                target,
+                timeout=timeout,
+                safe_hosts=safe_hosts,
+                robot_cache=robot_cache,
+                deadline=deadline, domain=domain,
+            )
+            if not page_html:
+                continue
+            pages_fetched += 1
+            _ingest_page(page_html, final_url or target)
 
-    if jsonld_headcount is not None:
-        emp_count, hc_source = jsonld_headcount, "jsonld"
-    elif site_text_headcount is not None:
-        emp_count, hc_source = site_text_headcount, "site_text"
-    else:
-        emp_count, hc_source = None, None
+        company_li = _pick_best_company_linkedin(
+            jsonld_company_lis or company_lis, company_name=company_name, domain=domain
+        )
 
-    return {
-        "emails": emails[:10],
-        "company_linkedin_url": company_li,
-        "person_linkedin_urls": person_lis[:8],
-        "people": list(people_by_name.values())[:10],
-        "employee_count": emp_count,
-        "headcount_source": hc_source,
-        "pages_fetched": pages_fetched,
-        "spa_likely": spa_likely,
-    }
+        # Prefer domain emails and recruiting inboxes ahead of generic info/contact emails.
+        emails.sort(
+            key=lambda e: (
+                _is_same_or_subdomain(e.split("@", 1)[1], domain),
+                not is_generic_email(e),
+                e.split("@", 1)[0] in _RECRUITING_GENERIC_LOCALS,
+            ),
+            reverse=True,
+        )
+
+        if jsonld_headcount is not None:
+            emp_count, hc_source = jsonld_headcount, "jsonld"
+        elif site_text_headcount is not None:
+            emp_count, hc_source = site_text_headcount, "site_text"
+        else:
+            emp_count, hc_source = None, None
+
+        return {
+            "emails": emails[:10],
+            "company_linkedin_url": company_li,
+            "person_linkedin_urls": person_lis[:8],
+            "people": list(people_by_name.values())[:10],
+            "employee_count": emp_count,
+            "headcount_source": hc_source,
+            "pages_fetched": pages_fetched,
+            "spa_likely": spa_likely,
+        }
+    finally:
+        if owns_session:
+            s.close()
 
 
 class CreditTracker:
@@ -1594,7 +1780,8 @@ class CreditTracker:
     def __init__(self, db=None, dry_run=False, limits=None, month=None):
         self.db = db
         self.dry_run = dry_run
-        self.month = month or datetime.now(timezone.utc).strftime("%Y-%m")
+        self._fixed_month = month
+        self._month_seen = self.month
         self.limits = limits or {
             "apollo": float(os.getenv("APOLLO_MONTHLY_LIMIT", "75") or 75),
             "hunter": float(os.getenv("HUNTER_MONTHLY_LIMIT", "50") or 50),
@@ -1603,16 +1790,31 @@ class CreditTracker:
         self.used = {k: 0.0 for k in self.limits}
         self.last_status = {}
         self.run_spend = defaultdict(float)
+        self._status_months = {}
         self.available = True
+
+    @property
+    def month(self):
+        return self._fixed_month or datetime.now(timezone.utc).strftime("%Y-%m")
+
+    def _sync_month(self):
+        current = self.month
+        if current != self._month_seen:
+            self._month_seen = current
+            self.used = {k: 0.0 for k in self.limits}
+            self.load()
+        return current
 
     def load(self):
         if self.dry_run or self.db is None:
             return
+        month = self.month
+        self._month_seen = month
         try:
             resp = (
                 self.db.table("enrichment_api_usage")
                 .select("provider,credits_used,monthly_limit,last_status")
-                .eq("month", self.month)
+                .eq("month", month)
                 .execute()
             )
             for row in resp.data or []:
@@ -1637,6 +1839,7 @@ class CreditTracker:
         A lost response may have been charged. Never retry the reservation or
         the paid request, and never reset a shared counter to a local snapshot.
         """
+        month = self._sync_month()
         if not self.can_spend(provider, cost):
             if self.available:
                 self.last_status[provider] = "budget_exhausted"
@@ -1645,7 +1848,7 @@ class CreditTracker:
         if self.db is not None and not self.dry_run:
             try:
                 receipt = self.db.rpc("reserve_enrichment_credit", {
-                    "p_provider": provider, "p_month": self.month,
+                    "p_provider": provider, "p_month": month,
                     "p_limit": self.limits[provider], "p_cost": cost,
                 }).execute().data
                 if receipt is None or float(receipt) < 0:
@@ -1662,6 +1865,7 @@ class CreditTracker:
                 return False
         self.used[provider] = total
         self.run_spend[provider] += cost
+        self._status_months[provider] = month
         self.last_status[provider] = status
         return True
 
@@ -1673,10 +1877,11 @@ class CreditTracker:
             return
         for provider, status in self.last_status.items():
             if self.run_spend.get(provider):
+                month = self._status_months.get(provider, self.month)
                 try:
                     self.db.table("enrichment_api_usage").update({
                         "last_status": status,
-                    }).eq("provider", provider).eq("month", self.month).execute()
+                    }).eq("provider", provider).eq("month", month).execute()
                 except Exception as exc:
                     print(f"::warning::Could not save {provider} status ({type(exc).__name__})")
 
@@ -1691,6 +1896,10 @@ class ApolloProvider:
         self.session = session or requests.Session()
         self.disabled = not bool(self.api_key)
         self._health_checked = False
+        self._last_call_ok = False
+        self.last_call_attempted = False
+        self.last_call_depts = []
+        self.last_call_managers = []
 
     def _headers(self):
         return {"X-Api-Key": self.api_key, "Content-Type": "application/json"}
@@ -1711,6 +1920,7 @@ class ApolloProvider:
                 max_retries=1,
                 headers=self._headers(),
                 timeout=10,
+                allow_redirects=False,
             )
             if resp.status_code != 200:
                 self._disable(f"http_{resp.status_code}_health")
@@ -1725,6 +1935,7 @@ class ApolloProvider:
             return False
 
     def _call(self, endpoint, payload, stage, *, paid=True):
+        self._last_call_ok = False
         if self.disabled or (paid and not self.tracker.spend(self.name)):
             return {}
         get = endpoint == "organizations/enrich"
@@ -1741,6 +1952,7 @@ class ApolloProvider:
                 self.tracker.record_status(self.name, f"http_{response.status_code}_{stage}")
                 return {}
             result = response.json()
+            self._last_call_ok = True
             self.tracker.record_status(self.name, "ok")
             return result if isinstance(result, dict) else {}
         except (requests.RequestException, ValueError) as exc:
@@ -1785,6 +1997,9 @@ class ApolloProvider:
     def enrich(self, domain, target_role, *, departments=(), manager_names=(), reporting_titles=(),
                lookup_company=None, is_fuzzy=False):
         """Use known supervisors first, then at most two role-filtered reveals per domain."""
+        self.last_call_attempted = False
+        self.last_call_depts = []
+        self.last_call_managers = []
         if not self.tracker.can_spend(self.name):
             self.tracker.record_status(self.name, "budget_exhausted")
             return None, None, []
@@ -1806,6 +2021,9 @@ class ApolloProvider:
             for name in manager_names[:2]:
                 attempts += 1
                 person = self._reveal(domain, name=name)
+                if self._last_call_ok:
+                    self.last_call_attempted = True
+                    self.last_call_managers.append(name)
                 if person and role_category(person.get("title")) not in {"recruiter", "hr"}:
                     results.append(person)
         if attempts >= 2 or results or self.disabled or not self.tracker.can_spend(self.name):
@@ -1816,6 +2034,7 @@ class ApolloProvider:
             "q_organization_domains_list": [domain], "person_titles": titles,
             "contact_email_status": ["verified"], "per_page": 50,
         }, "search", paid=False)
+        search_ok = self._last_call_ok
         candidates = []
         for person in response.get("people") or []:
             employer = (person.get("organization") or {}).get("primary_domain")
@@ -1828,21 +2047,31 @@ class ApolloProvider:
         # Try the most relevant job family first. Avoid buying a second address
         # for a family that the first match already covers.
         covered = set()
+        reveal_failed = False
         for person in sorted(candidates, key=lambda p: provider_rank(p, departments, reporting_titles)):
             functions = {d for d in departments if department_match(person.get("title"), [d])}
             if results and (role == "founder" or not functions - covered):
                 continue
             match = self._candidate(person, domain)
             if not match:
-                if attempts >= 2 or not self.tracker.can_spend(self.name) or self.disabled:
+                if attempts >= 2:
+                    break
+                if not self.tracker.can_spend(self.name) or self.disabled:
+                    reveal_failed = True
                     break
                 if not person.get("id"):
                     continue
                 attempts += 1
                 match = self._reveal(domain, person_id=person["id"])
+                if not self._last_call_ok:
+                    reveal_failed = True
             if match and matches_target(match.get("title"), role, departments):
                 results.append(match)
                 covered.update(functions)
+        if search_ok and not reveal_failed:
+            self.last_call_attempted = True
+            if role == "hiring_manager":
+                self.last_call_depts = list(departments)
         return employee_count, company_li, results
 
 
@@ -1855,8 +2084,13 @@ class HunterProvider:
         self.tracker = tracker
         self.session = session or requests.Session()
         self.disabled = not bool(self.api_key)
+        self._last_call_ok = False
+        self.last_call_attempted = False
+        self.last_call_depts = []
+        self.last_call_managers = []
 
     def _lookup(self, endpoint, cost, params):
+        self._last_call_ok = False
         if self.disabled or not self.tracker.spend(self.name, cost):
             return {}
         try:
@@ -1870,6 +2104,7 @@ class HunterProvider:
                 self.tracker.record_status(self.name, f"http_{resp.status_code}_{endpoint}")
                 return {}
             data = (resp.json() or {}).get("data") or {}
+            self._last_call_ok = True
             self.tracker.record_status(self.name, "ok" if data else "ok_empty")
             return data
         except (requests.RequestException, ValueError) as exc:
@@ -1877,6 +2112,9 @@ class HunterProvider:
             return {}
 
     def enrich(self, domain, target_role="unknown", *, departments=()):
+        self.last_call_attempted = False
+        self.last_call_depts = []
+        self.last_call_managers = []
         # Avoid premium filters that charge per address. Ten results cost at most
         # one domain-search credit using just department and address type.
         params = {"domain": domain, "limit": 10, "type": "personal"}
@@ -1891,6 +2129,10 @@ class HunterProvider:
                     groups.add("it")
             params["department"] = ",".join(sorted(groups))
         data = self._lookup("domain-search", 1.0, params)
+        if self._last_call_ok:
+            self.last_call_attempted = True
+            if target_role == "hiring_manager":
+                self.last_call_depts = list(departments)
         out = []
         for item in data.get("emails") or []:
             email = work_email(item.get("value"), domain)
@@ -1924,6 +2166,10 @@ class SnovProvider:
         self.session = session or requests.Session()
         self.disabled = not (self.client_id and self.client_secret)
         self._token = None
+        self._last_task_ok = False
+        self.last_call_attempted = False
+        self.last_call_depts = []
+        self.last_call_managers = []
 
     def _get_token(self):
         if self._token:
@@ -1940,6 +2186,7 @@ class SnovProvider:
                     "client_secret": self.client_secret,
                 },
                 timeout=12,
+                allow_redirects=False,
             )
             if resp.status_code in (401, 403):
                 self.disabled = True
@@ -1960,6 +2207,7 @@ class SnovProvider:
 
     def _task(self, resource, params, prospect_id=""):
         """Start once, then poll the task on Snov's own origin only."""
+        self._last_task_ok = False
         if not self.tracker.spend(self.name):
             return {}
         headers = {"Authorization": f"Bearer {self._token}"}
@@ -1992,6 +2240,7 @@ class SnovProvider:
                     return {}
                 data = result.json()
                 if data.get("status") == "completed":
+                    self._last_task_ok = True
                     self.tracker.record_status(self.name, "ok")
                     return data.get("data") or {}
                 if data.get("status") not in {"pending", "queued", "in_progress", "processing"}:
@@ -2008,6 +2257,9 @@ class SnovProvider:
         self.tracker.record_status(self.name, f"http_{code}_{stage}")
 
     def enrich(self, domain, target_role="unknown", *, departments=(), reporting_titles=()):
+        self.last_call_attempted = False
+        self.last_call_depts = []
+        self.last_call_managers = []
         if self.disabled or not self.tracker.can_spend(self.name) or not self._get_token():
             return None, []
         count = None
@@ -2024,9 +2276,11 @@ class SnovProvider:
         profiles = self._task("/prospects", {
             "domain": domain, "page": 1, "positions[]": search_titles(target_role, departments, reporting_titles)[:10],
         })
-        if not isinstance(profiles, list):
+        if not self._last_task_ok or not isinstance(profiles, list):
             return count, []
         prefix = f"{self.BASE}/v2/domain-search/prospects/search-emails/start/"
+        email_task_failed = False
+        found = []
         for profile in sorted(profiles, key=lambda p: provider_rank(p, departments, reporting_titles)):
             if not matches_target(profile.get("position"), target_role, departments):
                 continue
@@ -2035,18 +2289,26 @@ class SnovProvider:
             if not match:
                 continue
             result = self._task("/prospects/search-emails", {}, match[1])
+            if not self._last_task_ok:
+                email_task_failed = True
+                break
             for item in result.get("emails", []):
                 email = work_email(item.get("email"), domain)
                 status = item.get("smtp_status")
                 if not email or normalize_email_status(status, email, None) == "invalid":
                     continue
-                return count, [{
+                found = [{
                     "name": " ".join(filter(None, (profile.get("first_name"), profile.get("last_name")))),
                     "title": profile.get("position"), "email": email, "email_status": status,
                     "linkedin_url": _clean_linkedin(profile.get("source_page")), "provider": self.name,
                 }]
+                break
             break
-        return count, []
+        if not email_task_failed:
+            self.last_call_attempted = True
+            if target_role == "hiring_manager":
+                self.last_call_depts = list(departments)
+        return count, found
 
 
 def run_smoke_test(summary_out="", session=None):
@@ -2066,6 +2328,7 @@ def run_smoke_test(summary_out="", session=None):
                 max_retries=1,
                 headers={"X-Api-Key": apollo_key},
                 timeout=10,
+                allow_redirects=False,
             )
             data = resp.json() if (resp.status_code == 200 and resp.content) else {}
             ok = resp.status_code == 200 and data.get("is_logged_in") is not False
@@ -2086,16 +2349,14 @@ def run_smoke_test(summary_out="", session=None):
                 f"{HunterProvider.BASE}/account",
                 session=s,
                 max_retries=1,
-                params={"api_key": hunter_key},
+                headers={"X-API-KEY": hunter_key},
                 timeout=10,
+                allow_redirects=False,
             )
             ok = resp.status_code == 200
-            entry = {"configured": True, "ok": ok, "status": "ok" if ok else f"http_{resp.status_code}"}
-            if ok:
-                reqs = (((resp.json() or {}).get("data") or {}).get("requests") or {}).get("searches") or {}
-                if reqs.get("available") is not None:
-                    entry["searches_available"] = reqs["available"]
-            results["hunter"] = entry
+            results["hunter"] = {
+                "configured": True, "ok": ok, "status": "ok" if ok else f"http_{resp.status_code}",
+            }
         except Exception as exc:
             results["hunter"] = {"configured": True, "ok": False, "status": f"error_{type(exc).__name__}"}
 
@@ -2116,6 +2377,7 @@ def run_smoke_test(summary_out="", session=None):
                     "client_secret": snov_secret,
                 },
                 timeout=12,
+                allow_redirects=False,
             )
             has_tok = resp.status_code == 200 and bool((resp.json() or {}).get("access_token"))
             status = "ok" if has_tok else (
@@ -2155,13 +2417,21 @@ def _save_company(db, row, existing):
     return current.data[0]
 
 
+def _dedupe_job_rows(rows):
+    deduped = {}
+    for row in rows:
+        deduped[(row.get("source_table"), row.get("job_id"))] = row
+    return list(deduped.values())
+
+
 def _save_jobs(db, rows):
+    rows = _dedupe_job_rows(rows)
     changed = errors = 0
     for start in range(0, len(rows), 200):
         batch = rows[start:start + 200]
         try:
             receipt = retry_call(lambda: db.rpc("save_job_contacts", {"p_rows": batch}).execute()).data
-            if not isinstance(receipt, int) or not 0 <= receipt <= len(batch):
+            if type(receipt) is not int or not 0 <= receipt <= len(batch):
                 raise RuntimeError("Unexpected job persistence result")
             changed += receipt
         except Exception as exc:
@@ -2273,7 +2543,10 @@ def _should_process_domain(
     only_missing_contacts=False,
     info=None,
     paid_enabled=False,
+    apollo_enabled=None,
 ):
+    if apollo_enabled is None:
+        apollo_enabled = paid_enabled
     if existing and existing.get("manual_override"):
         return False
     if only_missing_headcount or only_missing_contacts:
@@ -2289,13 +2562,23 @@ def _should_process_domain(
     if info and existing:
         prior = existing.get("discovery")
         if prior is not None and not _cached_coverage(info):
-            if prior.get("version") != 3 or set(info["departments"]) - set(prior.get("departments", [])):
+            if prior.get("version") != 3:
                 return True
-            if set(info["manager_names"]) - set(prior.get("manager_names", [])):
-                return True
-            # Domains enriched only in --skip-paid mode become eligible once paid is enabled.
-            if paid_enabled and not prior.get("paid_attempted_at"):
-                return True
+            if paid_enabled:
+                # Domains enriched only in --skip-paid mode become eligible once paid is enabled.
+                if not prior.get("paid_attempted_at"):
+                    return True
+                if classify_size(existing.get("employee_count"))[1] == "hiring_manager":
+                    depts = info.get("search_departments", info["departments"])
+                    if set(depts) - set(prior.get("paid_departments", [])):
+                        return True
+                    if apollo_enabled and set(info["manager_names"]) - set(prior.get("paid_manager_names", [])):
+                        return True
+            else:
+                if set(info["departments"]) - set(prior.get("departments", [])):
+                    return True
+                if set(info["manager_names"]) - set(prior.get("manager_names", [])):
+                    return True
     return _is_stale(existing, refresh_days, now)
 
 
@@ -2336,6 +2619,8 @@ def _fetch_free_signals(domain, info, skip_site_crawl=False, skip_wikidata=False
     }
     wikidata_info = {"qid": None, "employee_count": None, "company_linkedin_url": None, "people": []}
     session = requests.Session()
+    session.trust_env = False
+    crawl_session = _configure_crawl_session(requests.Session()) if not skip_site_crawl else None
     try:
         try:
             if check_mx is _DEFAULT_CHECK_MX:
@@ -2350,7 +2635,7 @@ def _fetch_free_signals(domain, info, skip_site_crawl=False, skip_wikidata=False
                     crawl_company_site(
                         domain,
                         info["company_website"],
-                        session=session,
+                        session=crawl_session,
                         company_name=info.get("company_name", ""),
                     )
                 )
@@ -2365,7 +2650,42 @@ def _fetch_free_signals(domain, info, skip_site_crawl=False, skip_wikidata=False
                 errors.append(f"wikidata:{type(exc).__name__}")
     finally:
         session.close()
+        if crawl_session is not None:
+            crawl_session.close()
     return mx_valid, mail_provider, site_info, wikidata_info, errors
+
+
+def _apply_email_checks(people, checks):
+    if not checks:
+        return list(people)
+    out = []
+    for person in people:
+        email = _clean_email(person.get("email"))
+        if email in checks and person.get("email_status") != checks[email]:
+            out.append({**person, "email_status": checks[email]})
+        else:
+            out.append(person)
+    return out
+
+
+def _provider_attempt_details(provider, target_role, search_depts, search_managers):
+    if hasattr(provider, "last_call_attempted") and isinstance(provider.last_call_attempted, bool):
+        if not provider.last_call_attempted:
+            return False, (), ()
+        return (
+            True,
+            tuple(getattr(provider, "last_call_depts", ())),
+            tuple(getattr(provider, "last_call_managers", ())),
+        )
+    # Compatibility path for mocked providers driven by tracker.last_status in tests.
+    tracker = getattr(provider, "tracker", None)
+    if not isinstance(tracker, CreditTracker):
+        return False, (), ()
+    if tracker.last_status.get(provider.name) not in ("ok", "ok_empty"):
+        return False, (), ()
+    depts = tuple(search_depts) if target_role == "hiring_manager" else ()
+    mgrs = tuple(search_managers[:2]) if target_role == "hiring_manager" and provider.name == "apollo" else ()
+    return True, depts, mgrs
 
 
 def enrich_company(
@@ -2456,10 +2776,15 @@ def enrich_company(
             if counts and len({classify_size(n)[1] for n in counts}) == 1:
                 employee_count, headcount_source = max(counts), source
                 break
-    if wikidata_info.get("employee_count") is not None and headcount_source in (None, "site_text"):
+    if wikidata_info.get("employee_count") is not None and headcount_source in (
+        None, "site_text", "company_description", "job_description",
+    ):
         employee_count = int(wikidata_info["employee_count"])
         headcount_source = "wikidata"
-    if not employee_count or (headcount_source == "site_text" and old.get("headcount_source") in {"apollo", "jsonld"}):
+    if not employee_count or (
+        headcount_source == "site_text"
+        and old.get("headcount_source") in {"apollo", "jsonld", "wikidata", "snov"}
+    ):
         employee_count = old.get("employee_count")
         headcount_source = old.get("headcount_source")
     size_bucket, target_role, is_fuzzy = classify_size(employee_count)
@@ -2474,9 +2799,11 @@ def enrich_company(
     prior_paid_depts = set(prior_discovery.get("paid_departments") or ())
     prior_paid_managers = set(prior_discovery.get("paid_manager_names") or ())
     paid_cooldown_active = _is_recent_iso(prior_paid_at, refresh_days, now)
-    new_paid_work = (
+    is_hm = target_role == "hiring_manager"
+    apollo_ready = bool(apollo and not apollo.disabled)
+    new_paid_work = is_hm and (
         bool(set(departments) - prior_paid_depts)
-        or bool(set(manager_names) - prior_paid_managers)
+        or (apollo_ready and bool(set(manager_names) - prior_paid_managers))
     )
     paid_allowed = (not paid_cooldown_active) or new_paid_work
     search_depts = (
@@ -2484,32 +2811,66 @@ def enrich_company(
         if paid_cooldown_active and new_paid_work
         else departments
     )
+    search_managers = (
+        [m for m in manager_names if m not in prior_paid_managers]
+        if paid_cooldown_active and new_paid_work
+        else list(manager_names)
+    )
+    hunter_snov_allowed = paid_allowed and not (paid_cooldown_active and new_paid_work and not search_depts)
 
     # A failed verification must make the next provider eligible. Reuse prior
-    # verdicts so we never pay twice to verify the same address.
+    # verdicts so we never pay twice to verify the same address — and apply them
+    # even when Hunter is disabled, --skip-paid is set, or domain MX is not True.
     checks = dict(prior_discovery.get("checks") or {})
-    if hunter and not hunter.disabled and mx_valid is True:
-        for person in [*candidates, *(site_info.get("people") or []), *info.get("job_managers", ())]:
-            email = work_email(person.get("email"), domain)
-            if not email:
-                continue
-            if email in checks:
-                person["email_status"] = checks[email]
-                continue
-            if (candidate_status(person, domain, mx_valid) != "mx_valid"
-                    or not matches_target(person.get("title"), target_role, departments)):
-                continue
-            verdict = hunter.verify_email(email)
-            if verdict:
-                checks[email] = verdict
-                person["email_status"] = verdict
+    site_people = _apply_email_checks(site_info.get("people") or [], checks)
+    candidates = _apply_email_checks(candidates, checks)
+    job_managers = _apply_email_checks(info.get("job_managers", ()), checks)
+    site_info["people"] = site_people
+
+    email_host_mx_cache = {domain: mx_valid}
+    if hunter and not hunter.disabled:
+        verify_attempts = 0
+        for bucket in (candidates, site_people, job_managers):
+            for person in bucket:
+                email = work_email(person.get("email"), domain)
+                if not email:
+                    continue
+                if email in checks:
+                    person["email_status"] = checks[email]
+                    continue
+                email_host = email.partition("@")[2]
+                if email_host not in email_host_mx_cache:
+                    if _matches_company_email_domain(email_host, domain):
+                        try:
+                            email_host_mx_cache[email_host] = (
+                                check_mx_details(email_host, session=session)[0]
+                                if check_mx is _DEFAULT_CHECK_MX
+                                else check_mx(email_host, session=session)
+                            )
+                        except Exception:
+                            email_host_mx_cache[email_host] = None
+                    else:
+                        email_host_mx_cache[email_host] = None
+                host_mx = email_host_mx_cache[email_host]
+                if host_mx is not True:
+                    continue
+                if (candidate_status(person, email_host, host_mx) != "mx_valid"
+                        or not matches_target(person.get("title"), target_role, departments)):
+                    continue
+                if verify_attempts >= MAX_HUNTER_VERIFICATIONS_PER_DOMAIN:
+                    continue
+                verify_attempts += 1
+                verdict = hunter.verify_email(email)
+                if verdict:
+                    checks[email] = verdict
+                    person["email_status"] = verdict
 
     def _has_direct():
         if (target_role == "hiring_manager" and info.get("all_jobs_have_manager") and mx_valid is True
                 and all(candidate_status(c, domain, mx_valid) in {"verified", "mx_valid"}
-                        for c in info["job_managers"])):
+                        for c in job_managers)):
             return True
-        people = candidates + (site_info.get("people") or [])
+        people = candidates + site_people
         return any(
             matches_target(c.get("title"), target_role, departments)
             and work_email(c.get("email"), domain)
@@ -2517,25 +2878,25 @@ def enrich_company(
             for c in people
         )
 
-    def _provider_attempted(provider):
-        tracker = getattr(provider, "tracker", None)
-        if not tracker:
-            return True
-        return tracker.last_status.get(provider.name) in (None, "ok", "ok_empty", "reserved")
-
     paid_attempted = False
+    attempted_depts = set()
+    attempted_managers = set()
     if paid_allowed and not _has_direct() and apollo and not apollo.disabled:
         try:
             emp, ap_li, ap_cands = apollo.enrich(
-                domain, target_role, departments=search_depts, manager_names=manager_names,
+                domain, target_role, departments=search_depts, manager_names=search_managers,
                 reporting_titles=reporting_titles,
                 lookup_company=employee_count is None or headcount_source == "site_text",
             )
-            if _provider_attempted(apollo):
-                paid_attempted = True
             if _parse_int_count(emp):
                 employee_count = _parse_int_count(emp)
                 headcount_source = "apollo"
+            ap_role = classify_size(employee_count)[1]
+            ok, d_used, m_used = _provider_attempt_details(apollo, ap_role, search_depts, search_managers)
+            if ok:
+                paid_attempted = True
+                attempted_depts.update(d_used)
+                attempted_managers.update(m_used)
             if ap_li and not site_info.get("company_linkedin_url"):
                 site_info["company_linkedin_url"] = ap_li
             candidates.extend(ap_cands)
@@ -2543,25 +2904,31 @@ def enrich_company(
             errors.append(f"apollo:{type(exc).__name__}")
 
     size_bucket, target_role, is_fuzzy = classify_size(employee_count)
-    if paid_allowed and not _has_direct() and hunter and not hunter.disabled:
+    if hunter_snov_allowed and not _has_direct() and hunter and not hunter.disabled:
         try:
             candidates.extend(hunter.enrich(domain, target_role, departments=search_depts))
-            if _provider_attempted(hunter):
+            ok, d_used, m_used = _provider_attempt_details(hunter, target_role, search_depts, ())
+            if ok:
                 paid_attempted = True
+                attempted_depts.update(d_used)
+                attempted_managers.update(m_used)
         except Exception as exc:
             errors.append(f"hunter:{type(exc).__name__}")
 
-    if paid_allowed and not _has_direct() and snov and not snov.disabled:
+    if hunter_snov_allowed and not _has_direct() and snov and not snov.disabled:
         try:
             snov_emp, snov_cands = snov.enrich(
                 domain, target_role, departments=search_depts, reporting_titles=reporting_titles,
             )
-            if _provider_attempted(snov):
-                paid_attempted = True
             if snov_emp and headcount_source in (None, "site_text"):
                 employee_count = int(snov_emp)
                 headcount_source = "snov"
                 size_bucket, target_role, is_fuzzy = classify_size(employee_count)
+            ok, d_used, m_used = _provider_attempt_details(snov, target_role, search_depts, ())
+            if ok:
+                paid_attempted = True
+                attempted_depts.update(d_used)
+                attempted_managers.update(m_used)
             candidates.extend(snov_cands)
         except Exception as exc:
             errors.append(f"snov:{type(exc).__name__}")
@@ -2571,10 +2938,8 @@ def enrich_company(
     for old_person in company_candidates(old):
         if old_person.get("provider") != "jd_founder":
             candidates.append(old_person)
-    for person in candidates:
-        email = _clean_email(person.get("email"))
-        if email in checks:
-            person["email_status"] = checks[email]
+    candidates = _apply_email_checks(candidates, checks)
+    site_info["people"] = _apply_email_checks(site_people, checks)
 
     picked = select_company_contact(
         size_bucket=size_bucket,
@@ -2590,16 +2955,8 @@ def enrich_company(
     if checks:
         picked["notes"] = f"{picked.get('notes') or ''} hunter_checks:{len(checks)}".strip()
     now_iso = now.isoformat()
-    paid_depts = (
-        sorted(prior_paid_depts | set(departments))
-        if paid_attempted
-        else sorted(prior_paid_depts)
-    )
-    paid_mgrs = (
-        sorted(prior_paid_managers | set(manager_names))
-        if paid_attempted
-        else sorted(prior_paid_managers)
-    )
+    paid_depts = sorted(prior_paid_depts | attempted_depts)
+    paid_mgrs = sorted(prior_paid_managers | attempted_managers)
     return {
         "domain": domain,
         "company_name": info["company_name"],
@@ -2636,8 +2993,19 @@ def group_jobs_by_domain(jobs, today=None):
         if not dom:
             skipped_no_domain += 1
             continue
-        parsed = urlparse(str(j.get("company_website") or "").strip())
-        clean_site = f"{parsed.scheme or 'https'}://{parsed.netloc or dom}"
+        raw_site = str(j.get("company_website") or "").strip()
+        parsed = urlparse(raw_site)
+        scheme = parsed.scheme.lower() if parsed.scheme.lower() in {"http", "https"} else "https"
+        raw_host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if (
+            raw_host
+            and _is_same_or_subdomain(raw_host, dom)
+            and is_safe_public_url(f"{scheme}://{raw_host}", resolve_dns=False)
+        ):
+            host_out = raw_host
+        else:
+            host_out = dom
+        clean_site = f"{scheme}://{host_out}"
         g = groups.setdefault(
             dom,
             {
@@ -2728,6 +3096,15 @@ def _cached_coverage(info):
     )
 
 
+def _finalize_job_row(job, jd, company):
+    decision = select_job_contact(job, jd, company)
+    stamp = company.get("updated_at")
+    decision["company_updated_at"] = isoparse(stamp).isoformat() if stamp else None
+    decision["listing_id"] = job.get("id")
+    jd["outreach"] = decision
+    return {k: v for k, v in jd.items() if k not in {"candidates", "restricted", "manager_names", "reporting_titles"}}
+
+
 def _run_enrichment_core(
     jobs,
     raw_descs,
@@ -2745,6 +3122,7 @@ def _run_enrichment_core(
     email_csv_out="",
     summary_out="",
     max_workers=DEFAULT_MAX_WORKERS,
+    runtime_budget_sec=DEFAULT_RUN_BUDGET_SEC,
     db=None,
     tracker=None,
     apollo=None,
@@ -2755,6 +3133,12 @@ def _run_enrichment_core(
 ):
     now = now or datetime.now(timezone.utc)
     today = today or now.date()
+    run_deadline = (
+        time.monotonic() + float(runtime_budget_sec)
+        if runtime_budget_sec and runtime_budget_sec > 0
+        else None
+    )
+    jobs = _dedupe_job_rows(jobs)
     groups, skipped_no_domain = group_jobs_by_domain(jobs, today=today)
     descs_map = _normalize_raw_descs(raw_descs)
     existing_map = _normalize_existing(existing)
@@ -2765,15 +3149,21 @@ def _run_enrichment_core(
         raw = descs_map.get((j.get("source_table"), j.get("job_id")), "")
         dom = company_domain(j.get("company_website")) or None
         extracted = extract_jd_contacts(raw, comp_domain=dom or "")
+        comp_desc = str(j.get("company_description") or "")
+        if "<" in comp_desc and ">" in comp_desc:
+            comp_desc = _html_to_text_and_links(comp_desc)[0]
+        comp_restricted = bool(_RESTRICTED_RE.search(comp_desc))
+        row_data = extracted or {
+            "contact_name": None, "contact_email": None, "contact_linkedin_url": None,
+            "hiring_clue": None, "emails": [], "linkedin_urls": [],
+        }
         jd_rows.append({
             "source_table": j["source_table"],
             "job_id": j["job_id"],
             "domain": dom,
             "updated_at": now.isoformat(),
-            **(extracted or {
-                "contact_name": None, "contact_email": None, "contact_linkedin_url": None,
-                "hiring_clue": None, "emails": [], "linkedin_urls": [],
-            }),
+            **row_data,
+            "restricted": bool(row_data.get("restricted") or comp_restricted),
         })
 
         if dom:
@@ -2787,6 +3177,7 @@ def _run_enrichment_core(
     for dom, info in groups.items():
         _prepare_domain(info, existing_map.get(dom))
 
+    apollo_enabled = bool(apollo and not getattr(apollo, "disabled", False))
     paid_enabled = any(p and not getattr(p, "disabled", False) for p in (apollo, hunter, snov))
     # Step 2: Parallel free checks (MX + site crawl + Wikidata) for new/stale/missing domains.
     todo = [
@@ -2800,6 +3191,7 @@ def _run_enrichment_core(
             only_missing_contacts=only_missing_contacts,
             info=info,
             paid_enabled=paid_enabled,
+            apollo_enabled=apollo_enabled,
         )
     ]
     skipped_fresh = len(groups) - len(todo)
@@ -2808,21 +3200,30 @@ def _run_enrichment_core(
 
     workers = max(1, min(int(max_workers or DEFAULT_MAX_WORKERS), 12))
     free_results = {}
+    budget_stopped = False
+    deferred_domains = 0
     if todo:
         if workers == 1 or len(todo) == 1:
-            for dom, info in todo:
+            for idx, (dom, info) in enumerate(todo):
+                if run_deadline is not None and time.monotonic() >= run_deadline:
+                    budget_stopped = True
+                    deferred_domains = len(todo) - idx
+                    print(f"::warning::Soft runtime budget reached; deferring {deferred_domains} remaining domains")
+                    break
                 free_results[dom] = _fetch_free_signals(
                     dom, info, skip_site_crawl=skip_site_crawl, skip_wikidata=skip_wikidata
                 )
         else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(todo))) as pool:
-                future_map = {
-                    pool.submit(
-                        _fetch_free_signals, dom, info, skip_site_crawl, skip_wikidata
-                    ): dom
-                    for dom, info in todo
-                }
-                for fut in concurrent.futures.as_completed(future_map):
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(todo)))
+            future_map = {
+                pool.submit(
+                    _fetch_free_signals, dom, info, skip_site_crawl, skip_wikidata
+                ): dom
+                for dom, info in todo
+            }
+            try:
+                timeout = max(0.1, run_deadline - time.monotonic()) if run_deadline is not None else None
+                for fut in concurrent.futures.as_completed(future_map, timeout=timeout):
                     dom = future_map[fut]
                     try:
                         free_results[dom] = fut.result()
@@ -2834,14 +3235,32 @@ def _run_enrichment_core(
                             {},
                             [f"free:{type(exc).__name__}"],
                         )
+            except concurrent.futures.TimeoutError:
+                budget_stopped = True
+                for fut in future_map:
+                    fut.cancel()
+                deferred_domains = len(todo) - len(free_results)
+                print(f"::warning::Soft runtime budget reached during free checks; deferring {deferred_domains} domains")
+            finally:
+                pool.shutdown(wait=not budget_stopped, cancel_futures=budget_stopped)
 
-    # Step 3: Sequential paid waterfall (strictly main-thread for CreditTracker safety).
+    # Step 3: Sequential paid waterfall (strictly main-thread for CreditTracker safety)
+    # with incremental per-company job_contacts flushes so a hard timeout never loses work.
+    companies = dict(existing_map)
     results = []
     mail_providers = Counter()
     failed_domains = set()
+    saved_job_keys = set()
+    job_changes = job_errors = 0
     wikidata_hits = 0
     spa_detected = 0
-    for dom, info in todo:
+    ready_todo = [(dom, info) for dom, info in todo if dom in free_results]
+    for idx, (dom, info) in enumerate(ready_todo):
+        if run_deadline is not None and time.monotonic() >= run_deadline:
+            budget_stopped = True
+            deferred_domains = len(todo) - len(results) - len(failed_domains)
+            print(f"::warning::Soft runtime budget reached; deferring {deferred_domains} remaining domains")
+            break
         mx_valid, mail_provider, site_info, wikidata_info, free_errors = free_results[dom]
         if mail_provider:
             mail_providers[mail_provider] += 1
@@ -2867,30 +3286,41 @@ def _run_enrichment_core(
         )
         if not dry_run and db is not None:
             try:
-                row = _save_company(db, row, existing_map.get(dom))
+                saved_row = _save_company(db, row, existing_map.get(dom))
             except Exception as exc:
                 failed_domains.add(dom)
-                row["last_error"] = f"upsert:{type(exc).__name__}"
                 print(f"::error::Failed to save company contact ({type(exc).__name__})")
-        results.append(row)
+                continue
+            companies[dom] = saved_row
+            results.append(saved_row)
+            payloads = [_finalize_job_row(job, jd, saved_row) for job, jd in info["openings"]]
+            if payloads:
+                c, e = _save_jobs(db, payloads)
+                job_changes += c
+                job_errors += e
+                saved_job_keys.update((p["source_table"], p["job_id"]) for p in payloads)
+        else:
+            companies[dom] = row
+            results.append(row)
 
     # A cache hit skips external discovery, never the per-opening decision.
-    companies = {**existing_map, **{r["domain"]: r for r in results}}
+    remaining_payloads = []
     for job, jd in zip(jobs, jd_rows):
         company = companies.get(jd["domain"], {})
-        decision = select_job_contact(job, jd, company)
-        stamp = company.get("updated_at")
-        decision["company_updated_at"] = isoparse(stamp).isoformat() if stamp else None
-        decision["listing_id"] = job.get("id")
-        jd["outreach"] = decision
+        payload = _finalize_job_row(job, jd, company)
         jd.pop("candidates", None)
         jd.pop("restricted", None)
         jd.pop("manager_names", None)
         jd.pop("reporting_titles", None)
+        key = (jd["source_table"], jd["job_id"])
+        if key not in saved_job_keys and jd["domain"] not in failed_domains:
+            remaining_payloads.append(payload)
 
-    job_changes = job_errors = 0
     if not dry_run and db is not None:
-        job_changes, job_errors = _save_jobs(db, [r for r in jd_rows if r["domain"] not in failed_domains])
+        if remaining_payloads:
+            c, e = _save_jobs(db, remaining_payloads)
+            job_changes += c
+            job_errors += e
         if tracker:
             tracker.flush_status()
 
@@ -2951,6 +3381,8 @@ def _run_enrichment_core(
         "company_write_failures": len(failed_domains),
         "job_batch_failures": job_errors,
         "job_rows_changed": job_changes,
+        "budget_stopped": budget_stopped,
+        "deferred_domains": deferred_domains,
         "missing_descriptions": sum(not descs_map.get((j["source_table"], j["job_id"])) for j in jobs),
         "providers_enabled": {
             "apollo": bool(apollo and not apollo.disabled),
@@ -2983,6 +3415,7 @@ def enrich_from_snapshot(
     email_csv_out="",
     summary_out="",
     max_workers=DEFAULT_MAX_WORKERS,
+    runtime_budget_sec=DEFAULT_RUN_BUDGET_SEC,
     use_providers=False,
     apollo=None,
     hunter=None,
@@ -3022,6 +3455,7 @@ def enrich_from_snapshot(
         email_csv_out=email_csv_out,
         summary_out=summary_out,
         max_workers=max_workers,
+        runtime_budget_sec=runtime_budget_sec,
         db=None,
         tracker=tracker,
         apollo=apollo,
@@ -3049,10 +3483,10 @@ def run_pipeline(args, db=None):
         try:
             db.table("company_contacts").select("discovery").range(0, 0).execute()
             db.rpc("save_job_contacts", {"p_rows": []}).execute()
-        except Exception as exc:
+        except Exception:
             raise RuntimeError(
                 "Outreach database preflight failed. Verify service-role access and sql/contact_enrichment.sql."
-            ) from exc
+            ) from None
 
     now = datetime.now(timezone.utc)
     jobs = load_live_jobs(db, days=args.days, today=now.date())

@@ -638,9 +638,11 @@ class ZohoJobSyncTests(unittest.TestCase):
 
         # Verify CLI strips sample_rows by default (no PII in CI logs).
         buf = io.StringIO()
-        with patch.object(zs, "sync_to_zoho", return_value={"dry_run": True, "sample_rows": [{"Email": "secret@x.io"}]}):
+        with patch.dict(zs.os.environ, {}, clear=True), patch.object(
+            zs, "sync_to_zoho", return_value={"dry_run": True, "sample_rows": [{"Email": "secret@x.io"}]}
+        ):
             with redirect_stdout(buf):
-                self.assertEqual(zs.main(["--dry-run"]), 0)
+                self.assertEqual(zs.main(["--mode", "companies", "--dry-run"]), 0)
         self.assertNotIn("secret@x.io", buf.getvalue())
         self.assertNotIn("sample_rows", json.loads(buf.getvalue()))
 
@@ -705,3 +707,426 @@ class ZohoJobSyncTests(unittest.TestCase):
              patch.object(ce, "SnovProvider", side_effect=AssertionError("Snov must stay off")):
             summary = ce.run_pipeline(args, db=db)
         self.assertEqual(summary["providers_enabled"], {"apollo": False, "hunter": False, "snov": False})
+
+
+class ContractAndHardeningTests(unittest.TestCase):
+    def test_zoho_view_select_fields_match_sql_view_columns(self):
+        import re
+        from pathlib import Path
+        import zoho_sync as zs
+
+        sql = Path("sql/contact_enrichment.sql").read_text(encoding="utf-8")
+        match = re.search(
+            r"create\s+or\s+replace\s+view\s+public\.v_job_outreach_contacts\b.*?\bfrom\s+checked\s*;",
+            sql,
+            re.S | re.I,
+        )
+        self.assertIsNotNone(match)
+        view_sql = match.group(0)
+        selects = list(re.finditer(r"\bselect\s+", view_sql, re.I))
+        self.assertTrue(selects)
+        tail = view_sql[selects[-1].end():]
+        select_match = re.match(r"(.*)\bfrom\s+checked\s*;", tail, re.S | re.I)
+        self.assertIsNotNone(select_match)
+        raw_select = select_match.group(1)
+
+        # Split top-level comma expressions respecting parentheses.
+        items, buf, depth = [], [], 0
+        for ch in raw_select:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            if ch == "," and depth == 0:
+                items.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+        if "".join(buf).strip():
+            items.append("".join(buf).strip())
+
+        sql_cols = set()
+        for expr in items:
+            alias = re.search(r"\bas\s+([a-z_][a-z0-9_]*)\s*$", expr, re.I)
+            sql_cols.add(alias.group(1) if alias else expr.strip().split(".")[-1])
+
+        py_cols = {c.strip() for c in zs._VIEW_SELECT_FIELDS.split(",") if c.strip()}
+        self.assertEqual(py_cols, sql_cols)
+
+    def test_enrichment_report_normalize_row_covers_job_fields(self):
+        import enrichment_report as er
+        import outreach_exports as oe
+
+        row = {
+            "source_table": "jobs", "job_id": 1, "job_title": "Engineer",
+            "department": "Engineering", "location": "Remote",
+            "job_url": "https://northgrid.io/1", "published_at": "2026-12-20",
+            "expiry_date": "2027-01-20", "match_status": "matched",
+            "match_evidence": "JD", "review_email": "", "restricted": False,
+            "recipient_restricted": False, "domain": DOMAIN,
+            "company_name": "NorthGrid", "company_website": f"https://{DOMAIN}",
+            "jobs_30d": 1, "employee_count": 50, "headcount_source": "apollo",
+            "size_bucket": "mid_30_300", "target_role": "hiring_manager",
+            "primary_name": "Maya Sen", "primary_title": "Hiring Manager",
+            "primary_email": "maya@northgrid.io", "primary_email_type": "hiring_manager_jd",
+            "primary_email_verified": "verified",
+            "primary_linkedin_url": "https://www.linkedin.com/in/maya",
+            "company_linkedin_url": "https://www.linkedin.com/company/northgrid",
+            "mx_valid": True, "source_provider": "jd_direct", "confidence": "high",
+            "notes": "", "last_error": "", "updated_at": NOW.isoformat(),
+        }
+        norm = er._normalize_row(row)
+        expected = set(oe.JOB_FIELDS) - {"queue"}  # queue assigned by annotate_queue in build_report_html
+        self.assertTrue(expected.issubset(norm.keys()), f"Missing keys: {expected - set(norm.keys())}")
+
+    def test_export_url_formula_and_subdomain_mx_queue_parity(self):
+        import csv
+        import tempfile
+        from pathlib import Path
+        import enrichment_report as er
+        import outreach_exports as oe
+        import zoho_sync as zs
+
+        self.assertEqual(oe.safe_http_url("https://:pass@example.com/"), "")
+        self.assertEqual(oe.safe_http_url("https://user@example.com/"), "")
+        self.assertEqual(oe.safe_http_url("https://example.com/\x00"), "")
+        self.assertEqual(er._safe_http_url("https://:pass@example.com/"), "")
+        self.assertEqual(er._normalize_size("", 0), "unknown")
+        self.assertEqual(er._normalize_size("", -5), "unknown")
+        self.assertEqual(er._normalize_size("", 5_000_001), "unknown")
+        self.assertEqual(er._normalize_size("", 5_000_000), "enterprise_gt300")
+
+        self.assertEqual(oe.spreadsheet_value("\t1+1"), "'\t1+1")
+        self.assertEqual(oe.spreadsheet_value("\r1+1"), "'\r1+1")
+        self.assertEqual(oe.spreadsheet_value("  =1+1"), "'  =1+1")
+
+        with tempfile.TemporaryDirectory() as td:
+            out_csv = Path(td) / "jobs.csv"
+            oe.write_csv([{
+                "job_url": "javascript:alert(1)",
+                "company_website": "https://:secret@acme.io",
+                "primary_linkedin_url": "https://www.linkedin.com/in/alice",
+                "company_linkedin_url": "data:text/html,x",
+                "notes": "\t1+1",
+            }], out_csv, fields=oe.JOB_FIELDS)
+            with out_csv.open(encoding="utf-8", newline="") as f:
+                written = next(csv.DictReader(f))
+            self.assertEqual(written["job_url"], "")
+            self.assertEqual(written["company_website"], "")
+            self.assertEqual(written["primary_linkedin_url"], "https://www.linkedin.com/in/alice")
+            self.assertEqual(written["company_linkedin_url"], "")
+            self.assertEqual(written["notes"], "'\t1+1")
+
+        # Subdomain MX failure applies only when the email host equals row domain.
+        sub_rows = [
+            {
+                "domain": "corporate.target.com", "mx_valid": False,
+                "employee_count": 200, "target_role": "hiring_manager",
+                "match_status": "matched", "primary_email": "alice@target.com",
+                "primary_email_verified": "verified",
+            },
+            {
+                "domain": "corporate.target.com", "mx_valid": False,
+                "employee_count": 200, "target_role": "hiring_manager",
+                "match_status": "matched", "primary_email": "bob@corporate.target.com",
+                "primary_email_verified": "verified",
+            },
+        ]
+        oe.annotate_queue(sub_rows)
+        self.assertEqual([r["queue"] for r in sub_rows], ["verified", "research"])
+
+        # Zoho _prepare_job_rows uses annotate_queue (demotes invalid/freemail/role mismatch).
+        prepared = zs._prepare_job_rows([
+            {
+                "source_table": "jobs", "job_id": 1, "domain": DOMAIN,
+                "employee_count": 80, "target_role": "hiring_manager",
+                "match_status": "job_lead", "review_email": "bad@gmail.com",
+                "email_status": "unknown", "outreach_restricted": False,
+            },
+            {
+                "source_table": "jobs", "job_id": 2, "domain": DOMAIN,
+                "employee_count": 80, "target_role": "hiring_manager",
+                "match_status": "verify_email", "review_email": "x@northgrid.io",
+                "email_status": "invalid", "outreach_restricted": False,
+            },
+            {
+                "source_table": "jobs", "job_id": 3, "domain": DOMAIN,
+                "employee_count": "1,000", "target_role": "hiring_manager",
+                "match_status": "matched", "best_email": "maya@northgrid.io",
+                "email_status": "verified", "outreach_restricted": "true",
+            },
+            {
+                "source_table": "jobs", "job_id": 4, "domain": DOMAIN,
+                "employee_count": 80, "target_role": "hiring_manager",
+                "match_status": "matched", "best_email": "maya@northgrid.io",
+                "email_status": "verified", "outreach_restricted": False,
+            },
+        ], NOW.isoformat())
+        by_key = {r["job_key"]: r["queue"] for r in prepared}
+        self.assertEqual(by_key, {
+            "jobs/1": "Needs research",
+            "jobs/2": "Needs research",
+            "jobs/3": "Restricted",
+            "jobs/4": "Restricted",
+        })
+
+        # Formula neutralization covers domain, job_key, non-numeric ints, and URLs in companies mode.
+        self.assertEqual(zs._sanitize_cell("=1+1", is_int=True), "'=1+1")
+        self.assertEqual(zs._sanitize_cell("1,000", is_int=True), 1000)
+        mapped_job = zs.map_job_to_sheet_row({
+            "job_key": "=1+1", "domain": "+evil.io", "employee_count": "=2+2",
+            "job_url": "https://:pass@northgrid.io/1",
+        })
+        self.assertEqual(mapped_job["Job Key"], "'=1+1")
+        self.assertEqual(mapped_job["Domain"], "'+evil.io")
+        self.assertEqual(mapped_job["Employees"], "'=2+2")
+        self.assertEqual(mapped_job["Job URL"], "")
+        mapped_co = zs.map_contact_to_sheet_row({
+            "domain": "@evil.io",
+            "primary_linkedin_url": "javascript:alert(1)",
+            "company_linkedin_url": "https://www.linkedin.com/company/northgrid",
+        })
+        self.assertEqual(mapped_co["Domain"], "'@evil.io")
+        self.assertEqual(mapped_co["LinkedIn"], "")
+        self.assertEqual(mapped_co["Company LinkedIn"], "https://www.linkedin.com/company/northgrid")
+
+        # Verify directory.js csvCell guards bare tab/CR and uses Object.hasOwn.
+        js_src = Path("outreach_report/directory.js").read_text(encoding="utf-8")
+        self.assertIn(r"/^[\t\r]|^\s*[=+\-@]/", js_src)
+        self.assertIn("Object.hasOwn(", js_src)
+
+    def test_zoho_records_add_no_retry_http200_waf_error_flags_and_redirects(self):
+        import requests
+        from unittest.mock import MagicMock
+        import zoho_sync as zs
+
+        def resp(code=200, payload=None, json_exc=None):
+            r = MagicMock(status_code=code, headers={})
+            if json_exc:
+                r.json.side_effect = json_exc
+            else:
+                r.json.return_value = payload
+            return r
+
+        # 1. worksheet.records.add must NOT retry on ReadTimeout, 502, or 2873.
+        for fail in (
+            requests.ReadTimeout("timed out"),
+            resp(502, {"status": "failure"}),
+            resp(200, {"status": "failure", "error_code": 2873}),
+        ):
+            with self.subTest(fail=repr(fail)):
+                sess = MagicMock()
+                sess.post.side_effect = [
+                    resp(200, {"access_token": "tok", "expires_in": 3600}),
+                    fail,
+                ]
+                client = zs.ZohoSheetClient(
+                    "cid", "csec", "rtok", "wb-secret-99", dc="in",
+                    session=sess, min_interval_sec=0.0, sleep_fn=lambda _s: None,
+                )
+                with self.assertRaises(zs.ZohoAPIError):
+                    client.add_records([{"Job Key": "jobs/1"}])
+                self.assertEqual(sess.post.call_count, 2)  # 1 OAuth + 1 add (no retry)
+                self.assertFalse(sess.post.call_args_list[0].kwargs["allow_redirects"])
+                self.assertFalse(sess.post.call_args_list[1].kwargs["allow_redirects"])
+
+        # 2. HTTP 401 on worksheet.records.add still refreshes once (pre-execution reject).
+        sess_401 = MagicMock()
+        sess_401.post.side_effect = [
+            resp(200, {"access_token": "tok1", "expires_in": 3600}),
+            resp(401, {"error_code": 2401, "error_message": "bad token"}),
+            resp(200, {"access_token": "tok2", "expires_in": 3600}),
+            resp(200, {"status": "success"}),
+        ]
+        c_401 = zs.ZohoSheetClient(
+            "cid", "csec", "rtok", "wb-secret", dc="in",
+            session=sess_401, min_interval_sec=0.0, sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(c_401.add_records([{"Job Key": "jobs/1"}])["status"], "success")
+        self.assertEqual(c_401.token_refreshes, 2)
+
+        # 3. HTTP 200 HTML WAF page / non-success status raises loudly.
+        sess_waf = MagicMock()
+        sess_waf.post.return_value = resp(200, {"access_token": "tok", "expires_in": 3600})
+        sess_waf.get.side_effect = [
+            resp(200, json_exc=ValueError("<html>WAF</html>")),
+            resp(200, {}),
+        ]
+        c_waf = zs.ZohoSheetClient(
+            "cid", "csec", "rtok", "wb-secret", dc="in",
+            session=sess_waf, min_interval_sec=0.0, sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(zs.ZohoAPIError):
+            c_waf.list_worksheets()
+        with self.assertRaises(zs.ZohoAPIError):
+            c_waf.fetch_existing_records("Job Key")
+
+        # 4. Raw error_message & workbook_id scrubbed, blank/not-found recovery preserved.
+        sess_flags = MagicMock()
+        sess_flags.post.return_value = resp(200, {"access_token": "tok", "expires_in": 3600})
+        sess_flags.get.side_effect = [
+            resp(200, {"status": "failure", "error_code": 2999, "error_message": "Worksheet is empty alice@x.io wb-secret"}),
+            resp(200, {"status": "failure", "error_code": 2999, "error_message": "No records alice@x.io wb-secret"}),
+            resp(200, {"status": "failure", "error_code": 2999, "error_message": "Worksheet not found alice@x.io wb-secret"}),
+            resp(302, {"status": "success"}),
+        ]
+        c_flags = zs.ZohoSheetClient(
+            "cid", "csec", "rtok", "wb-secret", dc="in",
+            session=sess_flags, min_interval_sec=0.0, sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(c_flags.fetch_headers(), [])
+        self.assertEqual(c_flags.fetch_existing_records("Job Key"), {})
+        with self.assertRaises(zs.ZohoAPIError) as ctx_nf:
+            c_flags.fetch_headers()
+        self.assertNotIn("alice@x.io", str(ctx_nf.exception))
+        self.assertNotIn("wb-secret", str(ctx_nf.exception))
+        self.assertIn("worksheet_not_found", ctx_nf.exception.error_flags)
+        with self.assertRaises(zs.ZohoAPIError) as ctx_302:
+            c_flags.list_worksheets()
+        self.assertEqual(ctx_302.exception.status_code, 302)
+        self.assertNotIn("wb-secret", c_flags._scrub("oops wb-secret"))
+
+        # 5. create_worksheet tolerates already-exists after retry commit.
+        sess_cw = MagicMock()
+        sess_cw.post.side_effect = [
+            resp(200, {"access_token": "tok", "expires_in": 3600}),
+            requests.ReadTimeout("timeout after commit"),
+            resp(200, {"status": "failure", "error_code": 2881, "error_message": "Worksheet already exists"}),
+        ]
+        sess_cw.get.return_value = resp(
+            200, {"status": "success", "worksheet_names": [{"worksheet_name": "job outreach"}]}
+        )
+        c_cw = zs.ZohoSheetClient(
+            "cid", "csec", "rtok", "wb-secret", dc="in",
+            session=sess_cw, min_interval_sec=0.0, sleep_fn=lambda _s: None,
+        )
+        cw_res = c_cw.create_worksheet("Job Outreach")
+        self.assertTrue(cw_res["already_exists"])
+        self.assertEqual(cw_res["worksheet_name"], "job outreach")
+
+    def test_zoho_timestamps_empty_view_tab_collision_compare_and_mark_synced(self):
+        import io
+        import json
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
+        import scraper_utils as su
+        import zoho_sync as zs
+
+        # 1. Python 3.10-safe Postgres timestamps.
+        dt = zs._parse_ts("2026-12-28 14:58:54.49157+00")
+        self.assertIsNotNone(dt)
+        self.assertEqual((dt.year, dt.month, dt.day, dt.microsecond), (2026, 12, 28, 491570))
+        self.assertIsNotNone(zs._parse_ts("2026-12-28T14:58:54.123456789-05"))
+        self.assertIsNotNone(zs._parse_ts("2026-12-28T14:58+0530"))
+        self.assertFalse(zs.needs_zoho_sync({
+            "synced_to_zoho_at": "2026-12-28 14:58:54.49157+00",
+            "updated_at": "2026-12-28 14:58:54.49157+00",
+        }))
+        self.assertTrue(zs.needs_zoho_sync({
+            "synced_to_zoho_at": "2026-12-28 14:58:54.49157+00",
+            "updated_at": "2026-12-28 15:00:00.1+00",
+        }))
+
+        # 2. verify_headers never leaks actual Row 1 cell contents.
+        hdr_client = MagicMock()
+        hdr_client.fetch_headers.return_value = ["alice@secret.io"] * len(zs.JOB_SHEET_COLUMNS)
+        with self.assertRaises(zs.ZohoAPIError) as ctx_hdr:
+            zs.verify_headers(hdr_client, columns=zs.JOB_SHEET_COLUMNS)
+        self.assertIn("col 1", str(ctx_hdr.exception))
+        self.assertNotIn("alice@secret.io", str(ctx_hdr.exception))
+
+        # 3. Case-insensitive tab-collision guards in verify, sync_jobs, and sync_to_zoho.
+        collision_env = {"ZOHO_WORKSHEET_NAME": "Contacts", "ZOHO_JOBS_WORKSHEET_NAME": "contacts"}
+        with self.assertRaises(ValueError):
+            zs.verify_zoho_setup(client=MagicMock(), env=collision_env, target="jobs")
+        with self.assertRaises(ValueError):
+            zs.sync_jobs_to_zoho(db=MagicMock(), client=MagicMock(), env=collision_env)
+        with self.assertRaises(ValueError):
+            zs.sync_to_zoho(db=MagicMock(), client=MagicMock(), env=collision_env)
+
+        # 4. Empty view refuses mass-close and neutralizes Job Key on normal close.
+        db_empty = MagicMock()
+        db_empty.table.return_value.select.return_value.order.return_value.order.return_value.range.return_value.execute.return_value.data = []
+        client_empty = MagicMock(token_refreshes=1)
+        client_empty.list_worksheets.return_value = ["Contacts", "job outreach"]
+        client_empty.fetch_headers.return_value = [label for label, _ in zs.JOB_SHEET_COLUMNS]
+        client_empty.fetch_existing_records.return_value = {
+            "jobs/1": {"Job Key": "jobs/1", "Live": "Yes", "row_index": 2}
+        }
+        empty_summary = zs.sync_jobs_to_zoho(db=db_empty, client=client_empty, env={"ZOHO_DC": "in"})
+        self.assertTrue(empty_summary["mass_close_blocked"])
+        self.assertEqual(empty_summary["rows_marked_closed"], 0)
+        self.assertIn("mass_close_blocked:empty_live_view", empty_summary["errors"])
+        client_empty.update_records.assert_not_called()
+
+        # Non-empty view closes formula-like Job Key safely.
+        db_one = MagicMock()
+        db_one.table.return_value.select.return_value.order.return_value.order.return_value.range.return_value.execute.return_value.data = [
+            {"source_table": "jobs", "job_id": 2, "domain": DOMAIN, "employee_count": 50,
+             "target_role": "hiring_manager", "match_status": "missing_contact"}
+        ]
+        client_one = MagicMock(token_refreshes=1)
+        client_one.list_worksheets.return_value = ["Contacts", "Job Outreach"]
+        client_one.fetch_headers.return_value = [label for label, _ in zs.JOB_SHEET_COLUMNS]
+        client_one.fetch_existing_records.return_value = {
+            "=evil/1": {"Job Key": "=evil/1", "Live": "Yes", "row_index": 3}
+        }
+        closed_sum = zs.sync_jobs_to_zoho(db=db_one, client=client_one, env={"ZOHO_DC": "in"})
+        self.assertFalse(closed_sum["mass_close_blocked"])
+        self.assertEqual(client_one.update_records.call_args.args[0][0]["Job Key"], "'=evil/1")
+
+        # 5. _norm_compare / _job_row_changed avoid phantom re-updates.
+        self.assertEqual(zs._norm_compare("1,000", is_int=True), "1000")
+        self.assertEqual(zs._norm_compare("a\r\nb"), zs._norm_compare("a\nb"))
+        mapped = {label: "" for label, _ in zs.JOB_SHEET_COLUMNS}
+        mapped.update({"Employees": 1000, "Job Title": "Lead\nSolar", "Published At": "2026-12-20"})
+        existing_same = {**mapped, "Employees": "1,000", "Job Title": "Lead\r\nSolar", "Published At": "20-Dec-2026"}
+        self.assertFalse(zs._job_row_changed(mapped, existing_same))
+        self.assertFalse(zs._job_row_changed(mapped, {**existing_same, "Published At": "12/20/2026"}))
+        self.assertTrue(zs._job_row_changed(mapped, {**existing_same, "Published At": "2026-12-21"}))
+
+        # 6. _mark_synced adds .lte concurrency guard and counts resp.data length.
+        mark_db = MagicMock()
+        query = mark_db.table.return_value.update.return_value.in_.return_value
+        query.lte.return_value.execute.return_value.data = [{"domain": "a.io"}]
+        count = zs._mark_synced(mark_db, ["a.io", "b.io"], "2026-12-29T12:00:00+00:00", "2026-12-29T11:59:00+00:00")
+        self.assertEqual(count, 1)
+        query.lte.assert_called_once_with("updated_at", "2026-12-29T11:59:00+00:00")
+
+        # 7. CLI defaults --mode to jobs and writes --summary-out cleanly.
+        self.assertEqual(zs.parse_args([]).mode, "jobs")
+        with tempfile.TemporaryDirectory() as td:
+            summary_file = Path(td) / "out" / "zoho_summary.json"
+            buf = io.StringIO()
+            with patch.dict(os.environ, {}, clear=True), redirect_stdout(buf):
+                rc = zs.main(["--summary-out", str(summary_file)])
+            self.assertEqual(rc, 0)
+            written = json.loads(summary_file.read_text(encoding="utf-8"))
+            self.assertEqual(written["target"], "jobs")
+            self.assertTrue(written["skipped"])
+
+            # Failure path also writes --summary-out.
+            err_file = Path(td) / "err.json"
+            with patch.object(zs, "sync_jobs_to_zoho", side_effect=zs.ZohoAPIError("boom")), redirect_stdout(io.StringIO()):
+                rc_err = zs.main(["--summary-out", str(err_file)])
+            self.assertEqual(rc_err, 1)
+            self.assertIn("ZohoAPIError", json.loads(err_file.read_text(encoding="utf-8"))["error"])
+
+        # 8. create_supabase_from_env prefers SUPABASE_SERVICE_ROLE_KEY over SUPABASE_KEY.
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "svc-key",
+            "SUPABASE_KEY": "anon-key",
+        }, clear=True), patch("supabase.create_client") as mock_create:
+            su.create_supabase_from_env()
+            mock_create.assert_called_once_with("https://example.supabase.co", "svc-key")
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "   ",
+            "SUPABASE_KEY": "fallback-key",
+        }, clear=True), patch("supabase.create_client") as mock_create:
+            su.create_supabase_from_env()
+            mock_create.assert_called_once_with("https://example.supabase.co", "fallback-key")

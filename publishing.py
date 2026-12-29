@@ -251,13 +251,18 @@ def canonical_job_url(url):
 
 
 def company_domain(url):
-    if not url or not str(url).strip().startswith(("http://", "https://")):
+    if not url:
+        return ""
+    raw = str(url).strip()
+    if not raw or "\\" in raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return ""
+    if not raw.lower().startswith(("http://", "https://")):
         return ""
     try:
-        host = (urlparse(str(url).strip()).hostname or "").lower().removeprefix("www.")
+        host = (urlparse(raw).hostname or "").lower().rstrip(".").removeprefix("www.")
     except Exception:
         return ""
-    if not host or "." not in host:
+    if not host or "." not in host or host.startswith(".") or ".." in host:
         return ""
     if any(host == s or host.endswith("." + s) for s in _NON_COMPANY_HOST_SUFFIXES):
         return ""

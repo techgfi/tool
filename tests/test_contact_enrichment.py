@@ -67,6 +67,9 @@ class _FakeSupabaseTable:
     def gte(self, *_args, **_kwargs):
         return self
 
+    def lte(self, *_args, **_kwargs):
+        return self
+
     def in_(self, col, vals):
         self._in_filters[col] = list(vals)
         return self
@@ -108,7 +111,7 @@ class _FakeSupabaseTable:
         if self._op == "update" and self.name == "company_contacts":
             domains = self._in_filters.get("domain", [])
             self.store.updated_domains.append((list(domains), dict(self._payload or {})))
-            resp.data = []
+            resp.data = [{"domain": d} for d in domains]
             return resp
         resp.data = []
         return resp
@@ -1052,7 +1055,7 @@ class TestZohoSync(unittest.TestCase):
                 w.writerow({"domain": "a.io", "company_name": "Acme", "jobs_30d": "2"})
             buf = io.StringIO()
             with patch.dict(os.environ, {}, clear=True), redirect_stdout(buf):
-                rc = zs.main(["--dry-run", "--csv-in", csv_path])
+                rc = zs.main(["--dry-run", "--mode", "companies", "--csv-in", csv_path])
             self.assertEqual(rc, 0)
             out = json.loads(buf.getvalue())
             self.assertTrue(out["dry_run"])
@@ -1663,6 +1666,616 @@ class TestEnrichmentReport(unittest.TestCase):
         self.assertIn("Zoho", sum_doc)
         self.assertIn("Proofpoint", sum_doc)
         self.assertIn("Wikidata", sum_doc)
+
+
+class TestEnrichmentHardening(unittest.TestCase):
+    def test_ssrf_blocks_nat64_control_chars_and_pins_real_crawl_session(self):
+        import requests
+
+        for url in (
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+            "http://[64:ff9b:1::10.0.0.1]/internal",
+            "http://example.com\x00.evil/",
+            "https://example.com/\r\nX-Injected:1",
+            "https://example.com/\x7f",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(ce.is_safe_public_url(url, resolve_dns=False))
+
+        real_sess = requests.Session()
+        try:
+            ce._configure_crawl_session(real_sess)
+            self.assertFalse(real_sess.trust_env)
+            http_adapter = real_sess.adapters["http://"]
+            https_adapter = real_sess.adapters["https://"]
+            self.assertIsInstance(http_adapter, ce._PinnedPublicIPAdapter)
+            self.assertIsInstance(https_adapter, ce._PinnedPublicIPAdapter)
+            self.assertIs(
+                http_adapter.poolmanager.connection_from_url("http://public.example").ConnectionCls,
+                ce._PinnedHTTPConnection,
+            )
+            self.assertIs(
+                https_adapter.poolmanager.connection_from_url("https://public.example").ConnectionCls,
+                ce._PinnedHTTPSConnection,
+            )
+        finally:
+            real_sess.close()
+
+        conn = ce._PinnedHTTPConnection("public.example", 80)
+        with patch.object(
+            ce.socket,
+            "getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+        ), patch.object(ce.urllib3_connection, "create_connection", return_value=MagicMock()) as dial:
+            conn._new_conn()
+        self.assertEqual(dial.call_args.args[0], ("93.184.216.34", 80))
+
+        conn_priv = ce._PinnedHTTPConnection("rebind.example", 80)
+        with patch.object(
+            ce.socket,
+            "getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))],
+        ), patch.object(ce.urllib3_connection, "create_connection") as dial:
+            with self.assertRaises(ce.NewConnectionError):
+                conn_priv._new_conn()
+        dial.assert_not_called()
+
+        self.assertEqual(
+            ce._resolve_public_ips("[2606:2800:220:1:248:1893:25c8:1946]"),
+            ["2606:2800:220:1:248:1893:25c8:1946"],
+        )
+        self.assertEqual(ce._resolve_public_ips("[64:ff9b::169.254.169.254]"), [])
+
+        groups, _ = ce.group_jobs_by_domain(
+            [{
+                "source_table": "jobs",
+                "job_id": 1,
+                "company_name": "Acme",
+                "company_website": "https://user:pass@www.acme.io:8443/careers?ref=1",
+                "published_at": "2026-12-20",
+            }],
+            today=datetime(2026, 12, 29).date(),
+        )
+        self.assertEqual(groups["acme.io"]["company_website"], "https://www.acme.io")
+
+    def test_smoke_test_provider_auth_redirects_and_preflight_suppression(self):
+        sess = MagicMock()
+        sess.get.side_effect = [
+            _fake_resp(200, {"is_logged_in": True}),
+            _fake_resp(200, {"data": {"requests": {"searches": {"available": 42}}}}),
+        ]
+        sess.post.return_value = _fake_resp(200, {"access_token": "tok"})
+        with patch.dict(
+            os.environ,
+            {
+                "APOLLO_API_KEY": "ak",
+                "HUNTER_API_KEY": "hk",
+                "SNOV_CLIENT_ID": "sid",
+                "SNOV_CLIENT_SECRET": "ssec",
+            },
+        ), redirect_stdout(io.StringIO()):
+            summary = ce.run_smoke_test(session=sess)
+        self.assertTrue(summary["ok"])
+        self.assertNotIn("searches_available", summary["providers"]["hunter"])
+        self.assertEqual(sess.get.call_args_list[0].kwargs["allow_redirects"], False)
+        self.assertEqual(sess.get.call_args_list[1].kwargs["allow_redirects"], False)
+        self.assertEqual(sess.get.call_args_list[1].kwargs["headers"], {"X-API-KEY": "hk"})
+        self.assertNotIn("params", sess.get.call_args_list[1].kwargs)
+        self.assertEqual(sess.post.call_args_list[0].kwargs["allow_redirects"], False)
+
+        tracker = ce.CreditTracker(dry_run=True, limits={"apollo": 5, "snov": 5})
+        ap_sess = MagicMock()
+        ap_sess.get.return_value = _fake_resp(302, {})
+        self.assertFalse(ce.ApolloProvider("ak", tracker, session=ap_sess).check_health())
+        self.assertEqual(ap_sess.get.call_args.kwargs["allow_redirects"], False)
+
+        sn_sess = MagicMock()
+        sn_sess.post.return_value = _fake_resp(302, {})
+        self.assertIsNone(ce.SnovProvider("sid", "ssec", tracker, session=sn_sess)._get_token())
+        self.assertEqual(sn_sess.post.call_args.kwargs["allow_redirects"], False)
+
+        bad_db = MagicMock()
+        bad_db.table.return_value.select.return_value.range.return_value.execute.side_effect = RuntimeError("secret_detail")
+        with self.assertRaises(RuntimeError) as ctx:
+            ce.run_pipeline(ce.parse_args([]), db=bad_db)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertNotIn("secret_detail", str(ctx.exception))
+
+    def test_redos_linkedin_slug_and_jd_attribution_fixes(self):
+        import time
+
+        evil = "a@b" + "   DOT   c" * 100 + "!"
+        t0 = time.monotonic()
+        self.assertEqual(ce._deobfuscate_line(evil), evil)
+        self.assertLess(time.monotonic() - t0, 0.2)
+
+        long_line = "contact alice@acme.io " + ("x" * 5000)
+        self.assertEqual(ce._deobfuscate_line(long_line), long_line)
+
+        self.assertEqual(ce._clean_linkedin('https://www.linkedin.com/in/foo"><script>'), "")
+        self.assertEqual(ce._clean_linkedin("https://www.linkedin.com/in/" + ("a" * 129)), "")
+        self.assertEqual(
+            ce._clean_linkedin("https://www.linkedin.com/in/maya-sen_1"),
+            "https://www.linkedin.com/in/maya-sen_1",
+        )
+
+        # False positives rejected.
+        for text in (
+            "Questions: alice@northgrid.io (note: hiring manager is busy)",
+            "Questions: alice@northgrid.io (hiring manager is busy)",
+            "Questions: alice@northgrid.io (hiring manager is busy",
+            "Alice Sen <alice@northgrid.io>, reports to VP Engineering",
+            "Reports to: CEO\nAlice Sen\nalice@northgrid.io",
+            "Reports to: Engineering Manager\nAlice Sen\nalice@northgrid.io",
+        ):
+            with self.subTest(text=text):
+                res = ce.extract_jd_contacts(text, comp_domain="northgrid.io")
+                self.assertIsNotNone(res)
+                self.assertNotIn(res["candidates"][0]["title"], {"Hiring Manager", "Reporting Manager"})
+
+        # Valid trailing role labels preserved.
+        for text in (
+            "alice@northgrid.io, Hiring Manager",
+            "alice@northgrid.io (Hiring Manager)",
+        ):
+            with self.subTest(valid=text):
+                res = ce.extract_jd_contacts(text, comp_domain="northgrid.io")
+                self.assertEqual(res["candidates"][0]["title"], "Hiring Manager")
+
+        # Token-level _contact_name matching prevents "Al Smith" matching "alex.jones".
+        import contact_matching as cm
+
+        self.assertIsNone(
+            cm._contact_name("Contact Al Smith or Bob Jones", "alex.jones@northgrid.io")
+        )
+        self.assertEqual(
+            cm._contact_name("Contact Al Smith or Alex Jones", "alex.jones@northgrid.io"),
+            "Alex Jones",
+        )
+
+        # HTML block separation prevents header/footer/dt/dd boilerplate bleeding.
+        html = "<dl><dt>Privacy notice</dt><dd>Contact Maya Sen, maya@northgrid.io</dd></dl>"
+        res_html = ce.extract_jd_contacts(html, comp_domain="northgrid.io")
+        self.assertEqual(res_html["contact_email"], "maya@northgrid.io")
+
+        # Restriction phrase in company_description marks job restricted.
+        _, jd_rows, _ = ce.enrich_from_snapshot(
+            [{
+                "source_table": "jobs",
+                "job_id": 1,
+                "company_name": "NorthGrid",
+                "company_website": "https://northgrid.io",
+                "company_description": "No recruitment agencies please.",
+                "published_at": "2026-12-20",
+                "is_synced": True,
+            }],
+            raw_descs={},
+            existing=[{"domain": "northgrid.io", "employee_count": 50, "enriched_at": "2026-12-29T00:00:00Z"}],
+            skip_site_crawl=True,
+            skip_wikidata=True,
+            now=datetime(2026, 12, 29, tzinfo=timezone.utc),
+        )
+        self.assertTrue(jd_rows[0]["outreach"]["restricted"])
+
+    def test_discovery_state_machine_partial_failure_and_cached_checks(self):
+        now = datetime(2026, 12, 29, tzinfo=timezone.utc)
+        # Department added during --skip-paid (in departments, not paid_departments) stays eligible.
+        existing = {
+            "domain": "northgrid.io",
+            "company_name": "NorthGrid",
+            "employee_count": 80,
+            "enriched_at": now.isoformat(),
+            "mx_valid": True,
+            "discovery": {
+                "version": 3,
+                "departments": ["Engineering", "Sales"],
+                "paid_departments": ["Engineering"],
+                "manager_names": [],
+                "paid_manager_names": [],
+                "paid_attempted_at": now.isoformat(),
+                "checks": {},
+            },
+        }
+        info_uncovered = {
+            "departments": {"Engineering", "Sales"},
+            "search_departments": ["Engineering", "Sales"],
+            "manager_names": [],
+            "openings": [({"department": "Sales"}, {"domain": "northgrid.io", "candidates": []})],
+            "existing": existing,
+        }
+        self.assertTrue(ce._should_process_domain(existing, 90, now, info=info_uncovered, paid_enabled=True))
+        self.assertFalse(ce._should_process_domain(existing, 90, now, info=info_uncovered, paid_enabled=False))
+
+        # Apollo HTTP 500 + Hunter ok_empty: records only Hunter's search_depts, NOT manager_names.
+        tracker = ce.CreditTracker(dry_run=True, limits={"apollo": 10, "hunter": 10})
+        ap_sess = MagicMock()
+        ap_sess.get.return_value = _fake_resp(200, {"is_logged_in": True})
+        ap_sess.post.return_value = _fake_resp(500, {"error": "boom"})
+        apollo = ce.ApolloProvider("ak", tracker, session=ap_sess)
+
+        hu_sess = MagicMock()
+        hu_sess.get.return_value = _fake_resp(200, {"data": {"emails": []}})
+        hunter = ce.HunterProvider("hk", tracker, session=hu_sess)
+
+        row = ce.enrich_company(
+            "northgrid.io",
+            {
+                "company_name": "NorthGrid",
+                "company_website": "https://northgrid.io",
+                "source_table": "jobs",
+                "jobs_30d": 1,
+                "departments": {"Engineering", "Sales"},
+                "search_departments": ["Sales"],
+                "manager_names": ["Alice One", "Bob Two", "Cara Three"],
+                "existing": existing,
+            },
+            apollo=apollo,
+            hunter=hunter,
+            snov=None,
+            precomputed_mx=(True, "Google Workspace"),
+            precomputed_site={"employee_count": 80, "headcount_source": "jsonld"},
+            precomputed_wikidata={},
+            refresh_days=90,
+            now=now,
+        )
+        self.assertEqual(row["discovery"]["paid_departments"], ["Engineering", "Sales"])
+        self.assertEqual(row["discovery"]["paid_manager_names"], [])
+
+        # Apollo manager_names[:2] cap records only the 2 attempted names, not Cara Three or search_depts.
+        tracker2 = ce.CreditTracker(dry_run=True, limits={"apollo": 10})
+        ap_sess2 = MagicMock()
+        ap_sess2.get.return_value = _fake_resp(200, {"is_logged_in": True})
+        ap_sess2.post.side_effect = [
+            _fake_resp(200, {"match_confidence": "low", "person": {}}),
+            _fake_resp(200, {"match_confidence": "low", "person": {}}),
+        ]
+        apollo2 = ce.ApolloProvider("ak", tracker2, session=ap_sess2)
+        row2 = ce.enrich_company(
+            "northgrid.io",
+            {
+                "company_name": "NorthGrid",
+                "company_website": "https://northgrid.io",
+                "source_table": "jobs",
+                "jobs_30d": 1,
+                "departments": {"Engineering"},
+                "search_departments": ["Engineering"],
+                "manager_names": ["Alice One", "Bob Two", "Cara Three"],
+                "existing": {},
+            },
+            apollo=apollo2,
+            hunter=None,
+            snov=None,
+            precomputed_mx=(True, None),
+            precomputed_site={"employee_count": 80, "headcount_source": "jsonld"},
+            precomputed_wikidata={},
+            refresh_days=90,
+            now=now,
+        )
+        self.assertEqual(row2["discovery"]["paid_manager_names"], ["Alice One", "Bob Two"])
+        self.assertEqual(row2["discovery"]["paid_departments"], [])
+
+        # New manager_names only (search_depts == []) during cooldown skips Hunter and Snov.
+        ap_sess3 = MagicMock()
+        ap_sess3.get.return_value = _fake_resp(200, {"is_logged_in": True})
+        ap_sess3.post.return_value = _fake_resp(200, {"match_confidence": "low", "person": {}})
+        apollo3 = ce.ApolloProvider("ak", ce.CreditTracker(dry_run=True, limits={"apollo": 5}), session=ap_sess3)
+        hu_mock = MagicMock(disabled=False)
+        sn_mock = MagicMock(disabled=False)
+        ce.enrich_company(
+            "northgrid.io",
+            {
+                "company_name": "NorthGrid",
+                "company_website": "https://northgrid.io",
+                "source_table": "jobs",
+                "jobs_30d": 1,
+                "departments": {"Engineering"},
+                "search_departments": ["Engineering"],
+                "manager_names": ["New Manager"],
+                "existing": existing,
+            },
+            apollo=apollo3,
+            hunter=hu_mock,
+            snov=sn_mock,
+            precomputed_mx=(True, None),
+            precomputed_site={"employee_count": 80, "headcount_source": "jsonld"},
+            precomputed_wikidata={},
+            refresh_days=90,
+            now=now,
+        )
+        hu_mock.enrich.assert_not_called()
+        sn_mock.enrich.assert_not_called()
+
+        # Cached invalid verdict applies to site_info["people"] even with Hunter disabled / mx_valid=False.
+        old_invalid = {
+            **existing,
+            "mx_valid": False,
+            "discovery": {**existing["discovery"], "checks": {"maya@northgrid.io": "invalid"}},
+        }
+        row_cached = ce.enrich_company(
+            "northgrid.io",
+            {
+                "company_name": "NorthGrid",
+                "company_website": "https://northgrid.io",
+                "source_table": "jobs",
+                "jobs_30d": 1,
+                "departments": set(),
+                "existing": old_invalid,
+            },
+            apollo=None,
+            hunter=None,
+            snov=None,
+            precomputed_mx=(True, None),
+            precomputed_site={
+                "employee_count": 12,
+                "headcount_source": "jsonld",
+                "people": [{"name": "Maya Sen", "title": "Founder", "email": "maya@northgrid.io", "provider": "site_crawl"}],
+            },
+            precomputed_wikidata={},
+            refresh_days=90,
+            now=now,
+        )
+        self.assertIsNone(row_cached["primary_email"])
+
+        # <30 startup with paid_attempted_at set & paid_departments=[] is skipped during cooldown.
+        startup_existing = {
+            **existing,
+            "employee_count": 12,
+            "discovery": {
+                "version": 3,
+                "departments": ["Engineering"],
+                "paid_departments": [],
+                "manager_names": ["Alice One"],
+                "paid_manager_names": [],
+                "paid_attempted_at": now.isoformat(),
+                "checks": {},
+            },
+        }
+        startup_info = {
+            "departments": {"Engineering"},
+            "search_departments": ["Engineering"],
+            "manager_names": ["Alice One"],
+            "openings": [({"department": "Engineering"}, {"domain": "northgrid.io", "candidates": []})],
+            "existing": startup_existing,
+        }
+        self.assertFalse(
+            ce._should_process_domain(startup_existing, 90, now, info=startup_info, paid_enabled=True, apollo_enabled=True)
+        )
+        ap_startup = MagicMock(disabled=False)
+        hu_startup = MagicMock(disabled=False)
+        sn_startup = MagicMock(disabled=False)
+        ce.enrich_company(
+            "northgrid.io",
+            {
+                "company_name": "NorthGrid",
+                "company_website": "https://northgrid.io",
+                "source_table": "jobs",
+                "jobs_30d": 1,
+                "departments": {"Engineering"},
+                "search_departments": ["Engineering"],
+                "manager_names": ["Alice One"],
+                "existing": startup_existing,
+            },
+            apollo=ap_startup,
+            hunter=hu_startup,
+            snov=sn_startup,
+            precomputed_mx=(True, None),
+            precomputed_site={"employee_count": 12, "headcount_source": "jsonld"},
+            precomputed_wikidata={},
+            refresh_days=90,
+            now=now,
+        )
+        ap_startup.enrich.assert_not_called()
+        hu_startup.enrich.assert_not_called()
+        sn_startup.enrich.assert_not_called()
+
+        # Hunter/Snov-only (apollo_enabled=False) with new manager_name only is skipped during cooldown.
+        hm_mgr_info = {
+            "departments": {"Engineering"},
+            "search_departments": ["Engineering"],
+            "manager_names": ["New Manager"],
+            "openings": [({"department": "Engineering"}, {"domain": "northgrid.io", "candidates": []})],
+            "existing": existing,
+        }
+        hm_existing_done = {
+            **existing,
+            "discovery": {**existing["discovery"], "paid_departments": ["Engineering", "Sales"]},
+        }
+        self.assertFalse(
+            ce._should_process_domain(
+                hm_existing_done, 90, now, info=hm_mgr_info, paid_enabled=True, apollo_enabled=False
+            )
+        )
+        self.assertTrue(
+            ce._should_process_domain(
+                hm_existing_done, 90, now, info=hm_mgr_info, paid_enabled=True, apollo_enabled=True
+            )
+        )
+
+    def test_headcount_precedence_subdomain_mx_verify_and_verify_cap(self):
+        self.assertIsNone(ce.extract_headcount_from_text("Join our marketing team of 5 people."))
+        self.assertIsNone(ce.extract_headcount_from_text("We work with partners with 15 employees."))
+
+        # Prior wikidata/snov preserved against site_text; wikidata overrides job_description.
+        for src in ("wikidata", "snov"):
+            with self.subTest(src=src):
+                row = ce.enrich_company(
+                    "big.io",
+                    {
+                        "company_name": "Big",
+                        "company_website": "https://big.io",
+                        "source_table": "jobs",
+                        "jobs_30d": 1,
+                        "departments": set(),
+                        "existing": {"employee_count": 2000, "headcount_source": src},
+                    },
+                    None, None, None,
+                    precomputed_mx=(True, None),
+                    precomputed_site={"employee_count": 5, "headcount_source": "site_text"},
+                    precomputed_wikidata={},
+                )
+                self.assertEqual((row["employee_count"], row["headcount_source"]), (2000, src))
+
+        row_wd = ce.enrich_company(
+            "wd.io",
+            {
+                "company_name": "WD",
+                "company_website": "https://wd.io",
+                "source_table": "jobs",
+                "jobs_30d": 1,
+                "departments": set(),
+                "job_description": {8},
+            },
+            None, None, None,
+            precomputed_mx=(True, None),
+            precomputed_site={},
+            precomputed_wikidata={"qid": "Q1", "employee_count": 5000},
+        )
+        self.assertEqual((row_wd["employee_count"], row_wd["headcount_source"]), (5000, "wikidata"))
+
+        # Subdomain MX False still verifies allowed parent-domain email via parent MX check, capped at 3.
+        hunter = MagicMock(disabled=False)
+        hunter.name = "hunter"
+        hunter.verify_email.return_value = "valid"
+        hunter.enrich.return_value = []
+        people = [
+            {"name": f"Founder {i}", "title": "Founder", "email": f"f{i}@target.com", "provider": "site_crawl"}
+            for i in range(5)
+        ]
+        with patch.object(ce, "check_mx_details", return_value=(True, "Microsoft 365", [])) as mx_mock:
+            row_sub = ce.enrich_company(
+                "corporate.target.com",
+                {
+                    "company_name": "Target",
+                    "company_website": "https://corporate.target.com",
+                    "source_table": "jobs",
+                    "jobs_30d": 1,
+                    "departments": set(),
+                },
+                None, hunter, None,
+                precomputed_mx=(False, None),
+                precomputed_site={"employee_count": 10, "headcount_source": "jsonld", "people": people},
+                precomputed_wikidata={},
+            )
+        mx_mock.assert_called_once_with("target.com", session=None)
+        self.assertEqual(hunter.verify_email.call_count, 3)
+        self.assertFalse(row_sub["mx_valid"])
+
+    def test_save_jobs_dedupe_bool_receipt_incremental_flush_and_company_failure(self):
+        # Boolean True must NOT be accepted as int receipt 1.
+        db_bool = MagicMock()
+        db_bool.rpc.return_value.execute.return_value.data = True
+        changed, errors = ce._save_jobs(
+            db_bool,
+            [{"source_table": "jobs", "job_id": 1}, {"source_table": "jobs", "job_id": 1}],
+        )
+        self.assertEqual((changed, errors), (0, 1))
+        sent_batch = db_bool.rpc.call_args.args[1]["p_rows"]
+        self.assertEqual(len(sent_batch), 1)
+
+        # Incremental flush saves healthy company's jobs even when another company's upsert fails.
+        saved_batches = []
+
+        def _fake_save_company(_db, row, _existing):
+            if row["domain"] == "fail.io":
+                raise RuntimeError("conflict")
+            return {**row, "updated_at": "2026-12-29T12:00:00+00:00"}
+
+        def _fake_save_jobs(_db, rows):
+            saved_batches.append([(r["source_table"], r["job_id"], r["domain"]) for r in rows])
+            return len(rows), 0
+
+        jobs = [
+            {
+                "source_table": "jobs", "job_id": 1, "company_name": "Good",
+                "company_website": "https://good.io", "published_at": "2026-12-20", "is_synced": True,
+            },
+            {
+                "source_table": "jobs", "job_id": 2, "company_name": "Fail",
+                "company_website": "https://fail.io", "published_at": "2026-12-20", "is_synced": True,
+            },
+        ]
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])), \
+             patch.object(ce, "_save_company", side_effect=_fake_save_company), \
+             patch.object(ce, "_save_jobs", side_effect=_fake_save_jobs):
+            results, _, summary = ce._run_enrichment_core(
+                jobs,
+                {},
+                {},
+                dry_run=False,
+                skip_site_crawl=True,
+                skip_wikidata=True,
+                max_workers=1,
+                db=MagicMock(),
+                now=datetime(2026, 12, 29, 12, tzinfo=timezone.utc),
+            )
+        self.assertEqual([r["domain"] for r in results], ["good.io"])
+        self.assertEqual(saved_batches, [[("jobs", 1, "good.io")]])
+        self.assertEqual(summary["companies_processed"], 1)
+        self.assertEqual(summary["company_write_failures"], 1)
+        self.assertEqual(summary["upsert_errors"], 1)
+
+        # Bounded JSON helper rejects oversized Content-Length responses.
+        resp = ce.requests.Response()
+        resp.status_code = 200
+        resp.headers["Content-Length"] = str(ce.MAX_DOH_BYTES + 1)
+        self.assertIsNone(ce._read_bounded_json(resp, ce.MAX_DOH_BYTES))
+
+        # Soft runtime budget stops Step 3 cleanly while preserving flushed work.
+        clock = _FakeClock(start=100.0)
+        budget_batches = []
+
+        def _budget_save_company(_db, row, _existing):
+            clock.advance(20.0)
+            return {**row, "updated_at": "2026-12-29T12:00:00+00:00"}
+
+        def _budget_save_jobs(_db, rows):
+            budget_batches.append([r["domain"] for r in rows])
+            return len(rows), 0
+
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])), \
+             patch.object(ce.time, "monotonic", side_effect=clock), \
+             patch.object(ce, "_save_company", side_effect=_budget_save_company), \
+             patch.object(ce, "_save_jobs", side_effect=_budget_save_jobs):
+            b_results, _, b_summary = ce._run_enrichment_core(
+                [
+                    {
+                        "source_table": "jobs", "job_id": 1, "company_name": "Alpha",
+                        "company_website": "https://alpha.io", "published_at": "2026-12-20", "is_synced": True,
+                    },
+                    {
+                        "source_table": "jobs", "job_id": 2, "company_name": "Beta",
+                        "company_website": "https://beta.io", "published_at": "2026-12-20", "is_synced": True,
+                    },
+                ],
+                {},
+                {},
+                dry_run=False,
+                skip_site_crawl=True,
+                skip_wikidata=True,
+                max_workers=1,
+                runtime_budget_sec=10.0,
+                db=MagicMock(),
+                now=datetime(2026, 12, 29, 12, tzinfo=timezone.utc),
+            )
+        self.assertTrue(b_summary["budget_stopped"])
+        self.assertEqual(b_summary["deferred_domains"], 1)
+        self.assertEqual([r["domain"] for r in b_results], ["alpha.io"])
+        # alpha.io flushed incrementally in Step 3; deferred beta.io flushed at end against existing cache.
+        self.assertEqual(budget_batches, [["alpha.io"], ["beta.io"]])
+
+        # Dynamic CreditTracker month rollover reloads counters cleanly.
+        fake_db = MagicMock()
+        fake_db.table.return_value.select.return_value.eq.return_value.execute.return_value.data = []
+        fake_db.rpc.return_value.execute.return_value.data = 1.0
+        with patch.object(ce, "datetime") as dt_mock:
+            dt_mock.now.return_value = datetime(2026, 12, 31, 23, 59, tzinfo=timezone.utc)
+            tr = ce.CreditTracker(db=fake_db, limits={"apollo": 2.0})
+            self.assertTrue(tr.spend("apollo", 1.0))
+            self.assertEqual(tr.used["apollo"], 1.0)
+            dt_mock.now.return_value = datetime(2027, 1, 1, 0, 1, tzinfo=timezone.utc)
+            self.assertTrue(tr.spend("apollo", 1.0))
+            self.assertEqual(tr.month, "2027-01")
+            self.assertEqual(tr.used["apollo"], 1.0)
 
 
 if __name__ == "__main__":

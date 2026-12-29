@@ -225,7 +225,7 @@ def create_supabase_from_env():
     from supabase import create_client
 
     url = (os.getenv("SUPABASE_URL") or "").strip()
-    key = (os.getenv("SUPABASE_KEY") or "").strip()
+    key = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or "").strip() or (os.getenv("SUPABASE_KEY") or "").strip()
     if not url or not key:
         raise ValueError("Missing SUPABASE_URL or SUPABASE_KEY in environment variables.")
     return create_client(url, key)

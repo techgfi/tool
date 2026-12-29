@@ -6,13 +6,24 @@ import io
 import json
 import math
 import os
+import re
 import sys
 import time
 from collections import Counter
 from datetime import datetime, timezone
-from urllib.parse import quote, urlparse
+from pathlib import Path
+from urllib.parse import quote
 
 import requests
+
+from outreach_exports import (
+    QUEUES,
+    _is_truthy,
+    annotate_queue,
+    safe_http_url,
+    spreadsheet_value,
+)
+from scraper_utils import create_supabase_from_env, retry_call
 
 ZOHO_DC_HOSTS = {
     "in": ("https://accounts.zoho.in", "https://sheet.zoho.in"),
@@ -44,6 +55,7 @@ SHEET_COLUMNS = [
 ]
 
 _INT_FIELDS = {"jobs_30d", "employee_count"}
+_COMPANY_URL_FIELDS = {"primary_linkedin_url", "company_linkedin_url"}
 _SUPABASE_SELECT_FIELDS = ",".join(
     dict.fromkeys([src for _, src in SHEET_COLUMNS] + ["synced_to_zoho_at"])
 )
@@ -96,14 +108,9 @@ JOB_SHEET_COLUMNS = [
 ]
 _JOB_INT_FIELDS = {"employee_count"}
 _JOB_URL_FIELDS = {"job_url", "best_linkedin_url", "company_linkedin_url"}
+_JOB_DATE_COLUMNS = {"Published At"}
 _JOB_VOLATILE_COLUMNS = {"Synced At"}
-_JOB_QUEUE_ORDER = {
-    "Verified": 0,
-    "Check mailbox": 1,
-    "Check role": 2,
-    "Restricted": 3,
-    "Needs research": 4,
-}
+_JOB_QUEUE_ORDER = {label: idx for idx, label in enumerate(QUEUES.values())}
 _VIEW_SELECT_FIELDS = ",".join((
     "source_table", "job_id", "published_at", "company_name", "domain", "title",
     "department", "location", "job_url", "employee_count", "size_bucket", "target_role",
@@ -124,10 +131,11 @@ _REQUIRED_ZOHO_ENV = (
 class ZohoAPIError(RuntimeError):
     """Non-secret error raised for Zoho OAuth or Sheet Data API v2 failures."""
 
-    def __init__(self, message, status_code=None, error_code=None):
+    def __init__(self, message, status_code=None, error_code=None, error_flags=()):
         super().__init__(message)
         self.status_code = status_code
         self.error_code = str(error_code) if error_code is not None else None
+        self.error_flags = frozenset(error_flags)
 
 
 def resolve_zoho_hosts(dc):
@@ -138,14 +146,50 @@ def resolve_zoho_hosts(dc):
     return norm, ZOHO_DC_HOSTS[norm]
 
 
+_ISO_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?)?"
+    r"(Z|[+-]\d{2}(?::?\d{2})?)?$",
+    re.IGNORECASE,
+)
+_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+_COMPARE_DATE_FORMATS = (
+    "%Y-%m-%d",
+    "%Y/%m/%d",
+    "%d-%b-%Y",
+    "%d-%B-%Y",
+    "%b %d, %Y",
+    "%d %b %Y",
+    "%m/%d/%Y",
+    "%d/%m/%Y",
+)
+
+
 def _parse_ts(value):
     if value is None:
         return None
     raw = str(value).strip()
     if not raw:
         return None
+    match = _ISO_TS_RE.match(raw)
+    if not match:
+        return None
+    date_part, hhmm, secs, frac_part, tz_part = match.groups()
+    norm = date_part
+    if hhmm:
+        norm += f"T{hhmm}:{secs or '00'}"
+        if frac_part:
+            norm += f".{frac_part[:6].ljust(6, '0')}"
+    if tz_part:
+        if tz_part.upper() == "Z":
+            norm += "+00:00"
+        elif ":" in tz_part:
+            norm += tz_part
+        elif len(tz_part) == 3:
+            norm += f"{tz_part}:00"
+        else:
+            norm += f"{tz_part[:3]}:{tz_part[3:]}"
     try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(norm)
     except ValueError:
         return None
     if dt.tzinfo is None:
@@ -178,49 +222,32 @@ def _sanitize_cell(value, is_int=False, neutralize_formula=True):
         text = str(value).strip()
         if not text:
             return ""
+        num_text = text.replace(",", "") if _THOUSANDS_RE.match(text) else text
         try:
-            return int(text)
+            return int(num_text)
         except ValueError:
             try:
-                fval = float(text)
-                if fval.is_integer():
+                fval = float(num_text)
+                if math.isfinite(fval) and fval.is_integer():
                     return int(fval)
             except ValueError:
                 pass
-            return text
+            return spreadsheet_value(text) if neutralize_formula else text
     text = str(value).strip()
-    if neutralize_formula and text.lstrip().startswith(("=", "+", "-", "@")):
-        return f"'{text}"
-    return text
-
-
-def _safe_http_url(value):
-    text = str(value or "").strip()
-    if not text or any(ch in text for ch in ("\r", "\n", "\t", "\x00")):
-        return ""
-    try:
-        parsed = urlparse(text)
-    except ValueError:
-        return ""
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname or parsed.username:
-        return ""
-    return text
-
-
-def _is_truthy(value):
-    if isinstance(value, bool):
-        return value
-    return str(value or "").strip().lower() in {"true", "1", "yes", "y"}
+    return spreadsheet_value(text) if neutralize_formula else text
 
 
 def map_contact_to_sheet_row(row):
     """Map a company_contacts dict or CSV row to leadership-readable Zoho Sheet columns."""
     out = {}
     for label, key in SHEET_COLUMNS:
+        val = row.get(key)
+        if key in _COMPANY_URL_FIELDS:
+            val = safe_http_url(val)
         out[label] = _sanitize_cell(
-            row.get(key),
+            val,
             is_int=(key in _INT_FIELDS),
-            neutralize_formula=(key != "domain"),
+            neutralize_formula=(key not in _COMPANY_URL_FIELDS),
         )
     return out
 
@@ -270,6 +297,32 @@ def _parse_retry_after(headers, default_delay):
         return default_delay
 
 
+def _classify_error_flags(error_code, raw_message):
+    msg = str(raw_message or "").lower()
+    flags = set()
+    if "worksheet" in msg and "not found" in msg:
+        flags.add("worksheet_not_found")
+    if "worksheet" in msg and ("already exist" in msg or "duplicate" in msg):
+        flags.add("worksheet_already_exists")
+    if error_code == "2884" or any(
+        hint in msg for hint in ("no record", "empty", "no data", "no content", "blank")
+    ):
+        flags.add("blank_sheet")
+    if error_code == "2884" or any(
+        hint in msg for hint in ("no record", "empty", "no data", "no header")
+    ):
+        flags.add("empty_records")
+    return frozenset(flags)
+
+
+def _find_worksheet(sheets, target):
+    folded = target.casefold()
+    for name in sheets:
+        if name.casefold() == folded:
+            return name
+    return None
+
+
 class ZohoSheetClient:
     """Zoho Sheet Data API v2 client with in-memory OAuth caching, pacing, and retries."""
 
@@ -315,6 +368,7 @@ class ZohoSheetClient:
             self._client_secret,
             self._refresh_token,
             self._access_token,
+            self.workbook_id,
         ):
             if secret:
                 cleaned = cleaned.replace(secret, "[REDACTED]")
@@ -355,7 +409,9 @@ class ZohoSheetClient:
         for attempt in range(self.max_retries + 1):
             self.token_refreshes += 1
             try:
-                resp = self.session.post(url, data=payload, timeout=self.timeout)
+                resp = self.session.post(
+                    url, data=payload, timeout=self.timeout, allow_redirects=False
+                )
             except requests.RequestException as exc:
                 last_err = ZohoAPIError(
                     f"Zoho OAuth request failed ({type(exc).__name__})"
@@ -367,6 +423,11 @@ class ZohoSheetClient:
 
             data = _safe_json(resp)
             status = getattr(resp, "status_code", 0)
+            if 300 <= status < 400:
+                raise ZohoAPIError(
+                    f"Zoho OAuth unexpected redirect (status={status})",
+                    status_code=status,
+                )
             if status in RETRY_STATUSES:
                 last_err = ZohoAPIError(
                     f"Zoho OAuth HTTP {status}", status_code=status
@@ -378,11 +439,11 @@ class ZohoSheetClient:
                 raise last_err
 
             if status >= 400 or data.get("error"):
-                err_code = self._scrub(data.get("error") or data.get("error_description") or f"http_{status}")
+                err_code = self._scrub(data.get("error") or f"http_{status}")
                 raise ZohoAPIError(
                     f"Zoho OAuth failed (status={status}, error={err_code})",
                     status_code=status,
-                    error_code=data.get("error"),
+                    error_code=err_code if data.get("error") else None,
                 )
 
             token = data.get("access_token")
@@ -399,9 +460,10 @@ class ZohoSheetClient:
 
         raise last_err or ZohoAPIError("Zoho OAuth failed")
 
-    def _sheet_request(self, http_method, api_method, params=None, form_data=None):
+    def _sheet_request(self, http_method, api_method, params=None, form_data=None, *, retry_transient=None):
         """Send a paced, retried Zoho Sheet API v2 call with single 401 token refresh."""
         url = f"{self.sheet_host}/api/v2/{quote(self.workbook_id, safe='')}?method={quote(api_method, safe='')}"
+        can_retry = (api_method != "worksheet.records.add") if retry_transient is None else bool(retry_transient)
         refreshed_for_401 = False
         attempt = 0
 
@@ -414,11 +476,15 @@ class ZohoSheetClient:
 
             try:
                 if http_method == "GET":
-                    resp = self.session.get(url, params=params, headers=headers, timeout=self.timeout)
+                    resp = self.session.get(
+                        url, params=params, headers=headers, timeout=self.timeout, allow_redirects=False
+                    )
                 else:
-                    resp = self.session.post(url, data=form_data, headers=headers, timeout=self.timeout)
+                    resp = self.session.post(
+                        url, data=form_data, headers=headers, timeout=self.timeout, allow_redirects=False
+                    )
             except requests.RequestException as exc:
-                if attempt < self.max_retries:
+                if can_retry and attempt < self.max_retries:
                     self._sleep(min(2.0 ** attempt, 30.0))
                     attempt += 1
                     continue
@@ -429,6 +495,7 @@ class ZohoSheetClient:
             status = getattr(resp, "status_code", 0)
             data = _safe_json(resp)
             error_code = str(data.get("error_code")) if data.get("error_code") is not None else None
+            safe_code = self._scrub(error_code) if error_code is not None else None
 
             if (status == 401 or error_code in INVALID_TOKEN_CODES) and not refreshed_for_401:
                 refreshed_for_401 = True
@@ -440,11 +507,11 @@ class ZohoSheetClient:
                 raise ZohoAPIError(
                     f"Zoho Sheet {api_method} unauthorized after token refresh cap",
                     status_code=status,
-                    error_code=error_code,
+                    error_code=safe_code,
                 )
 
             if status in RETRY_STATUSES or error_code in RETRY_ERROR_CODES:
-                if attempt < self.max_retries:
+                if can_retry and attempt < self.max_retries:
                     delay = _parse_retry_after(getattr(resp, "headers", None), 2.0 ** attempt)
                     self._sleep(delay)
                     attempt += 1
@@ -452,23 +519,32 @@ class ZohoSheetClient:
                 raise ZohoAPIError(
                     f"Zoho Sheet {api_method} failed with HTTP {status}",
                     status_code=status,
-                    error_code=error_code,
+                    error_code=safe_code,
+                )
+
+            if 300 <= status < 400:
+                raise ZohoAPIError(
+                    f"Zoho Sheet {api_method} unexpected redirect (status={status})",
+                    status_code=status,
                 )
 
             if status >= 400 or data.get("status") == "failure" or error_code is not None:
-                msg = self._scrub(data.get("error_message") or data.get("message") or "")
-                suffix = f": {msg}" if msg else ""
+                flags = _classify_error_flags(
+                    error_code,
+                    data.get("error_message") or data.get("message") or "",
+                )
                 raise ZohoAPIError(
-                    f"Zoho Sheet {api_method} error (status={status}, code={error_code}){suffix}",
+                    f"Zoho Sheet {api_method} error (status={status}, code={safe_code})",
                     status_code=status,
-                    error_code=error_code,
+                    error_code=safe_code,
+                    error_flags=flags,
                 )
 
-            if data.get("status") not in (None, "success"):
+            if data.get("status") != "success":
                 raise ZohoAPIError(
-                    f"Zoho Sheet {api_method} unexpected status={self._scrub(data.get('status'))}",
+                    f"Zoho Sheet {api_method} unexpected response (status={status})",
                     status_code=status,
-                    error_code=error_code,
+                    error_code=safe_code,
                 )
             return data
 
@@ -488,11 +564,22 @@ class ZohoSheetClient:
         target = (worksheet_name or self.worksheet_name).strip()
         if not target:
             raise ValueError("Worksheet name must not be empty")
-        return self._sheet_request(
-            "POST",
-            "worksheet.insert",
-            form_data={"worksheet_name": target},
-        )
+        try:
+            return self._sheet_request(
+                "POST",
+                "worksheet.insert",
+                form_data={"worksheet_name": target},
+            )
+        except ZohoAPIError as exc:
+            if "worksheet_already_exists" in exc.error_flags:
+                existing = _find_worksheet(self.list_worksheets(), target)
+                if existing is not None:
+                    return {
+                        "status": "success",
+                        "already_exists": True,
+                        "worksheet_name": existing,
+                    }
+            raise
 
     def set_headers(self, headers):
         """Write Row 1 header labels via worksheet.csvdata.set (required before records.add)."""
@@ -525,16 +612,13 @@ class ZohoSheetClient:
                 },
             )
         except ZohoAPIError as exc:
-            msg = str(exc).lower()
             if (
                 exc.status_code in (401, 403, 404)
-                or (exc.error_code in AUTH_ERROR_CODES)
-                or ("worksheet" in msg and "not found" in msg)
+                or exc.error_code in AUTH_ERROR_CODES
+                or "worksheet_not_found" in exc.error_flags
             ):
                 raise
-            if exc.error_code == "2884" or any(
-                hint in msg for hint in ("no record", "empty", "no data", "no content", "blank")
-            ):
+            if exc.error_code == "2884" or "blank_sheet" in exc.error_flags:
                 return []
             raise
 
@@ -583,16 +667,13 @@ class ZohoSheetClient:
                     },
                 )
             except ZohoAPIError as exc:
-                msg = str(exc).lower()
                 if (
                     exc.status_code in (401, 403, 404)
-                    or (exc.error_code in AUTH_ERROR_CODES)
-                    or ("worksheet" in msg and "not found" in msg)
+                    or exc.error_code in AUTH_ERROR_CODES
+                    or "worksheet_not_found" in exc.error_flags
                 ):
                     raise
-                if exc.error_code == "2884" or any(
-                    hint in msg for hint in ("no record", "empty", "no data", "no header")
-                ):
+                if exc.error_code == "2884" or "empty_records" in exc.error_flags:
                     if start_index == 1:
                         return {}
                     break
@@ -681,8 +762,13 @@ def _missing_zoho_env(env):
 
 
 def _create_supabase_client(env):
+    if env is os.environ:
+        return create_supabase_from_env()
     url = str(env.get("SUPABASE_URL") or "").strip()
-    key = str(env.get("SUPABASE_KEY") or "").strip()
+    key = (
+        str(env.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
+        or str(env.get("SUPABASE_KEY") or "").strip()
+    )
     if not url or not key:
         raise ValueError("Missing SUPABASE_URL or SUPABASE_KEY")
     from supabase import create_client
@@ -695,12 +781,12 @@ def fetch_pending_contacts(db, page_size=SUPABASE_PAGE_SIZE):
     all_rows = []
     offset = 0
     while True:
-        resp = (
-            db.table("company_contacts")
+        resp = retry_call(
+            lambda o=offset: db.table("company_contacts")
             .select(_SUPABASE_SELECT_FIELDS)
             .order("updated_at")
             .order("domain")
-            .range(offset, offset + page_size - 1)
+            .range(o, o + page_size - 1)
             .execute()
         )
         batch = getattr(resp, "data", None) or []
@@ -716,12 +802,12 @@ def fetch_live_job_outreach(db, page_size=SUPABASE_PAGE_SIZE):
     all_rows = []
     offset = 0
     while True:
-        resp = (
-            db.table("v_job_outreach_contacts")
+        resp = retry_call(
+            lambda o=offset: db.table("v_job_outreach_contacts")
             .select(_VIEW_SELECT_FIELDS)
             .order("source_table")
             .order("job_id")
-            .range(offset, offset + page_size - 1)
+            .range(o, o + page_size - 1)
             .execute()
         )
         batch = getattr(resp, "data", None) or []
@@ -733,7 +819,7 @@ def fetch_live_job_outreach(db, page_size=SUPABASE_PAGE_SIZE):
 
 
 def _prepare_job_rows(raw_rows, synced_at_iso):
-    """Dedupe by source_table/job_id, propagate shared restrictions, compute Queue, sort."""
+    """Dedupe by source_table/job_id, classify queues via outreach_exports, and sort."""
     by_key = {}
     for raw in raw_rows or []:
         source_table = str(raw.get("source_table") or "").strip()
@@ -743,42 +829,27 @@ def _prepare_job_rows(raw_rows, synced_at_iso):
         key = f"{source_table}/{job_id}"
         by_key[key] = dict(raw, job_key=key)
 
-    def _row_email(r):
-        return str(r.get("best_email") or r.get("primary_email") or r.get("review_email") or "").strip().lower()
-
-    restricted_emails = {
-        _row_email(r)
-        for r in by_key.values()
-        if _is_truthy(r.get("outreach_restricted")) or _is_truthy(r.get("restricted"))
-    }
-    restricted_emails.discard("")
+    work_rows = []
+    for row in by_key.values():
+        emp_raw = row.get("employee_count")
+        emp_parsed = _sanitize_cell(emp_raw, is_int=True, neutralize_formula=False)
+        work_rows.append({
+            **row,
+            "employee_count": emp_parsed if isinstance(emp_parsed, int) else emp_raw,
+            "restricted": _is_truthy(row.get("restricted")) or _is_truthy(row.get("outreach_restricted")),
+        })
+    annotate_queue(work_rows)
 
     prepared = []
-    for row in by_key.values():
-        addr = _row_email(row)
-        is_restricted = (
-            _is_truthy(row.get("outreach_restricted"))
-            or _is_truthy(row.get("restricted"))
-            or (bool(addr) and addr in restricted_emails)
-        )
+    for row, wrow in zip(by_key.values(), work_rows):
+        queue_key = wrow["queue"]
+        queue = QUEUES[queue_key]
+        is_restricted = queue_key == "restricted"
         best_email = str(row.get("best_email") or row.get("primary_email") or "").strip()
         review_email = str(row.get("review_email") or "").strip()
         match_status = str(row.get("match_status") or "pending").strip()
         email_status = str(row.get("email_status") or row.get("primary_email_verified") or "unknown").strip()
         target_role = str(row.get("target_role") or "unknown").strip()
-
-        if is_restricted:
-            queue = "Restricted"
-        elif match_status == "matched" and best_email and email_status == "verified":
-            queue = "Verified"
-        elif match_status == "matched" and best_email and email_status == "mx_valid":
-            queue = "Check mailbox"
-        elif match_status == "verify_email" and review_email:
-            queue = "Check mailbox"
-        elif match_status in {"job_lead", "department_lead"} and review_email:
-            queue = "Check role"
-        else:
-            queue = "Needs research"
 
         title = str(row.get("title") or row.get("job_title") or "").strip()
         evidence = str(row.get("match_evidence") or row.get("hiring_clue") or "").strip()
@@ -849,24 +920,44 @@ def map_job_to_sheet_row(row):
     for label, key in JOB_SHEET_COLUMNS:
         val = row.get(key)
         if key in _JOB_URL_FIELDS:
-            val = _safe_http_url(val)
+            val = safe_http_url(val)
         out[label] = _sanitize_cell(
             val,
             is_int=(key in _JOB_INT_FIELDS),
-            neutralize_formula=(key not in {"job_key", "domain", *_JOB_URL_FIELDS}),
+            neutralize_formula=(key not in _JOB_URL_FIELDS),
         )
     return out
 
 
-def _norm_compare(value, is_int=False):
+def _parse_compare_dates(text):
+    s = str(text or "").strip()
+    if not s:
+        return set()
+    head = s.split("T", 1)[0].split(" ", 1)[0] if ("T" in s or re.match(r"^\d{4}-\d{2}-\d{2} ", s)) else s
+    out = set()
+    for fmt in _COMPARE_DATE_FORMATS:
+        try:
+            out.add(datetime.strptime(head, fmt).date())
+        except ValueError:
+            continue
+    return out
+
+
+def _norm_compare(value, is_int=False, is_date=False):
     if value is None:
         return ""
     if is_int:
         norm = _sanitize_cell(value, is_int=True, neutralize_formula=False)
         return str(norm)
-    text = str(value).strip()
-    if len(text) >= 2 and text[0] == "'" and text[1:].lstrip().startswith(("=", "+", "-", "@")):
-        return text[1:]
+    text = str(value).strip().replace("\r\n", "\n").replace("\r", "\n")
+    if len(text) >= 2 and text[0] == "'" and (
+        text[1:].startswith(("\t", "\r")) or text[1:].lstrip().startswith(("=", "+", "-", "@"))
+    ):
+        text = text[1:]
+    if is_date:
+        parsed = _parse_compare_dates(text)
+        if parsed:
+            return parsed
     return text
 
 
@@ -875,7 +966,14 @@ def _job_row_changed(mapped_row, existing_rec):
         if label in _JOB_VOLATILE_COLUMNS:
             continue
         is_int = key in _JOB_INT_FIELDS
-        if _norm_compare(mapped_row.get(label), is_int) != _norm_compare(existing_rec.get(label), is_int):
+        is_date = label in _JOB_DATE_COLUMNS
+        left = _norm_compare(mapped_row.get(label), is_int=is_int, is_date=is_date)
+        right = _norm_compare(existing_rec.get(label), is_int=is_int, is_date=is_date)
+        if isinstance(left, set) and isinstance(right, set):
+            if left & right:
+                continue
+            return True
+        if left != right:
             return True
     return False
 
@@ -886,16 +984,22 @@ def load_contacts_from_csv(path):
         return list(csv.DictReader(f))
 
 
-def _mark_synced(db, domains, synced_at_iso):
+def _mark_synced(db, domains, synced_at_iso, fetch_started_at=None):
     updated = 0
     for chunk in _chunked(domains, SUPABASE_UPDATE_CHUNK):
-        (
-            db.table("company_contacts")
-            .update({"synced_to_zoho_at": synced_at_iso})
-            .in_("domain", chunk)
-            .execute()
-        )
-        updated += len(chunk)
+        def _do_update(c=chunk):
+            query = (
+                db.table("company_contacts")
+                .update({"synced_to_zoho_at": synced_at_iso})
+                .in_("domain", c)
+            )
+            if fetch_started_at:
+                query = query.lte("updated_at", fetch_started_at)
+            return query.execute()
+
+        resp = retry_call(_do_update)
+        data = getattr(resp, "data", None)
+        updated += len(data) if isinstance(data, list) else len(chunk)
     return updated
 
 
@@ -926,7 +1030,7 @@ def verify_headers(client, columns=None):
 
     if mismatches:
         preview = "; ".join(
-            f"col {m['column']} expected {m['expected']!r}, got {m['actual']!r}"
+            f"col {m['column']} expected {m['expected']!r}"
             for m in mismatches[:5]
         )
         suffix = f" (+{len(mismatches) - 5} more)" if len(mismatches) > 5 else ""
@@ -955,16 +1059,28 @@ def _jobs_worksheet_name(cfg):
     return (cfg.get("ZOHO_JOBS_WORKSHEET_NAME") or DEFAULT_JOBS_WORKSHEET_NAME).strip()
 
 
+def _contacts_worksheet_name(cfg):
+    return (cfg.get("ZOHO_WORKSHEET_NAME") or DEFAULT_WORKSHEET_NAME).strip()
+
+
+def _validate_tab_separation(jobs_tab, contacts_tab):
+    if jobs_tab.casefold() == contacts_tab.casefold():
+        raise ValueError(
+            f"ZOHO_JOBS_WORKSHEET_NAME ({jobs_tab!r}) must differ from "
+            f"ZOHO_WORKSHEET_NAME ({contacts_tab!r}) to keep the Contacts tab intact"
+        )
+
+
 def verify_zoho_setup(client=None, env=None, sleep_fn=time.sleep, target="companies"):
     """Read-only check: OAuth token, workbook/worksheet reachability, and Row 1 headers."""
     cfg = os.environ if env is None else env
     dc, _ = resolve_zoho_hosts(cfg.get("ZOHO_DC") or DEFAULT_DC)
     is_jobs = target == "jobs"
-    worksheet_name = (
-        _jobs_worksheet_name(cfg)
-        if is_jobs
-        else (cfg.get("ZOHO_WORKSHEET_NAME") or DEFAULT_WORKSHEET_NAME).strip()
-    )
+    jobs_tab = _jobs_worksheet_name(cfg)
+    contacts_tab = _contacts_worksheet_name(cfg)
+    if is_jobs:
+        _validate_tab_separation(jobs_tab, contacts_tab)
+    worksheet_name = jobs_tab if is_jobs else contacts_tab
     columns = JOB_SHEET_COLUMNS if is_jobs else None
 
     if client is None:
@@ -991,7 +1107,8 @@ def verify_zoho_setup(client=None, env=None, sleep_fn=time.sleep, target="compan
     client.get_access_token()
     if is_jobs:
         sheets = client.list_worksheets()
-        if worksheet_name not in sheets:
+        existing_tab = _find_worksheet(sheets, worksheet_name)
+        if existing_tab is None:
             return {
                 "ok": True,
                 "mode": "verify",
@@ -1004,6 +1121,8 @@ def verify_zoho_setup(client=None, env=None, sleep_fn=time.sleep, target="compan
                 "headers_checked": 0,
                 "token_refreshes": getattr(client, "token_refreshes", 0),
             }
+        if existing_tab != worksheet_name:
+            client.worksheet_name = existing_tab
 
     header_check = verify_headers(client, columns=columns)
     result = {
@@ -1041,12 +1160,8 @@ def sync_jobs_to_zoho(
     effective_batch_size = min(max(1, int(batch_size or JOBS_BATCH_SIZE)), MAX_BATCH_SIZE)
     dc, _ = resolve_zoho_hosts(cfg.get("ZOHO_DC") or DEFAULT_DC)
     worksheet_name = _jobs_worksheet_name(cfg)
-    contacts_tab = (cfg.get("ZOHO_WORKSHEET_NAME") or DEFAULT_WORKSHEET_NAME).strip()
-    if worksheet_name == contacts_tab:
-        raise ValueError(
-            f"ZOHO_JOBS_WORKSHEET_NAME ({worksheet_name!r}) must differ from "
-            f"ZOHO_WORKSHEET_NAME ({contacts_tab!r}) to keep the Contacts tab intact"
-        )
+    contacts_tab = _contacts_worksheet_name(cfg)
+    _validate_tab_separation(worksheet_name, contacts_tab)
 
     missing = [] if client is not None else _missing_zoho_env(cfg)
     if missing and not (dry_run and csv_in):
@@ -1100,6 +1215,7 @@ def sync_jobs_to_zoho(
         "rows_failed": 0,
         "batches_succeeded": 0,
         "batches_failed": 0,
+        "mass_close_blocked": False,
         "token_refreshes": 0,
         "errors": [],
     }
@@ -1124,15 +1240,30 @@ def sync_jobs_to_zoho(
 
     expected_headers = [label for label, _ in JOB_SHEET_COLUMNS]
     sheets = client.list_worksheets()
+    existing_tab = _find_worksheet(sheets, worksheet_name)
     created_worksheet = False
     initialized_headers = False
-    if worksheet_name not in sheets:
-        client.create_worksheet(worksheet_name)
-        created_worksheet = True
-        client.set_headers(expected_headers)
-        initialized_headers = True
-        existing_records = {}
+    if existing_tab is None:
+        create_res = client.create_worksheet(worksheet_name)
+        if isinstance(create_res, dict) and create_res.get("already_exists"):
+            matched_name = create_res.get("worksheet_name")
+            if matched_name and matched_name != worksheet_name:
+                client.worksheet_name = matched_name
+            hdr = verify_headers(client, columns=JOB_SHEET_COLUMNS)
+            if hdr["blank"]:
+                client.set_headers(expected_headers)
+                initialized_headers = True
+                existing_records = {}
+            else:
+                existing_records = client.fetch_existing_records("Job Key")
+        else:
+            created_worksheet = True
+            client.set_headers(expected_headers)
+            initialized_headers = True
+            existing_records = {}
     else:
+        if existing_tab != worksheet_name:
+            client.worksheet_name = existing_tab
         hdr = verify_headers(client, columns=JOB_SHEET_COLUMNS)
         if hdr["blank"]:
             client.set_headers(expected_headers)
@@ -1158,25 +1289,32 @@ def sync_jobs_to_zoho(
             unchanged += 1
 
     to_close = []
+    mass_close_blocked = False
+    errors = []
     if not limit and not csv_in:
-        for key_low, existing_rec in existing_records.items():
-            if key_low in seen_live:
-                continue
-            if str(existing_rec.get("Live") or "").strip().lower() == "no":
-                continue
-            raw_key = str(existing_rec.get("Job Key") or key_low).strip()
-            to_close.append({
-                "Job Key": raw_key,
-                "Live": "No",
-                "Synced At": sync_ts,
-                "row_index": existing_rec["row_index"],
-            })
+        close_candidates = [
+            (key_low, existing_rec)
+            for key_low, existing_rec in existing_records.items()
+            if key_low not in seen_live
+            and str(existing_rec.get("Live") or "").strip().lower() != "no"
+        ]
+        if not live_mapped and close_candidates:
+            mass_close_blocked = True
+            errors.append("mass_close_blocked:empty_live_view")
+        else:
+            for key_low, existing_rec in close_candidates:
+                raw_key = str(existing_rec.get("Job Key") or key_low).strip()
+                to_close.append({
+                    "Job Key": spreadsheet_value(raw_key),
+                    "Live": "No",
+                    "Synced At": sync_ts,
+                    "row_index": existing_rec["row_index"],
+                })
 
     rows_synced = 0
     rows_failed = 0
     batches_succeeded = 0
     batches_failed = 0
-    errors = []
     for op_name, payloads, send_fn in (
         ("add", to_add, client.add_records),
         ("update", to_update, client.update_records),
@@ -1205,6 +1343,7 @@ def sync_jobs_to_zoho(
         "rows_failed": rows_failed,
         "batches_succeeded": batches_succeeded,
         "batches_failed": batches_failed,
+        "mass_close_blocked": mass_close_blocked,
         "token_refreshes": getattr(client, "token_refreshes", 0),
         "errors": errors,
     })
@@ -1226,7 +1365,8 @@ def sync_to_zoho(
     cfg = os.environ if env is None else env
     effective_batch_size = min(max(1, int(batch_size or MAX_BATCH_SIZE)), MAX_BATCH_SIZE)
     dc, _ = resolve_zoho_hosts(cfg.get("ZOHO_DC") or DEFAULT_DC)
-    worksheet_name = (cfg.get("ZOHO_WORKSHEET_NAME") or DEFAULT_WORKSHEET_NAME).strip()
+    worksheet_name = _contacts_worksheet_name(cfg)
+    _validate_tab_separation(_jobs_worksheet_name(cfg), worksheet_name)
 
     missing = [] if client is not None else _missing_zoho_env(cfg)
     if missing and not (dry_run and csv_in):
@@ -1236,11 +1376,13 @@ def sync_to_zoho(
             "missing": missing,
         }
 
+    fetch_started_at = None
     if csv_in:
         rows = load_contacts_from_csv(csv_in)
     else:
         if db is None:
             db = _create_supabase_client(cfg)
+        fetch_started_at = datetime.now(timezone.utc).isoformat()
         rows = fetch_pending_contacts(db)
 
     rows = _dedupe_rows(rows)
@@ -1348,7 +1490,9 @@ def sync_to_zoho(
             rows_synced += len(chunk)
             if not csv_in and db is not None:
                 try:
-                    supabase_updated += _mark_synced(db, domains, sync_ts)
+                    supabase_updated += _mark_synced(
+                        db, domains, sync_ts, fetch_started_at=fetch_started_at
+                    )
                 except Exception as exc:
                     errors.append(f"supabase_mark:{type(exc).__name__}")
 
@@ -1379,8 +1523,8 @@ def parse_args(argv=None):
     p.add_argument(
         "--mode",
         choices=("companies", "jobs"),
-        default="companies",
-        help="Target worksheet mode: 'companies' (Contacts) or 'jobs' (Job Outreach)",
+        default="jobs",
+        help="Target worksheet mode: 'jobs' (Job Outreach, default) or 'companies' (legacy Contacts)",
     )
     p.add_argument("--dry-run", action="store_true", help="Never write to Zoho or Supabase")
     p.add_argument(
@@ -1399,6 +1543,7 @@ def parse_args(argv=None):
         help="Include sample_rows in local dry-run JSON output (never use in public CI)",
     )
     p.add_argument("--csv-in", default="", help="Read rows from a local CSV instead of Supabase")
+    p.add_argument("--summary-out", default="", help="Optional path to write summary JSON")
     p.add_argument("--limit", type=int, default=0, help="Max rows to sync (0 = no cap)")
     p.add_argument(
         "--batch-size",
@@ -1409,11 +1554,20 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
+def _write_summary(path, payload):
+    if not path:
+        return
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
 def main(argv=None):
     args = parse_args(argv)
     try:
         if args.verify:
             summary = verify_zoho_setup(target=args.mode)
+            _write_summary(args.summary_out, summary)
             print(json.dumps(summary, indent=2, sort_keys=True))
             return 0 if summary.get("ok") else 1
 
@@ -1447,9 +1601,11 @@ def main(argv=None):
         if args.verify:
             payload["ok"] = False
             payload["mode"] = "verify"
+        _write_summary(args.summary_out, payload)
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 1
 
+    _write_summary(args.summary_out, summary)
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 1 if summary.get("batches_failed", 0) > 0 or summary.get("errors") else 0
 

@@ -48,6 +48,20 @@ revoke all on public.company_contacts, public.job_contacts, public.enrichment_ap
 grant select, insert, update on public.company_contacts, public.job_contacts,
     public.enrichment_api_usage to service_role;
 
+-- Parse ISO-8601 timestamps with explicit timezone offset without throwing (PG15-safe).
+create or replace function public.safe_timestamptz(p_value text)
+returns timestamptz language plpgsql stable security invoker set search_path = '' as $$
+begin
+    if p_value is null
+       or p_value !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|z|[+-][0-9]{2}(:?[0-9]{2})?)$' then
+        return null;
+    end if;
+    return p_value::timestamptz;
+exception when invalid_text_representation or invalid_datetime_format
+               or datetime_field_overflow or invalid_time_zone_displacement_value then
+    return null;
+end $$;
+
 -- Reserve before the HTTP request. A concurrent caller cannot spend a stale balance.
 create or replace function public.reserve_enrichment_credit(
     p_provider text, p_month text, p_limit numeric, p_cost numeric
@@ -55,7 +69,8 @@ create or replace function public.reserve_enrichment_credit(
 declare
     total numeric;
 begin
-    if p_provider not in ('apollo','hunter','snov')
+    if p_provider is null or p_month is null or p_limit is null or p_cost is null
+       or p_provider not in ('apollo','hunter','snov')
        or p_month <> to_char(now() at time zone 'utc', 'YYYY-MM')
        or p_cost not in (0.5, 1) or p_limit < p_cost or p_limit >= 'Infinity'::numeric then
         return -1;
@@ -73,20 +88,54 @@ end $$;
 
 -- The same batch can be retried after an ambiguous network failure. Don't
 -- churn timestamps (or erase a later decision) on an unchanged replay.
+-- Skip malformed elements and dedupe (source_table, job_id) so one bad row
+-- cannot abort the entire batch.
 create or replace function public.save_job_contacts(p_rows jsonb)
 returns integer language plpgsql security invoker set search_path = '' as $$
 declare
     changed integer;
 begin
+    if p_rows is null or jsonb_typeof(p_rows) <> 'array' then
+        return 0;
+    end if;
+    with items as materialized (
+        select e.elem, e.ord
+        from jsonb_array_elements(p_rows) with ordinality as e(elem, ord)
+        where jsonb_typeof(e.elem) = 'object'
+          and jsonb_typeof(e.elem->'outreach') = 'object'
+          and (e.elem->'outreach'->>'listing_id') ~ '^[0-9]{1,18}$'
+          and jsonb_typeof(e.elem->'source_table') = 'string'
+          and jsonb_typeof(e.elem->'job_id') in ('number', 'string')
+          and (e.elem->>'job_id') ~ '^[0-9]{1,18}$'
+          and (e.elem->'emails' is null or jsonb_typeof(e.elem->'emails') in ('null', 'array'))
+          and (e.elem->'linkedin_urls' is null or jsonb_typeof(e.elem->'linkedin_urls') in ('null', 'array'))
+          and (e.elem->>'updated_at' is null or public.safe_timestamptz(e.elem->>'updated_at') is not null)
+    ), parsed as (
+        select r.source_table, r.job_id, r.domain, r.contact_name, r.contact_email,
+               r.contact_linkedin_url, r.hiring_clue,
+               coalesce(r.emails, '[]'::jsonb) as emails,
+               coalesce(r.linkedin_urls, '[]'::jsonb) as linkedin_urls,
+               r.outreach, coalesce(r.updated_at, now()) as updated_at, i.ord
+        from items i
+        cross join lateral jsonb_populate_record(null::public.job_contacts, i.elem) as r
+    ), deduped as (
+        select distinct on (p.source_table, p.job_id)
+               p.source_table, p.job_id, p.domain, p.contact_name, p.contact_email,
+               p.contact_linkedin_url, p.hiring_clue, p.emails, p.linkedin_urls,
+               p.outreach, p.updated_at
+        from parsed p
+        order by p.source_table, p.job_id, p.updated_at desc, p.ord desc
+    )
     insert into public.job_contacts as saved
         (source_table,job_id,domain,contact_name,contact_email,contact_linkedin_url,
          hiring_clue,emails,linkedin_urls,outreach,updated_at)
-    select r.source_table,r.job_id,r.domain,r.contact_name,r.contact_email,r.contact_linkedin_url,
-           r.hiring_clue,coalesce(r.emails,'[]'),coalesce(r.linkedin_urls,'[]'),
-           r.outreach,coalesce(r.updated_at,now())
-    from jsonb_populate_recordset(null::public.job_contacts, p_rows) as r
+    select d.source_table,d.job_id,d.domain,d.contact_name,d.contact_email,d.contact_linkedin_url,
+           d.hiring_clue,d.emails,d.linkedin_urls,d.outreach,d.updated_at
+    from deduped d
     join public.jobs_uploadable_wp w using (source_table,job_id)
-    where w.id = (r.outreach->>'listing_id')::bigint and w.is_synced
+    where w.id = (case when (d.outreach->>'listing_id') ~ '^[0-9]{1,18}$'
+                       then (d.outreach->>'listing_id')::bigint end)
+      and w.is_synced
     on conflict (source_table,job_id) do update set
         domain = excluded.domain, contact_name = excluded.contact_name,
         contact_email = excluded.contact_email, contact_linkedin_url = excluded.contact_linkedin_url,
@@ -103,40 +152,86 @@ begin
     return changed;
 end $$;
 
-revoke all on function public.reserve_enrichment_credit(text,text,numeric,numeric),
+revoke all on function public.safe_timestamptz(text),
+    public.reserve_enrichment_credit(text,text,numeric,numeric),
     public.save_job_contacts(jsonb) from public, anon, authenticated;
-grant execute on function public.reserve_enrichment_credit(text,text,numeric,numeric),
+grant execute on function public.safe_timestamptz(text),
+    public.reserve_enrichment_credit(text,text,numeric,numeric),
     public.save_job_contacts(jsonb) to service_role;
 
 -- Preserve the v2 column names and types. All identity fields come from ONE
 -- decision on this exact posting. Unprocessed or changed jobs stay visible.
 create or replace view public.v_job_outreach_contacts with (security_invoker = true) as
-with live as (
-    select w.*, lower(regexp_replace(regexp_replace(coalesce(w.company_website,''),
-        '^https?://(www\.)?', '', 'i'), '[:/?#].*$', '')) as domain
+with normalized as (
+    select w.*,
+        regexp_replace(coalesce(w.company_website, ''), '^[[:space:]]+|[[:space:]]+$', '', 'g') as site_trimmed
     from public.jobs_uploadable_wp w
     where w.is_synced and (w.expiry_date is null or w.expiry_date >= (now() at time zone 'utc')::date)
         and (w.published_at is null or w.published_at <= (now() at time zone 'utc')::date)
+), parsed_host as (
+    select n.*,
+        case when n.site_trimmed ~* '^https?://'
+              and n.site_trimmed !~ '[[:cntrl:]]'
+              and position(E'\\' in n.site_trimmed) = 0
+             then regexp_replace(
+                      rtrim(
+                          lower(
+                              regexp_replace(
+                                  regexp_replace(
+                                      regexp_replace(
+                                          regexp_replace(n.site_trimmed, '^https?://', '', 'i'),
+                                          '[/?#].*$', ''
+                                      ),
+                                      '^.*@', ''
+                                  ),
+                                  ':.*$', ''
+                              )
+                          ),
+                          '.'
+                      ),
+                      '^www\.', ''
+                  )
+             else '' end as raw_domain
+    from normalized n
+), live as (
+    select p.*,
+        case when position('.' in p.raw_domain) > 0
+              and left(p.raw_domain, 1) <> '.'
+              and position('..' in p.raw_domain) = 0
+             then p.raw_domain else '' end as domain
+    from parsed_host p
 ), resolved as (
     select w.*, c.employee_count, c.company_linkedin_url, c.enriched_at, j.hiring_clue,
         case when c.employee_count between 1 and 29 then 'founder'
-             when c.employee_count >= 30 then 'hiring_manager' else 'unknown' end as role,
-        case when j.domain is not distinct from c.domain and w.id = (j.outreach->>'listing_id')::bigint
-               and c.updated_at is not distinct from (j.outreach->>'company_updated_at')::timestamptz
+             when c.employee_count between 30 and 5000000 then 'hiring_manager' else 'unknown' end as role,
+        case when jsonb_typeof(j.outreach) = 'object'
+              and w.id = (case when (j.outreach->>'listing_id') ~ '^[0-9]{1,18}$'
+                               then (j.outreach->>'listing_id')::bigint end)
+             then j.outreach end as listing_result,
+        case when jsonb_typeof(j.outreach) = 'object'
+              and j.domain is not distinct from c.domain
+              and w.id = (case when (j.outreach->>'listing_id') ~ '^[0-9]{1,18}$'
+                               then (j.outreach->>'listing_id')::bigint end)
+              and (
+                  (c.updated_at is null and j.outreach->>'company_updated_at' is null)
+                  or c.updated_at = public.safe_timestamptz(j.outreach->>'company_updated_at')
+              )
              then j.outreach end as result
     from live w
     left join public.company_contacts c on c.domain = w.domain
     left join public.job_contacts j on j.source_table = w.source_table and j.job_id = w.job_id
 ), checked as (
-    select *, role <> 'unknown' and role = result->>'target_role'
-        and result->>'match_status' = 'matched'
-        and result->>'primary_email_verified' in ('verified','mx_valid')
-        and nullif(result->>'primary_email','') is not null as matched
+    select *,
+        coalesce(role <> 'unknown' and role = result->>'target_role', false) as role_ok,
+        coalesce(role <> 'unknown' and role = result->>'target_role'
+            and result->>'match_status' = 'matched'
+            and result->>'primary_email_verified' in ('verified','mx_valid')
+            and nullif(result->>'primary_email','') is not null, false) as matched
     from resolved
 )
 select source_table,job_id,published_at,company_name,domain,title,department,location,job_url,employee_count,
     case when role='founder' then 'startup_lt30' when employee_count between 30 and 300 then 'mid_30_300'
-         when employee_count>300 then 'enterprise_gt300' else 'unknown' end as size_bucket,
+         when employee_count between 301 and 5000000 then 'enterprise_gt300' else 'unknown' end as size_bucket,
     role as target_role,
     case when matched then result->>'primary_email' end as best_email,
     case when matched then result->>'source_provider' else 'none' end as best_email_source,
@@ -148,10 +243,11 @@ select source_table,job_id,published_at,company_name,domain,title,department,loc
     case when matched then result->>'confidence' else 'none' end as confidence,
     hiring_clue,enriched_at,
     coalesce(result->>'match_status','pending') as match_status, result->>'match_evidence' as match_evidence,
-    result->>'review_email' as review_email,
-    coalesce((result->>'restricted')::boolean,false) as outreach_restricted,
-    case when not matched and nullif(result->>'review_email','') is not null then result->>'primary_name' end as review_name,
-    case when not matched and nullif(result->>'review_email','') is not null then result->>'primary_title' end as review_title
+    case when role_ok then result->>'review_email' end as review_email,
+    case when lower(listing_result->>'restricted') in ('true','false')
+         then (listing_result->>'restricted')::boolean else false end as outreach_restricted,
+    case when role_ok and not matched and nullif(result->>'review_email','') is not null then result->>'primary_name' end as review_name,
+    case when role_ok and not matched and nullif(result->>'review_email','') is not null then result->>'primary_title' end as review_title
 from checked;
 revoke all on public.v_job_outreach_contacts from public, anon, authenticated;
 grant select on public.v_job_outreach_contacts to service_role;

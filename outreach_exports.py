@@ -5,6 +5,7 @@ import json
 import re
 from collections import defaultdict
 from pathlib import Path
+from urllib.parse import urlparse
 
 from contact_matching import classify_size, work_email
 
@@ -36,29 +37,77 @@ QUEUES = {
 }
 
 
+URL_FIELDS = frozenset({
+    "job_url", "company_website", "primary_linkedin_url", "company_linkedin_url",
+})
+
+
+def _is_truthy(value):
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"true", "1", "yes", "y"}
+
+
+def safe_http_url(value):
+    text = str(value or "").strip()
+    if not text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return ""
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return ""
+    return text
+
+
 def annotate_queue(rows):
     """Preserve the job's own warning and honor warnings on other listings for this person."""
     def address(row):
-        return (row.get("primary_email") or row.get("review_email") or "").strip().lower()
+        return str(
+            row.get("primary_email") or row.get("best_email") or row.get("review_email") or ""
+        ).strip().lower()
 
-    restricted = {address(r) for r in rows if r.get("restricted") or r.get("recipient_restricted")}
+    def is_restricted(row):
+        return (
+            _is_truthy(row.get("restricted"))
+            or _is_truthy(row.get("outreach_restricted"))
+            or _is_truthy(row.get("recipient_restricted"))
+        )
+
+    restricted = {address(r) for r in rows if is_restricted(r)}
     restricted.discard("")
     for row in rows:
         email = address(row)
         row["recipient_restricted"] = email in restricted
-        status = row.get("match_status")
-        check = row.get("primary_email_verified")
+        status = str(row.get("match_status") or "").strip()
+        check = str(row.get("primary_email_verified") or row.get("email_status") or "").strip().lower()
         role = classify_size(row.get("employee_count"))[1]
-        if row.get("restricted") or row["recipient_restricted"]:
+        domain = str(row.get("domain") or "").strip().lower()
+        primary_email = str(row.get("primary_email") or row.get("best_email") or "").strip()
+        review_email = str(row.get("review_email") or "").strip()
+        email_host = email.partition("@")[2]
+        if is_restricted(row) or row["recipient_restricted"]:
             queue = "restricted"
-        elif (role == "unknown" or row.get("target_role") != role or not row.get("domain")
-              or not work_email(email, row["domain"]) or check == "invalid" or row.get("mx_valid") is False):
+        elif (
+            role == "unknown"
+            or row.get("target_role") != role
+            or not domain
+            or not work_email(email, domain)
+            or check == "invalid"
+            or (row.get("mx_valid") is False and email_host == domain)
+        ):
             queue = "research"
-        elif status in {"job_lead", "department_lead"} and row.get("review_email"):
+        elif status in {"job_lead", "department_lead"} and review_email:
             queue = "review_role"
-        elif status == "verify_email" and row.get("review_email"):
+        elif status == "verify_email" and review_email:
             queue = "check_mailbox"
-        elif status == "matched" and row.get("primary_email") and check in {"verified", "mx_valid"}:
+        elif status == "matched" and primary_email and check in {"verified", "mx_valid"}:
             queue = "verified" if check == "verified" else "check_mailbox"
         else:
             queue = "research"
@@ -66,8 +115,10 @@ def annotate_queue(rows):
 
 
 def spreadsheet_value(value):
-    """Avoid spreadsheet formulas in scraped text, including after whitespace."""
-    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+    """Avoid spreadsheet formulas in scraped text, including after whitespace or bare tab/CR."""
+    if isinstance(value, str) and (
+        value.startswith(("\t", "\r")) or value.lstrip().startswith(("=", "+", "-", "@"))
+    ):
         return "'" + value
     return value
 
@@ -79,7 +130,10 @@ def write_csv(rows, path, fields=CSV_FIELDS):
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         for row in rows:
-            out = {k: spreadsheet_value(row.get(k)) for k in fields}
+            out = {
+                k: spreadsheet_value(safe_http_url(row.get(k)) if k in URL_FIELDS else row.get(k))
+                for k in fields
+            }
             if "alt_contacts_json" in fields:
                 alts = row.get("alt_contacts") or []
                 out["alt_contacts_count"] = len(alts)

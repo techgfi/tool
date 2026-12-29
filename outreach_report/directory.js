@@ -9,10 +9,13 @@
   const format = n => n.toLocaleString("en-US");
   const ref = r => jobs ? r.source_table + "/" + r.job_id : r.domain;
   const readable = s => String(s || "").replaceAll("_", " ");
-  const target = r => ({founder: "Founder", hiring_manager: "Hiring manager",
-    hiring_manager_or_ta: "Hiring manager", unknown: "Size unknown"})[r.target_role] || "Size unknown";
-  const mailbox = r => ({verified: "Verified address", mx_valid: "Domain only",
-    invalid: "Invalid", unverified: "Unverified", unknown: "Unchecked"})[r.primary_email_verified] || "Unchecked";
+  const targetLabels = {founder: "Founder", hiring_manager: "Hiring manager",
+    hiring_manager_or_ta: "Hiring manager", unknown: "Size unknown"};
+  const mailboxLabels = {verified: "Verified address", mx_valid: "Domain only",
+    invalid: "Invalid", unverified: "Unverified", unknown: "Unchecked"};
+  const own = (obj, key) => obj != null && Object.hasOwn(obj, key) ? obj[key] : undefined;
+  const target = r => own(targetLabels, r.target_role) || "Size unknown";
+  const mailbox = r => own(mailboxLabels, r.primary_email_verified) || "Unchecked";
   const reasons = {
     missing_headcount: "Company size unknown",
     missing_domain: "Employer domain missing",
@@ -21,6 +24,7 @@
     department_lead: "Department lead only",
     verify_email: "Mailbox unconfirmed",
   };
+  const reason = status => own(reasons, status) || "";
   const state = {queue: "", page: 0, sort: "", order: 1, open: null, focused: -1, results: []};
   const filters = jobs ? {
     "All results": () => true,
@@ -101,7 +105,7 @@
     const narrow = byId("status").value;
     const matched = rows.filter(r => (!role || role === r.target_role ||
       (role === "hiring_manager" && r.target_role === "hiring_manager_or_ta")) &&
-      filters[narrow](r) && searchIndex.get(r).includes(query));
+      (own(filters, narrow) || filters["All results"])(r) && searchIndex.get(r).includes(query));
     for (const tab of byId("queues").children) {
       const key = tab.dataset.queue;
       tab.setAttribute("aria-pressed", key === state.queue);
@@ -144,7 +148,7 @@
     if (r.job_url) source.append(link(r.job_url, "Open listing"));
     if (r.company_website) source.append(link(r.company_website, "Company site"));
     if (r.company_linkedin_url) source.append(link(r.company_linkedin_url, "Company profile"));
-    const decisions = section("Why this contact", r.match_evidence || reasons[r.match_status] || r.primary_title,
+    const decisions = section("Why this contact", r.match_evidence || reason(r.match_status) || r.primary_title,
       r.source_provider && "Source: " + r.source_label,
       r.headcount_source && "Company size from " + readable(r.headcount_source),
       r.last_error && "Last check: " + r.last_error);
@@ -192,8 +196,8 @@
     const address = r.primary_email || r.review_email;
     const contact = r.primary_name || address || (jobs ? "No address" : r.primary_title);
     cell(contact, r.primary_name && address || (address && r.primary_title) || "", "person");
-    cell(meta.queues[r.queue], r.restricted || r.recipient_restricted ? "See restriction" :
-      reasons[r.match_status] || (address ? mailbox(r) : r.source_label), "queue " + r.queue);
+    cell(own(meta.queues, r.queue) || "", r.restricted || r.recipient_restricted ? "See restriction" :
+      reason(r.match_status) || (address ? mailbox(r) : r.source_label), "queue " + r.queue);
     cell(jobs ? r.published_at : r.confidence, null, "date");
     const toggle = button(opened ? "−" : "+", () => expand(idx), "toggle");
     toggle.setAttribute("aria-label", "Details for " + (r.job_title || r.company_name) + " " + ref(r));
@@ -283,7 +287,7 @@
   }
   function csvCell(value) {
     let text = String(value ?? "");
-    if (/^\s*[=+\-@]/.test(text)) text = "'" + text;
+    if (/^[\t\r]|^\s*[=+\-@]/.test(text)) text = "'" + text;
     return '"' + text.replaceAll('"', '""') + '"';
   }
   function download() {
