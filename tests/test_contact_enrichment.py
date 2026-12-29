@@ -880,6 +880,16 @@ class TestBudgetFallbackAndExports(unittest.TestCase):
             self.assertEqual(json.loads(alt_rows[0]["alt_contacts_json"]), [{"name": "Alt", "email": "alt@sungrid.in"}])
 
 
+    def test_run_pipeline_imports_real_supabase_helper(self):
+        fake_db = MagicMock()
+        fake_db.table.return_value.select.return_value.order.return_value.order.return_value.gte.return_value.range.return_value.execute.return_value.data = []
+        fake_db.table.return_value.select.return_value.order.return_value.range.return_value.execute.return_value.data = []
+        with patch("scraper_utils.create_supabase_from_env", return_value=fake_db) as m:
+            summary = ce.run_pipeline(ce.parse_args(["--dry-run", "--days", "30"]))
+        m.assert_called_once()
+        self.assertEqual(summary["live_jobs"], 0)
+
+
 class TestZohoSync(unittest.TestCase):
     def test_missing_creds_clean_noop_exit(self):
         buf = io.StringIO()

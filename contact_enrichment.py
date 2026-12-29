@@ -3144,9 +3144,9 @@ def run_pipeline(args, db=None):
         return summary
 
     if db is None:
-        from scraper_utils import get_supabase_client
+        from scraper_utils import create_supabase_from_env
 
-        db = get_supabase_client()
+        db = create_supabase_from_env()
 
     now = datetime.now(timezone.utc)
     jobs = load_live_jobs(db, days=args.days)
