@@ -32,7 +32,7 @@ Open **Repo Settings → Environments → `api_key`**.
 | Secret | Purpose |
 | :--- | :--- |
 | `SUPABASE_URL` | Project URL (e.g. `https://<ref>.supabase.co`) |
-| `SUPABASE_KEY` | Service-role key used to read live jobs and upsert contacts |
+| `SUPABASE_SERVICE_ROLE_KEY` | **Required for writes:** `company_contacts`, `job_contacts`, and `enrichment_api_usage` have RLS enabled (`service_role` only). Workflow falls back to `SUPABASE_KEY` if set, which fails with `42501` when `SUPABASE_KEY` is the `anon` key. |
 
 ### Optional Enrichment API Secrets (leave blank for $0 mode)
 | Secret | Free-tier default cap | Notes |
