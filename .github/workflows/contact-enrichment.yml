@@ -23,7 +23,7 @@ on:
       skip_paid:
         description: "Skip Apollo, Hunter, and Snov calls (free signals only)"
         type: boolean
-        default: true
+        default: false
       sync_zoho:
         description: "Run Zoho Sheet sync preview on dry_run (always runs live when creds exist)"
         type: boolean
@@ -105,7 +105,7 @@ jobs:
           SKIP_FREE_HEADCOUNT: ${{ inputs.skip_free_headcount || 'false' }}
           SKIP_WEB_DISCOVERY: ${{ inputs.skip_web_discovery || 'false' }}
           SKIP_LLM: ${{ inputs.skip_llm || 'false' }}
-          SKIP_PAID: ${{ inputs.skip_paid }}
+          SKIP_PAID: ${{ inputs.skip_paid || 'false' }}
           SMOKE_TEST: ${{ inputs.smoke_test || 'false' }}
         run: |
           mkdir -p artifacts
