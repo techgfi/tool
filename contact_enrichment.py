@@ -1827,7 +1827,26 @@ def _wikidata_entity_claims(claims, prop):
     return [st for st in (claims.get(prop) or []) if st.get("rank") != "deprecated"]
 
 
-def _wikidata_best_headcount(claims):
+def _record_headcount_evidence(store, source, *, count=None, lo=None, hi=None, url=None, raw_text=None):
+    """Append one bounded, non-empty headcount evidence entry (max 5 per source)."""
+    if not source:
+        return
+    c = _parse_int_count(count) if count is not None else None
+    mn = _parse_int_count(lo) if lo is not None else None
+    mx = _parse_int_count(hi) if hi is not None else None
+    if c is not None and mn == c and mx == c:
+        mn = mx = None
+    clean_url = str(url).strip() if isinstance(url, str) and url.strip() else None
+    clean_text = re.sub(r"\s+", " ", raw_text).strip()[:200] if isinstance(raw_text, str) and raw_text.strip() else None
+    if c is None and mn is None and mx is None and clean_url is None and clean_text is None:
+        return
+    entry = {"count": c, "min": mn, "max": mx, "url": clean_url, "raw_text": clean_text}
+    bucket = store.setdefault(source, [])
+    if entry not in bucket and len(bucket) < 5:
+        bucket.append(entry)
+
+
+def _wikidata_best_headcount_detail(claims):
     best = None
     for st in _wikidata_entity_claims(claims, "P1128"):
         try:
@@ -1848,7 +1867,11 @@ def _wikidata_best_headcount(claims):
         key = (pit, rank_score)
         if best is None or key > best[0]:
             best = (key, count)
-    return best[1] if best else None
+    return (best[1], best[0][0][0] or None) if best else (None, None)
+
+
+def _wikidata_best_headcount(claims):
+    return _wikidata_best_headcount_detail(claims)[0]
 
 
 def _wikidata_stale_headcount_bands(claims):
@@ -2031,8 +2054,21 @@ def fetch_wikidata_company(domain, company_name="", session=None):
 
         verified.sort(reverse=True)
         _, chosen_qid, chosen_claims = verified[0]
-        emp_count = _wikidata_best_headcount(chosen_claims)
+        emp_count, emp_year = _wikidata_best_headcount_detail(chosen_claims)
         size_bands = [] if emp_count is not None else _wikidata_stale_headcount_bands(chosen_claims)
+        wd_hc_evidence = {}
+        wd_url = f"https://www.wikidata.org/wiki/{chosen_qid}"
+        if emp_count is not None:
+            _record_headcount_evidence(
+                wd_hc_evidence, "wikidata", count=emp_count, url=wd_url,
+                raw_text=f"P1128={emp_count} ({emp_year})" if emp_year else f"P1128={emp_count}",
+            )
+        elif size_bands:
+            lo, hi = size_bands[0]
+            _record_headcount_evidence(
+                wd_hc_evidence, "wikidata", lo=lo, hi=hi, url=wd_url,
+                raw_text=f"stale P1128 floor {lo}+",
+            )
         company_li = _wikidata_best_linkedin(chosen_claims)
         ceo_qids = _wikidata_person_qids(chosen_claims, "P169", skip_ended=True)
         # A separate CEO does not rule out living co-founders.
@@ -2108,6 +2144,7 @@ def fetch_wikidata_company(domain, company_name="", session=None):
             "qid": chosen_qid,
             "employee_count": emp_count,
             "size_bands": size_bands,
+            "headcount_evidence": wd_hc_evidence,
             "company_linkedin_url": company_li,
             "people": people,
         }
@@ -2134,6 +2171,7 @@ def crawl_company_site(
             return {
                 "emails": [],
                 "company_linkedin_url": None,
+                "company_linkedin_source": None,
                 "person_linkedin_urls": [],
                 "people": [],
                 "employee_count": None,
@@ -2152,6 +2190,7 @@ def crawl_company_site(
         company_lis = []
         seen_company_li = set()
         jsonld_company_lis = []
+        company_li_sources = {}
         person_lis = []
         seen_person_li = set()
         people_by_name = {}
@@ -2162,6 +2201,7 @@ def crawl_company_site(
         spa_counts = set()
         bands = set()
         text_counts = set()
+        hc_evidence = {}
         pages_fetched = 0
         seen_body_hashes = set()
         home_body_hash = None
@@ -2171,15 +2211,19 @@ def crawl_company_site(
         spa_payload_types = set()
         site_excerpt_parts = []
 
-        def _add_company_li(raw_li, from_jsonld=False):
+        def _add_company_li(raw_li, src="site_crawl"):
             li = _clean_linkedin(raw_li)
             if not li or "/company/" not in li:
                 return
             if li not in seen_company_li:
                 seen_company_li.add(li)
                 company_lis.append(li)
-            if from_jsonld and li not in jsonld_company_lis:
-                jsonld_company_lis.append(li)
+            if src == "jsonld":
+                if li not in jsonld_company_lis:
+                    jsonld_company_lis.append(li)
+                company_li_sources[li] = "jsonld"
+            else:
+                company_li_sources.setdefault(li, src)
 
         def _merge_spa_result(spa_res, fallback_url=""):
             nonlocal spa_build_id
@@ -2190,8 +2234,11 @@ def crawl_company_site(
             spa_cms_hints.update(spa_res.get("cms_hints") or ())
             spa_payload_types.update(spa_res.get("payload_types") or ())
             if spa_res.get("company_linkedin_url"):
-                _add_company_li(spa_res["company_linkedin_url"])
-            spa_counts.update(spa_res.get("headcount_claims") or ())
+                _add_company_li(spa_res["company_linkedin_url"], src="spa")
+            spa_hc = spa_res.get("headcount_claims") or ()
+            spa_counts.update(spa_hc)
+            for n in sorted(spa_hc):
+                _record_headcount_evidence(hc_evidence, "spa", count=n, url=fallback_url)
             for band in spa_res.get("size_bands") or ():
                 if isinstance(band, (list, tuple)) and len(band) == 2:
                     bands.add((int(band[0]), int(band[1])))
@@ -2235,9 +2282,11 @@ def crawl_company_site(
             public_url = urlunparse((source.scheme, source.netloc, source.path, "", "", ""))
             jld = parse_jsonld_and_meta(html, company_name=company_name, domain=domain)
             structured_counts.update(jld["headcount_claims"])
+            for n in jld["headcount_claims"]:
+                _record_headcount_evidence(hc_evidence, "jsonld", count=n, url=public_url)
             bands.update(jld["size_bands"])
             for li in jld.get("company_linkedin_urls") or ():
-                _add_company_li(li, from_jsonld=True)
+                _add_company_li(li, src="jsonld")
             for em in jld["emails"]:
                 if em not in seen_emails and _matches_company_email_domain(em.split("@", 1)[1], domain):
                     seen_emails.add(em)
@@ -2267,8 +2316,10 @@ def crawl_company_site(
             # Only pull site_text headcount from homepage / about / company / careers pages,
             # avoiding prior-employer bios on /people and /leadership.
             if _HEADCOUNT_ALLOWED_PATH_RE.match(path):
-                text_counts.update(_headcounts(jld["meta_text"]))
-                text_counts.update(_headcounts(text))
+                page_text_counts = _headcounts(jld["meta_text"]) | _headcounts(text)
+                text_counts.update(page_text_counts)
+                for n in sorted(page_text_counts):
+                    _record_headcount_evidence(hc_evidence, "site_text", count=n, url=public_url)
                 bands.update(_size_bands(text))
                 bands.update(_size_bands(jld["meta_text"]))
 
@@ -2442,6 +2493,7 @@ def crawl_company_site(
         company_li = _pick_best_company_linkedin(
             jsonld_company_lis or company_lis, company_name=company_name, domain=domain
         )
+        company_li_source = company_li_sources.get(company_li) if company_li else None
 
         # Prefer domain emails and recruiting inboxes ahead of generic info/contact emails.
         emails.sort(
@@ -2455,17 +2507,25 @@ def crawl_company_site(
 
         counts = structured_counts | spa_counts | text_counts
         emp_count = next(iter(counts)) if len(counts) == 1 else None
-        hc_source = ("jsonld" if structured_counts else "site_text") if emp_count else None
+        hc_source = (
+            ("jsonld" if structured_counts else ("spa" if spa_counts else "site_text"))
+            if emp_count else None
+        )
 
         return {
             "emails": emails,
             "email_sources": sources,
             "company_linkedin_url": company_li,
+            "company_linkedin_source": company_li_source,
             "person_linkedin_urls": person_lis[:8],
             "people": list(people_by_name.values()),
             "excluded_people": excluded_people,
             "excluded_emails": sorted(excluded_emails),
             "headcount_claims": sorted(counts),
+            "structured_counts": sorted(structured_counts),
+            "spa_counts": sorted(spa_counts),
+            "text_counts": sorted(text_counts),
+            "headcount_evidence": hc_evidence,
             "size_bands": sorted(bands),
             "employee_count": emp_count,
             "headcount_source": hc_source,
@@ -3444,6 +3504,7 @@ def _fetch_free_signals(
     site_info = {
         "emails": [],
         "company_linkedin_url": None,
+        "company_linkedin_source": None,
         "people": [],
         "excluded_people": [],
         "excluded_emails": [],
@@ -3715,21 +3776,25 @@ def enrich_company(
 
     if wikidata_info.get("qid"):
         site_info["wikidata_qid"] = wikidata_info["qid"]
+    company_li_source = site_info.get("company_linkedin_source") if site_info.get("company_linkedin_url") else None
     if wikidata_info.get("company_linkedin_url") and not site_info.get("company_linkedin_url"):
         site_info["company_linkedin_url"] = wikidata_info["company_linkedin_url"]
+        company_li_source = "wikidata"
     if wikidata_info.get("people"):
         candidates.extend(wikidata_info["people"])
 
     old = info.get("existing") or {}
     if mx_valid is None:
         mx_valid = old.get("mx_valid")
-    if not site_info.get("company_linkedin_url"):
+    if not site_info.get("company_linkedin_url") and old.get("company_linkedin_url"):
         site_info["company_linkedin_url"] = old.get("company_linkedin_url")
+        company_li_source = "cached"
 
     free_hc_info = site_info.get("free_headcount") or {}
     web_info = site_info.get("web_discovery") or {}
     if web_info.get("company_linkedin_url") and not site_info.get("company_linkedin_url"):
         site_info["company_linkedin_url"] = web_info["company_linkedin_url"]
+        company_li_source = "web_search"
 
     prior_discovery = old.get("discovery") if isinstance(old.get("discovery"), dict) else {}
     merged_email_sources = dict(prior_discovery.get("email_sources") or {})
@@ -3748,6 +3813,7 @@ def enrich_company(
                 blocked.add(em)
 
     claims = {}
+    headcount_evidence = {}
     free_hc_reported_bands = []
     free_hc_listing_bands = []
     free_hc_by_source = defaultdict(list)
@@ -3757,6 +3823,10 @@ def enrich_company(
         f_src = fc.get("source") or "free_headcount"
         if count := _parse_int_count(fc.get("count")):
             free_hc_by_source[f_src].append(count)
+            _record_headcount_evidence(
+                headcount_evidence, f_src, count=count,
+                url=fc.get("source_url"), raw_text=fc.get("raw_text"),
+            )
         elif fc.get("min") is not None and fc.get("max") is not None:
             lo = _parse_int_count(fc.get("min"))
             hi = _parse_int_count(fc.get("max"))
@@ -3765,10 +3835,48 @@ def enrich_company(
                     free_hc_listing_bands.append((lo, hi))
                 else:
                     free_hc_reported_bands.append((lo, hi))
+                _record_headcount_evidence(
+                    headcount_evidence, f_src, lo=lo, hi=hi,
+                    url=fc.get("source_url"), raw_text=fc.get("raw_text"),
+                )
 
+    for ev_map in (site_info.get("headcount_evidence"), wikidata_info.get("headcount_evidence")):
+        if isinstance(ev_map, dict):
+            for src_k, entries in ev_map.items():
+                for ev in entries or ():
+                    if isinstance(ev, dict):
+                        _record_headcount_evidence(
+                            headcount_evidence, src_k,
+                            count=ev.get("count"), lo=ev.get("min"), hi=ev.get("max"),
+                            url=ev.get("url"), raw_text=ev.get("raw_text"),
+                        )
+    if not wikidata_info.get("headcount_evidence") and wikidata_info.get("qid"):
+        wd_url = f"https://www.wikidata.org/wiki/{wikidata_info['qid']}"
+        if wd_cnt := _parse_int_count(wikidata_info.get("employee_count")):
+            _record_headcount_evidence(headcount_evidence, "wikidata", count=wd_cnt, url=wd_url, raw_text=f"P1128={wd_cnt}")
+        for lo, hi in wikidata_info.get("size_bands") or ():
+            _record_headcount_evidence(headcount_evidence, "wikidata", lo=lo, hi=hi, url=wd_url)
+    for ev in info.get("llm_headcount_evidence") or ():
+        if isinstance(ev, dict) and ev.get("status") == "ok":
+            _record_headcount_evidence(
+                headcount_evidence, ev.get("source") or "llm_jd",
+                count=ev.get("count"), lo=ev.get("min"), hi=ev.get("max"),
+                url=ev.get("source_url") or ev.get("url"), raw_text=ev.get("raw_text"),
+            )
+
+    has_split_site_counts = any(k in site_info for k in ("structured_counts", "spa_counts", "text_counts"))
+    site_claim_sources = (
+        [
+            ("jsonld", site_info.get("structured_counts") or ()),
+            ("spa", site_info.get("spa_counts") or ()),
+            ("site_text", site_info.get("text_counts") or ()),
+        ]
+        if has_split_site_counts
+        else [(site_info.get("headcount_source") or "site_text",
+               site_info.get("headcount_claims") or [site_info.get("employee_count")])]
+    )
     claim_sources = [
-        (site_info.get("headcount_source") or "site_text",
-         site_info.get("headcount_claims") or [site_info.get("employee_count")]),
+        *site_claim_sources,
         ("wikidata", [wikidata_info.get("employee_count")]),
         ("company_description", info.get("company_description", ())),
         ("job_description", info.get("job_description", ())),
@@ -3821,6 +3929,13 @@ def enrich_company(
                 if llm_counts:
                     claims["llm_site"] = llm_counts
                     distinct.update(llm_counts)
+                for ev in llm_site_info.get("claims") or ():
+                    if isinstance(ev, dict) and ev.get("status") == "ok":
+                        _record_headcount_evidence(
+                            headcount_evidence, ev.get("source") or "llm_site",
+                            count=ev.get("count"), lo=ev.get("min"), hi=ev.get("max"),
+                            url=ev.get("source_url") or ev.get("url"), raw_text=ev.get("raw_text"),
+                        )
                 for b in llm_site_info.get("size_bands") or ():
                     if isinstance(b, (list, tuple)) and len(b) == 2:
                         lo, hi = _parse_int_count(b[0]), _parse_int_count(b[1])
@@ -3840,12 +3955,24 @@ def enrich_company(
     prior_source = old.get("headcount_source")
     prior = _parse_int_count(old.get("employee_count"))
     if (prior and prior_source in {"wikidata", "snov", "apollo", "jsonld", "sec_edgar", "companies_house", "nordic_registry", "wikipedia"}
-            and set(claims) <= {"site_text", "company_description", "job_description", "llm_site", "llm_jd"}):
+            and set(claims) <= {"site_text", "spa", "company_description", "job_description", "llm_site", "llm_jd"}):
         if distinct or listing_bands or site_bands or reported_bands:
             claims["cached"] = [prior]
         distinct.add(prior)
         if distinct == {prior}:
             headcount_source = prior_source
+        prior_ev = prior_discovery.get("headcount_evidence")
+        ev_target = prior_source if distinct == {prior} else "cached"
+        if isinstance(prior_ev, dict) and prior_ev.get(prior_source):
+            for ev in prior_ev[prior_source]:
+                if isinstance(ev, dict):
+                    _record_headcount_evidence(
+                        headcount_evidence, ev_target,
+                        count=ev.get("count"), lo=ev.get("min"), hi=ev.get("max"),
+                        url=ev.get("url"), raw_text=ev.get("raw_text"),
+                    )
+        elif ev_target == "cached":
+            _record_headcount_evidence(headcount_evidence, "cached", count=prior)
     bounds = {}
     if len(distinct) == 1:
         employee_count, headcount_source = next(iter(distinct)), headcount_source or next(iter(claims))
@@ -3930,42 +4057,46 @@ def enrich_company(
     site_info["email_sources"] = merged_email_sources
 
     email_host_mx_cache = {domain: mx_valid}
-    if hunter and not hunter.disabled:
-        verify_attempts = 0
-        for bucket in (candidates, site_people, job_managers):
-            for person in bucket:
-                email = work_email(person.get("email"), domain)
-                if not email:
-                    continue
-                if email in checks:
-                    person["email_status"] = checks[email]
-                    continue
-                email_host = email.partition("@")[2]
-                if email_host not in email_host_mx_cache:
-                    if _matches_company_email_domain(email_host, domain):
-                        try:
-                            email_host_mx_cache[email_host] = (
-                                check_mx_details(email_host, session=session)[0]
-                                if check_mx is _DEFAULT_CHECK_MX
-                                else check_mx(email_host, session=session)
-                            )
-                        except Exception:
-                            email_host_mx_cache[email_host] = None
-                    else:
+    hunter_ready = bool(hunter and not hunter.disabled)
+    verify_attempts = 0
+    for bucket in (candidates, site_people, job_managers):
+        for person in bucket:
+            email = work_email(person.get("email"), domain)
+            if not email:
+                continue
+            email_host = email.partition("@")[2]
+            if email_host not in email_host_mx_cache:
+                if _matches_company_email_domain(email_host, domain):
+                    try:
+                        email_host_mx_cache[email_host] = (
+                            check_mx_details(email_host, session=session)[0]
+                            if check_mx is _DEFAULT_CHECK_MX
+                            else check_mx(email_host, session=session)
+                        )
+                    except Exception:
                         email_host_mx_cache[email_host] = None
-                host_mx = email_host_mx_cache[email_host]
-                if host_mx is not True:
-                    continue
-                if (candidate_status(person, email_host, host_mx) != "mx_valid"
-                        or not matches_target(person.get("title"), target_role, departments)):
-                    continue
-                if verify_attempts >= MAX_HUNTER_VERIFICATIONS_PER_DOMAIN:
-                    continue
-                verify_attempts += 1
-                verdict = hunter.verify_email(email)
-                if verdict:
-                    checks[email] = verdict
-                    person["email_status"] = verdict
+                else:
+                    email_host_mx_cache[email_host] = None
+            if not hunter_ready:
+                continue
+            if email in checks:
+                person["email_status"] = checks[email]
+                continue
+            host_mx = email_host_mx_cache[email_host]
+            if host_mx is not True:
+                continue
+            # Check raw normalized status so Hunter can also verify the 6 free
+            # routes that candidate_status() caps at "unverified" until checked.
+            if (normalize_email_status(person.get("email_status"), email, host_mx) != "mx_valid"
+                    or not matches_target(person.get("title"), target_role, departments)):
+                continue
+            if verify_attempts >= MAX_HUNTER_VERIFICATIONS_PER_DOMAIN:
+                continue
+            verify_attempts += 1
+            verdict = hunter.verify_email(email)
+            if verdict:
+                checks[email] = verdict
+                person["email_status"] = verdict
 
     def _has_direct():
         if (target_role == "hiring_manager" and info.get("all_jobs_have_manager") and mx_valid is True
@@ -3992,6 +4123,7 @@ def enrich_company(
             )
             if count := _parse_int_count(emp):
                 claims["apollo"] = [count]
+                _record_headcount_evidence(headcount_evidence, "apollo", count=count, raw_text="organizations/enrich")
                 if bounds and not bounds["employee_min"] <= count <= bounds["employee_max"]:
                     employee_count, headcount_source = None, "conflict"
                     hunter_snov_allowed = False
@@ -4006,6 +4138,7 @@ def enrich_company(
                 attempted_managers.update(m_used)
             if ap_li and not site_info.get("company_linkedin_url"):
                 site_info["company_linkedin_url"] = ap_li
+                company_li_source = "apollo"
             candidates.extend(ap_cands)
         except Exception as exc:
             errors.append(f"apollo:{type(exc).__name__}")
@@ -4031,6 +4164,7 @@ def enrich_company(
             )
             if target_role == "unknown" and (count := _parse_int_count(snov_emp)):
                 claims["snov"] = [count]
+                _record_headcount_evidence(headcount_evidence, "snov", count=count, raw_text="v2/domain-search")
                 if bounds and not bounds["employee_min"] <= count <= bounds["employee_max"]:
                     employee_count, headcount_source = None, "conflict"
                 else:
@@ -4084,6 +4218,9 @@ def enrich_company(
             "version": 3,
             "site_search_version": prior_discovery.get("site_search_version") if skip_site_crawl else 1,
             "headcount_claims": claims,
+            **({"headcount_evidence": headcount_evidence} if headcount_evidence else {}),
+            "company_linkedin_source": company_li_source if picked.get("company_linkedin_url") else None,
+            "mx_hosts": {h: v for h, v in email_host_mx_cache.items() if isinstance(v, bool)},
             "email_sources": {
                 person["email"]: url
                 for person in [*site_info.get("people", []), *candidates]
@@ -4284,8 +4421,10 @@ def _run_enrichment_core(
     for domain, info in groups.items():
         row = existing_map.get(domain, {})
         count = _parse_int_count(row.get("employee_count"))
-        if (not row.get("manual_override") and row.get("headcount_source") == "apollo"
-                and count and count < 30 and len(info["job_titles"]) > count):
+        prior_discovery = row.get("discovery") if isinstance(row.get("discovery"), dict) else {}
+        if (not row.get("manual_override") and row.get("headcount_source") == "apollo" and count
+                and ((count <= 2 and not prior_discovery.get("free_headcount_statuses"))
+                     or (count < 30 and len(info["job_titles"]) > count))):
             invalidated.add(domain)
             existing_map[domain] = {**row, "employee_count": None, "headcount_source": None,
                                     "enriched_at": None}
@@ -4325,6 +4464,8 @@ def _run_enrichment_core(
                         groups[dom].setdefault("llm_headcount_claims", defaultdict(list))["llm_jd"].extend(
                             llm_jd["headcount_claims"]
                         )
+                    if llm_jd.get("claims"):
+                        groups[dom].setdefault("llm_headcount_evidence", []).extend(llm_jd["claims"])
                     if llm_jd.get("size_bands"):
                         groups[dom]["listing_bands"].update(
                             (int(b[0]), int(b[1])) for b in llm_jd["size_bands"]

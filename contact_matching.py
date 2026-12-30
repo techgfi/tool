@@ -1094,7 +1094,9 @@ def company_candidates(company):
         return [{**primary, "provider": "manual"}]
     return [
         person for person in [primary, *(company.get("alt_contacts") or [])]
-        if isinstance(person, dict) and person.get("provider") not in {"jd_consensus", "jd_direct", "jd_founder", "llm_jd"}
+        if isinstance(person, dict) and person.get("provider") not in {
+            "jd_consensus", "jd_direct", "jd_founder", "jd_named_manager", "llm_jd",
+        }
         and (person.get("title") or person.get("email"))
     ]
 
@@ -1117,6 +1119,8 @@ def select_job_contact(job, jd, company):
         outcome["match_status"] = "missing_domain" if not domain else "missing_headcount"
         return outcome
 
+    discovery = company.get("discovery") if isinstance(company.get("discovery"), dict) else {}
+    mx_hosts = discovery.get("mx_hosts") if isinstance(discovery.get("mx_hosts"), dict) else {}
     people = list(jd.get("candidates", ())) + company_candidates(company)
     manager_names = {name.casefold() for name in jd.get("manager_names", ())}
     blocked = {
@@ -1151,10 +1155,14 @@ def select_job_contact(job, jd, company):
         email = work_email(person.get("email"), domain)
         if not email or email in blocked or email in jd.get("blocked_emails", ()):
             continue
-        verdict = (company.get("discovery") or {}).get("checks", {}).get(email)
+        verdict = discovery.get("checks", {}).get(email)
         if verdict:
             person = {**person, "email_status": verdict}
-        status = candidate_status({**person, "email": email}, domain, company.get("mx_valid"))
+        email_host = email.partition("@")[2]
+        if email_host != domain and isinstance(mx_hosts.get(email_host), bool):
+            status = candidate_status({**person, "email": email}, email_host, mx_hosts[email_host])
+        else:
+            status = candidate_status({**person, "email": email}, domain, company.get("mx_valid"))
         if status == "invalid":
             continue
         if source == "site_name_match" and status != "verified":
@@ -1173,23 +1181,32 @@ def select_job_contact(job, jd, company):
         seen.add(email)
         contact = outcome.copy()
         matched = kind == "matched"
+        provider = person.get("provider")
+        if not matched:
+            email_type = "none"
+        elif role == "founder":
+            email_type = "founder_or_exec"
+        elif provider in {"jd_direct", "jd_named_manager", "llm_jd"}:
+            email_type = "hiring_manager_jd"
+        else:
+            email_type = "direct_named"
         contact.update(
             primary_name=person.get("name"), primary_title=person["title"],
             primary_email=email if matched else None, review_email=None if matched else email,
             primary_linkedin_url=_clean_linkedin(person.get("linkedin_url")) or None,
-            primary_email_type=("founder_or_exec" if role == "founder" else "hiring_manager_jd") if matched else "none",
-            primary_email_verified=status, source_provider=person.get("provider"),
+            primary_email_type=email_type,
+            primary_email_verified=status, source_provider=provider,
             match_status=kind, match_evidence=person.get("evidence") or person["title"],
             confidence=_compute_confidence("direct_named", status, None) if matched else "low",
         )
-        if source and (
-            source in {
+        if provider and (
+            provider in {
                 "site_crawl", "jsonld", "site_name_match",
                 "llm_site", "llm_jd", "github_public", "web_search", "web_press_release",
             }
-            or source.startswith("spa_")
+            or provider.startswith("spa_")
         ):
-            page = (company.get("discovery") or {}).get("email_sources", {}).get(email) or person.get("source_url")
+            page = discovery.get("email_sources", {}).get(email) or person.get("source_url")
             if page and page not in str(contact["match_evidence"] or ""):
                 contact["match_evidence"] = f"{contact['match_evidence']} · {page}"
         contacts.append(contact)

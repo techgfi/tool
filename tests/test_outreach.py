@@ -1289,3 +1289,158 @@ class ContractAndHardeningTests(unittest.TestCase):
         }, clear=True), patch("supabase.create_client") as mock_create:
             su.create_supabase_from_env()
             mock_create.assert_called_once_with("https://example.supabase.co", "fallback-key")
+
+
+class MatchingFixesTests(unittest.TestCase):
+    def test_company_candidates_skips_jd_named_manager(self):
+        from contact_matching import company_candidates, select_job_contact
+
+        company = cached(
+            80,
+            primary_name="Maya Sen", primary_title="Reporting Manager",
+            primary_email="maya@northgrid.io", primary_email_verified="verified",
+            source_provider="jd_named_manager",
+            alt_contacts=[
+                {"name": "Alex Wu", "title": "Reporting Manager",
+                 "email": "alex@northgrid.io", "email_status": "verified",
+                 "provider": "jd_named_manager"},
+                {"name": "Sam Lee", "title": "Head of Engineering",
+                 "email": "sam@northgrid.io", "email_status": "verified",
+                 "provider": "apollo"},
+            ],
+        )
+        self.assertEqual([p["email"] for p in company_candidates(company)], ["sam@northgrid.io"])
+
+        # Cached jd_named_manager must not leak into an unrelated listing that happens to name Maya/Alex;
+        # the remaining apollo contact still resolves as a department_lead.
+        leaked = select_job_contact(
+            listing(), {"domain": DOMAIN, "manager_names": ["Maya Sen", "Alex Wu"]}, company,
+        )
+        self.assertEqual(leaked["match_status"], "department_lead")
+        self.assertIsNone(leaked["primary_email"])
+        self.assertEqual(leaked["review_email"], "sam@northgrid.io")
+
+        # Live listing candidate with provider=jd_named_manager still resolves normally.
+        live = select_job_contact(
+            listing(),
+            {"domain": DOMAIN, "manager_names": ["Maya Sen"], "candidates": [{
+                "name": "Maya Sen", "title": "Reporting Manager",
+                "email": "maya@northgrid.io", "email_status": "verified",
+                "provider": "jd_named_manager",
+            }]},
+            cached(80),
+        )
+        self.assertEqual(live["match_status"], "matched")
+        self.assertEqual(live["primary_email"], "maya@northgrid.io")
+        self.assertEqual(live["primary_email_type"], "hiring_manager_jd")
+
+    def test_select_job_contact_uses_discovery_mx_hosts_for_subdomains(self):
+        from contact_matching import select_job_contact
+
+        jd = {"domain": DOMAIN, "candidates": [{
+            "name": "Maya Sen", "title": "Hiring Manager",
+            "email": f"maya@careers.{DOMAIN}", "provider": "jd_direct",
+        }]}
+        company = cached(80, mx_valid=False, discovery={
+            "mx_hosts": {f"careers.{DOMAIN}": True, f"dead.{DOMAIN}": False},
+        })
+        picked = select_job_contact(listing(), jd, company)
+        self.assertEqual(picked["match_status"], "matched")
+        self.assertEqual(picked["primary_email"], f"maya@careers.{DOMAIN}")
+        self.assertEqual(picked["primary_email_verified"], "mx_valid")
+        self.assertEqual(picked["confidence"], "medium")
+
+        dead = select_job_contact(listing(), {"domain": DOMAIN, "candidates": [{
+            "name": "Bob Roy", "title": "Hiring Manager",
+            "email": f"bob@dead.{DOMAIN}", "provider": "jd_direct",
+        }]}, company)
+        self.assertEqual(dead["match_status"], "missing_contact")
+        self.assertIsNone(dead["primary_email"])
+
+        # Legacy row without discovery.mx_hosts and non-bool values preserve existing behavior.
+        for bad_mx in ({}, {"mx_hosts": {f"careers.{DOMAIN}": 1}}, {"mx_hosts": {f"careers.{DOMAIN}": "true"}}):
+            with self.subTest(discovery=bad_mx):
+                res = select_job_contact(listing(), jd, cached(80, mx_valid=True, discovery=bad_mx))
+                self.assertEqual(res["match_status"], "verify_email")
+                self.assertEqual(res["primary_email_verified"], "unverified")
+
+        # Parent-domain email keeps company["mx_valid"] even if discovery.mx_hosts has the parent key.
+        parent = select_job_contact(listing(), {"domain": DOMAIN, "candidates": [{
+            "name": "Eve Ng", "title": "Hiring Manager",
+            "email": f"eve@{DOMAIN}", "provider": "jd_direct",
+        }]}, cached(80, mx_valid=False, discovery={"mx_hosts": {DOMAIN: True}}))
+        self.assertEqual(parent["match_status"], "missing_contact")
+
+    def test_select_job_contact_primary_email_type_reflects_source_provider(self):
+        from contact_matching import select_job_contact
+
+        for provider in ("jd_direct", "jd_named_manager", "llm_jd"):
+            with self.subTest(jd_provider=provider):
+                res = select_job_contact(
+                    listing(),
+                    {"domain": DOMAIN, "manager_names": ["Maya Sen"], "candidates": [{
+                        "name": "Maya Sen", "title": "Hiring Manager",
+                        "email": f"maya@{DOMAIN}", "email_status": "verified",
+                        "provider": provider,
+                    }]},
+                    cached(80, discovery={"checks": {f"maya@{DOMAIN}": "verified"}}),
+                )
+                self.assertEqual(res["match_status"], "matched")
+                self.assertEqual(res["primary_email_type"], "hiring_manager_jd")
+
+        for provider in ("apollo", "hunter", "snov", "site_crawl", "jsonld", "spa_json", "manual"):
+            with self.subTest(non_jd_provider=provider):
+                company = cached(
+                    80,
+                    primary_name="Maya Sen", primary_title="Head of Engineering",
+                    primary_email=f"maya@{DOMAIN}", primary_email_verified="verified",
+                    source_provider=provider,
+                    manual_override=(provider == "manual"),
+                )
+                res = select_job_contact(
+                    listing(), {"domain": DOMAIN, "manager_names": ["Maya Sen"]}, company,
+                )
+                self.assertEqual(res["match_status"], "matched")
+                self.assertEqual(res["source_provider"], provider)
+                self.assertEqual(res["primary_email_type"], "direct_named")
+
+        founder = select_job_contact(
+            listing(),
+            {"domain": DOMAIN, "candidates": [{
+                "name": "Una Rao", "title": "Co-Founder",
+                "email": f"una@{DOMAIN}", "email_status": "verified",
+                "provider": "apollo",
+            }]},
+            cached(12),
+        )
+        self.assertEqual(founder["match_status"], "matched")
+        self.assertEqual(founder["primary_email_type"], "founder_or_exec")
+
+        unmatched = select_job_contact(
+            listing(),
+            {"domain": DOMAIN, "candidates": [{
+                "name": "Maya Sen", "title": "Hiring Manager",
+                "email": f"maya@{DOMAIN}", "provider": "jd_direct",
+            }]},
+            cached(80, mx_valid=None),
+        )
+        self.assertEqual(unmatched["match_status"], "verify_email")
+        self.assertEqual(unmatched["primary_email_type"], "none")
+
+        # Winning contact's own provider (not the last iterated candidate) governs email_sources attachment.
+        ev_res = select_job_contact(
+            listing(),
+            {"domain": DOMAIN, "manager_names": ["Maya Sen", "Sam Lee"], "candidates": [
+                {"name": "Maya Sen", "title": "Head of Engineering",
+                 "email": f"maya@{DOMAIN}", "email_status": "verified", "provider": "site_crawl"},
+                {"name": "Sam Lee", "title": "Head of Engineering",
+                 "email": f"sam@{DOMAIN}", "email_status": "verified", "provider": "apollo"},
+            ]},
+            cached(80, discovery={"email_sources": {
+                f"maya@{DOMAIN}": f"https://{DOMAIN}/team",
+                f"sam@{DOMAIN}": f"https://{DOMAIN}/other",
+            }}),
+        )
+        by_email = {c["primary_email"]: c for c in [ev_res, *ev_res["additional_contacts"]]}
+        self.assertIn(f"https://{DOMAIN}/team", by_email[f"maya@{DOMAIN}"]["match_evidence"])
+        self.assertNotIn(f"https://{DOMAIN}/other", by_email[f"sam@{DOMAIN}"]["match_evidence"])

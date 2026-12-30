@@ -1,6 +1,6 @@
 # Contact Enrichment Operator Guide
 
-Automated daily pipeline that resolves every live job posting to **founders and co-founders** (companies `<30` employees) or **hiring managers for that opening** (`>=30` employees), stores all evidence and decisions in Supabase, and syncs a live **Job Outreach** tab to Zoho Sheet (leaving the existing `Contacts` tab intact).
+Automated daily pipeline that resolves every live job posting to **founders and co-founders** (companies `<30` employees) or **hiring managers for that opening** (`>=30` employees), stores all evidence and decisions in Supabase, and syncs a live **Job Outreach** tab to Zoho Sheet (leaving the legacy `Contacts` tab frozen and untouched — rename it to `Contacts (Legacy)` in Zoho if desired).
 
 Because this repository is public, GitHub Actions logs and uploaded artifacts contain **counts and run health only** — never contact emails, names, or CSV/HTML dumps.
 
@@ -19,7 +19,7 @@ flowchart LR
 
 - **Schedule:** Dispatched daily at `13:00 UTC` (**18:30 IST**) by `github-actions-scheduler`.
 - **Workflow:** `.github/workflows/contact-enrichment.yml` (Environment `api_key`, `permissions: {}`, non-canceling concurrency).
-- **Routing rule:** `1–29` employees → `founder`; `>=30` employees → `hiring_manager`; a range qualifies only when every supported value selects the same role. For example, `1–10` qualifies for founders and `500+` for managers. `11–50` stays unknown. When sources disagree on the number but agree on the role, Employees shows the spread. The exact count stays blank in Supabase. Inspect `company_contacts.discovery.headcount_claims`, `listing_bands` and `site_bands` for the evidence. Provider estimates can be outdated. An Apollo startup estimate smaller than the number of distinct open job titles triggers a recheck.
+- **Routing rule:** `1–29` employees → `founder`; `>=30` employees → `hiring_manager`; a range qualifies only when every supported value selects the same role. For example, `1–10` qualifies for founders and `500+` for managers. `11–50` stays unknown. When sources disagree on the number but agree on the role, Employees shows the spread and the exact count stays blank in Supabase. Inspect `company_contacts.discovery.headcount_claims`, `headcount_evidence`, `listing_bands`, `reported_bands`, and `site_bands` (also summarized in Zoho Col V `Evidence`). Provider estimates can be outdated; an Apollo startup estimate smaller than the number of distinct open job titles triggers a recheck.
 - **Published addresses** can fill a missing mailbox for an explicitly named supervisor when another live listing for the same domain prints the matching full name and address. An address found separately on the company website goes to review unless independently verified. Recruitment mailboxes identified in other live listings for the domain are excluded.
 - **Matching** uses the job title first, then the board department. A backend developer and an account executive at the same company get separate engineering and sales leads. Only a listing-specific hiring or reporting relationship confirms a manager. Founders can be shared across live listings for the same domain.
 - **No false matches:** Recruiters, HR contacts, generic inboxes, boilerplate/privacy addresses, and unconfirmed executives never populate `Target Email`. Department leads and unverified addresses stay in `Review Email` (`Queue = Check role` or `Check mailbox`).
@@ -53,7 +53,7 @@ Open **Repo Settings → Environments → `api_key`**.
 
 ### Optional Paid Discovery Secrets
 
-The workflow and CLI use free discovery by default. Set `skip_paid` to false or pass `--use-paid` to enable capped providers.
+The GitHub Actions workflow defaults to `skip_paid: false` (Apollo and Hunter enabled and capped; Snov stays disabled when unconfigured). The CLI defaults to `--skip-paid` (pass `--use-paid` to enable capped providers locally).
 | Secret | Default cap | Notes |
 | :--- | :--- | :--- |
 | `APOLLO_API_KEY` | `75` / month | Role-filtered search + reveal for founders / department hiring managers. Company enrichments count against the cap. |
@@ -71,7 +71,7 @@ Credits are reserved **atomically before each billable HTTP call** via `public.r
 | `ZOHO_WORKBOOK_ID` | Secret | — | Workbook ID from `.../sheet/open/<WORKBOOK_ID>` |
 | `ZOHO_DC` | Variable | `in` | Data center: `in`, `com`, `eu`, `com.au`, `jp` |
 | `ZOHO_JOBS_WORKSHEET_NAME` | Variable | `Job Outreach` | Dedicated per-job tab (created automatically if missing) |
-| `ZOHO_WORKSHEET_NAME` | Variable | `Contacts` | Legacy company tab — left intact by `--mode jobs` |
+| `ZOHO_WORKSHEET_NAME` | Variable | `Contacts` | Legacy company tab — frozen/untouched by `--mode jobs` (rename to `Contacts (Legacy)` in Zoho) |
 
 ---
 
@@ -83,6 +83,7 @@ Each live job has one row per distinct eligible work address, or one research ro
 Job Key | Live | Queue | Company | Job Title | Department | Location | Employees | Target Role | Target Email | Contact Name | Contact Title | Email Status | Confidence | Source | LinkedIn | Restricted | Review Email | Review Name | Review Title | Match Status | Evidence | Job URL | Published At | Domain | Company LinkedIn | Synced At
 ```
 
+- **Evidence (Col V):** Displays headcount source breakdowns for range/conflict values (e.g., `Headcount [reported_range: nordic_registry=19000, site_text=18000]`) and appends the validated source URL for single exact sources when available.
 - **Queues:** `Verified` (confirmed role + provider-verified email, unrestricted) · `Check mailbox` (confirmed role + MX-only or unverified email) · `Check role` (job lead or department head in `Review Email`) · `Restricted` (this job or another sharing this email restricts outreach) · `Needs research`.
 - **Closed / expired jobs:** Never deleted — `Live` flips to `No` via partial update (`worksheet.jsondata.set`), preserving any custom columns you add to the right of column `AA`.
 - **Incremental sync:** Unchanged rows are skipped; re-syncing an unchanged board makes zero write calls.
@@ -94,7 +95,7 @@ Job Key | Live | Queue | Company | Job Title | Department | Location | Employees
 
 Reapply `sql/contact_enrichment.sql` before running this version, including on existing installs. The first run rechecks older counts from sources that previously accepted ranges. Manual overrides are preserved.
 
-- `public.company_contacts` — company headcount, site/Wikidata signals, `discovery` ledger, `manual_override` lock.
+- `public.company_contacts` — company headcount, site/Wikidata signals, `discovery` ledger (including provenance fields `headcount_evidence`, `company_linkedin_source`, and cached subdomain `mx_hosts`), and `manual_override` lock.
 - `public.job_contacts` — raw JD evidence plus per-job `outreach` JSON decision (written via `public.save_job_contacts`).
 - `public.enrichment_api_usage` — monthly credit ledger (reserved via `public.reserve_enrichment_credit`).
 - `public.v_job_outreach_contacts` — live-only view (`security_invoker = true`, service-role only) with one row per contact, including `contact_index`, `mapped_department`, `headcount_source`, `employee_min` and `employee_max`.
@@ -106,7 +107,7 @@ If the Zoho Sheet tab is ever deleted or out of sync, the next `python zoho_sync
 ## Manual Runs
 
 ### GitHub Actions (`Actions → Contact enrichment → Run workflow`)
-- **`skip_paid: true`** (default) — Run free checks (JD, MX, site crawl/SPA, Wikidata, free headcount, public web, optional Groq fallback) + live DB write + Zoho `Job Outreach` sync without spending any API credits. Paid secrets remain withheld unless `skip_paid: false` and `dry_run: false` (or `smoke_test: true`).
+- **`skip_paid: false`** (default) — Run free checks plus capped Apollo/Hunter enrichment (Snov stays disabled when unconfigured), live DB writes, and Zoho `Job Outreach` sync. Set `skip_paid: true` for free-only runs; paid secrets are withheld when `skip_paid: true` or `dry_run: true` (unless `smoke_test: true`).
 - **`skip_free_headcount: true` / `skip_web_discovery: true` / `skip_llm: true`** — Individually disable any of the free discovery layers.
 - **`zoho_verify: true`** — Read-only check of OAuth token, `Job Outreach` tab existence, and Row 1 headers.
 - **`dry_run: true`, `sync_zoho: true`** — Preview counts only (no Supabase or Zoho writes).

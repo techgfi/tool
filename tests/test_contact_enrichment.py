@@ -2288,5 +2288,300 @@ class TestEnrichmentHardening(unittest.TestCase):
             self.assertEqual(tr.used["apollo"], 1.0)
 
 
+class TestEnrichmentProvenanceGaps(unittest.TestCase):
+    def _base_info(self, **overrides):
+        info = {
+            "company_name": "Acme",
+            "company_website": "https://acme.io",
+            "source_table": "jobs",
+            "jobs_30d": 1,
+            "departments": {"Engineering"},
+        }
+        info.update(overrides)
+        return info
+
+    def test_gap1_headcount_evidence_bounds_sources_and_cache_preservation(self):
+        long_raw = "employee count " + ("x" * 240)
+        free_claims = [
+            {
+                "source": "sec_edgar", "status": "ok", "count": 420,
+                "source_url": "https://www.sec.gov/Archives/edgar/data/1/10k.htm",
+                "raw_text": long_raw,
+            },
+            # Empty/all-null entry should be omitted; extra entries capped at 5 per source.
+            {"source": "sec_edgar", "status": "ok", "count": None, "min": None, "max": None, "source_url": "", "raw_text": "  "},
+            *[
+                {"source": "sec_edgar", "status": "ok", "count": 420 + i, "source_url": f"https://www.sec.gov/{i}", "raw_text": f"filing {i}"}
+                for i in range(1, 7)
+            ],
+            {"source": "open_role_floor", "status": "ok", "count": None, "min": 35, "max": 5_000_000, "source_url": None, "raw_text": "35 roles"},
+        ]
+        llm_extractor = MagicMock(enabled=True)
+        llm_site_resp = {
+            "people": [], "excluded_people": [], "headcount_claims": [420], "size_bands": [],
+            "claims": [{
+                "source": "llm_site", "status": "ok", "count": 420, "min": 420, "max": 420,
+                "source_url": "https://acme.io/about", "raw_text": "420 people worldwide",
+            }],
+        }
+        with patch.object(ce, "extract_with_llm", return_value=llm_site_resp):
+            row = ce.enrich_company(
+                "acme.io",
+                self._base_info(
+                    llm_headcount_evidence=[{
+                        "source": "llm_jd", "status": "ok", "count": 420, "min": 420, "max": 420,
+                        "source_url": "https://acme.io/jobs/1", "raw_text": "team of 420",
+                    }],
+                ),
+                None, None, None,
+                precomputed_mx=(True, None),
+                precomputed_site={
+                    "site_text_sample": "About Acme " * 10,
+                    "free_headcount": {"claims": free_claims, "source_statuses": {"sec_edgar": "ok"}},
+                },
+                precomputed_wikidata={"qid": "Q99", "employee_count": 420},
+                llm_extractor=llm_extractor,
+            )
+        ev = row["discovery"]["headcount_evidence"]
+        self.assertEqual(len(ev["sec_edgar"]), 5)
+        self.assertEqual(len(ev["sec_edgar"][0]["raw_text"]), 200)
+        self.assertEqual(ev["sec_edgar"][0]["url"], "https://www.sec.gov/Archives/edgar/data/1/10k.htm")
+        self.assertEqual(ev["open_role_floor"][0]["min"], 35)
+        self.assertEqual(ev["wikidata"][0]["url"], "https://www.wikidata.org/wiki/Q99")
+        self.assertEqual(ev["llm_jd"][0], {
+            "count": 420, "min": None, "max": None,
+            "url": "https://acme.io/jobs/1", "raw_text": "team of 420",
+        })
+        self.assertEqual(ev["llm_site"][0]["url"], "https://acme.io/about")
+
+        # Cached prior headcount_evidence preserved both on exact reuse and on conflict.
+        prior_ev = {"sec_edgar": [{"count": 420, "min": None, "max": None, "url": "https://www.sec.gov/10k", "raw_text": "10-K"}]}
+        reused = ce.enrich_company(
+            "acme.io",
+            self._base_info(existing={"employee_count": 420, "headcount_source": "sec_edgar", "discovery": {"headcount_evidence": prior_ev}}),
+            None, None, None,
+            precomputed_mx=(True, None), precomputed_site={}, precomputed_wikidata={},
+        )
+        self.assertEqual(reused["discovery"]["headcount_evidence"]["sec_edgar"], prior_ev["sec_edgar"])
+        conflicted = ce.enrich_company(
+            "acme.io",
+            self._base_info(existing={"employee_count": 420, "headcount_source": "sec_edgar", "discovery": {"headcount_evidence": prior_ev}}),
+            None, None, None,
+            precomputed_mx=(True, None),
+            precomputed_site={"employee_count": 8, "headcount_source": "site_text"},
+            precomputed_wikidata={},
+        )
+        self.assertEqual(conflicted["headcount_source"], "conflict")
+        self.assertEqual(conflicted["discovery"]["headcount_evidence"]["cached"], prior_ev["sec_edgar"])
+
+        # Apollo & Snov record endpoint labels.
+        apollo = MagicMock(disabled=False, last_call_attempted=True, last_call_depts=[], last_call_managers=[])
+        apollo.name = "apollo"
+        apollo.enrich.return_value = (150, None, [])
+        row_ap = ce.enrich_company(
+            "acme.io", self._base_info(), apollo, None, None,
+            precomputed_mx=(True, None), precomputed_site={}, precomputed_wikidata={},
+        )
+        self.assertEqual(row_ap["discovery"]["headcount_evidence"]["apollo"][0]["raw_text"], "organizations/enrich")
+
+        snov = MagicMock(disabled=False, last_call_attempted=True, last_call_depts=[], last_call_managers=[])
+        snov.name = "snov"
+        snov.enrich.return_value = (150, [])
+        row_sn = ce.enrich_company(
+            "acme.io", self._base_info(), None, None, snov,
+            precomputed_mx=(True, None), precomputed_site={}, precomputed_wikidata={},
+        )
+        self.assertEqual(row_sn["discovery"]["headcount_evidence"]["snov"][0]["raw_text"], "v2/domain-search")
+
+    def test_gap2_and_gap3_crawl_separates_sources_and_tracks_linkedin_source(self):
+        home_html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Organization","name":"Acme","url":"https://acme.io",'
+            '"numberOfEmployees":{"@type":"QuantitativeValue","value":10},'
+            '"sameAs":["https://www.linkedin.com/company/acme-jsonld"]}'
+            '</script></head>'
+            '<body><script id="__NEXT_DATA__" type="application/json">{}</script>'
+            '<a href="https://www.linkedin.com/company/acme-html">LI</a>'
+            '<p>We are a team of 15 people.</p></body></html>'
+        )
+        spa_res = {
+            "people": [], "excluded_people": [], "emails": [], "email_sources": {},
+            "company_linkedin_url": "https://www.linkedin.com/company/acme-spa",
+            "headcount_claims": [12], "size_bands": [],
+            "build_id": None, "cms_hints": ["nextjs"], "payload_types": ["next_data"],
+        }
+        with patch.object(ce, "_safe_get", side_effect=lambda s, u, **o: (u, home_html if u.rstrip("/") == "https://acme.io" else "")), \
+             patch.object(ce, "is_safe_public_url", return_value=True), \
+             patch.object(ce, "extract_spa_data", return_value=spa_res):
+            site = ce.crawl_company_site("acme.io", "https://acme.io", company_name="Acme")
+        self.assertEqual(site["structured_counts"], [10])
+        self.assertEqual(site["spa_counts"], [12])
+        self.assertEqual(site["text_counts"], [15])
+        self.assertEqual(site["company_linkedin_source"], "jsonld")
+        self.assertEqual(site["headcount_evidence"]["jsonld"][0]["url"], "https://acme.io/")
+        self.assertEqual(site["headcount_evidence"]["spa"][0]["url"], "https://acme.io/")
+        self.assertEqual(site["headcount_evidence"]["site_text"][0]["url"], "https://acme.io/")
+
+        row = ce.enrich_company(
+            "acme.io", self._base_info(), None, None, None,
+            precomputed_mx=(True, None), precomputed_site=site, precomputed_wikidata={},
+        )
+        self.assertEqual(row["discovery"]["headcount_claims"], {"jsonld": [10], "spa": [12], "site_text": [15]})
+        self.assertEqual(row["discovery"]["company_linkedin_source"], "jsonld")
+        self.assertEqual(set(row["discovery"]["headcount_evidence"]), {"jsonld", "spa", "site_text"})
+
+        # SPA-only count uses "spa" source, not "site_text".
+        spa_only_html = '<html><body><script id="__NEXT_DATA__" type="application/json">{}</script></body></html>'
+        with patch.object(ce, "_safe_get", side_effect=lambda s, u, **o: (u, spa_only_html if u.rstrip("/") == "https://acme.io" else "")), \
+             patch.object(ce, "is_safe_public_url", return_value=True), \
+             patch.object(ce, "extract_spa_data", return_value=spa_res):
+            spa_site = ce.crawl_company_site("acme.io", "https://acme.io", company_name="Acme")
+        self.assertEqual(spa_site["headcount_source"], "spa")
+        self.assertEqual(spa_site["company_linkedin_source"], "spa")
+
+        # LinkedIn fallback precedence without overwriting earlier winner.
+        html_only = '<html><body><a href="https://www.linkedin.com/company/acme-html">LI</a></body></html>'
+        with patch.object(ce, "_safe_get", side_effect=lambda s, u, **o: (u, html_only if u.rstrip("/") == "https://acme.io" else "")), \
+             patch.object(ce, "is_safe_public_url", return_value=True):
+            html_site = ce.crawl_company_site("acme.io", "https://acme.io", company_name="Acme")
+        self.assertEqual(html_site["company_linkedin_source"], "site_crawl")
+
+        for label, extra in (
+            ("wikidata", {"wd": {"company_linkedin_url": "https://www.linkedin.com/company/acme-wd"}}),
+            ("cached", {"existing": {"company_linkedin_url": "https://www.linkedin.com/company/acme-old"}}),
+            ("web_search", {"site": {"web_discovery": {"company_linkedin_url": "https://www.linkedin.com/company/acme-web"}}}),
+            ("apollo", {"apollo_li": "https://www.linkedin.com/company/acme-ap"}),
+            (None, {"existing": {"company_linkedin_url": "https://not-linkedin.example/acme"}}),
+        ):
+            with self.subTest(label=label):
+                ap = None
+                if "apollo_li" in extra:
+                    ap = MagicMock(disabled=False, last_call_attempted=True, last_call_depts=[], last_call_managers=[])
+                    ap.name = "apollo"
+                    ap.enrich.return_value = (12, extra["apollo_li"], [])
+                r = ce.enrich_company(
+                    "acme.io",
+                    self._base_info(existing=extra.get("existing") or {}),
+                    ap, None, None,
+                    precomputed_mx=(True, None),
+                    precomputed_site=extra.get("site") or {},
+                    precomputed_wikidata=extra.get("wd") or {},
+                )
+                self.assertEqual(r["discovery"]["company_linkedin_source"], label)
+
+    def test_gap4_hunter_verifies_six_free_discovery_routes(self):
+        routes = ("site_name_match", "github_public", "web_search", "web_press_release", "llm_jd", "llm_site")
+        for idx, route in enumerate(routes):
+            with self.subTest(route=route):
+                person = {"name": "Sam Founder", "title": "Founder", "email": f"sam{idx}@acme.io", "provider": route}
+                self.assertEqual(ce.candidate_status(person, "acme.io", True), "unverified")
+                hunter = MagicMock(disabled=False, last_call_attempted=False, last_call_depts=[], last_call_managers=[])
+                hunter.name = "hunter"
+                hunter.verify_email.return_value = "valid"
+                hunter.enrich.return_value = []
+                row = ce.enrich_company(
+                    "acme.io", self._base_info(), None, hunter, None,
+                    precomputed_mx=(True, None),
+                    precomputed_site={"employee_count": 10, "headcount_source": "jsonld", "people": [person]},
+                    precomputed_wikidata={},
+                )
+                hunter.verify_email.assert_called_once_with(f"sam{idx}@acme.io")
+                self.assertEqual(row["discovery"]["checks"][f"sam{idx}@acme.io"], "valid")
+                self.assertEqual(row["primary_email_verified"], "verified")
+
+        # Invalid, accept_all, verified, non-target, and already-checked emails are skipped; cap=3 holds.
+        hunter = MagicMock(disabled=False, last_call_attempted=False, last_call_depts=[], last_call_managers=[])
+        hunter.name = "hunter"
+        hunter.verify_email.return_value = "valid"
+        hunter.enrich.return_value = []
+        people = [
+            {"name": "Bad", "title": "Founder", "email": "bad@acme.io", "provider": "github_public", "email_status": "invalid"},
+            {"name": "Risky", "title": "Founder", "email": "risky@acme.io", "provider": "web_search", "email_status": "accept_all"},
+            {"name": "Done", "title": "Founder", "email": "done@acme.io", "provider": "llm_jd", "email_status": "verified"},
+            {"name": "Checked", "title": "Founder", "email": "checked@acme.io", "provider": "llm_site"},
+            {"name": "Wrong", "title": "HR Manager", "email": "hrlead@acme.io", "provider": "site_name_match"},
+            *[{"name": f"Ok {i}", "title": "Founder", "email": f"ok{i}@acme.io", "provider": "web_press_release"} for i in range(4)],
+        ]
+        ce.enrich_company(
+            "acme.io",
+            self._base_info(existing={"discovery": {"checks": {"checked@acme.io": "unknown"}}}),
+            None, hunter, None,
+            precomputed_mx=(True, None),
+            precomputed_site={"employee_count": 10, "headcount_source": "jsonld", "people": people},
+            precomputed_wikidata={},
+        )
+        self.assertEqual(
+            [c.args[0] for c in hunter.verify_email.call_args_list],
+            ["ok0@acme.io", "ok1@acme.io", "ok2@acme.io"],
+        )
+
+    def test_gap6_stale_apollo_tiny_headcount_rechecked_once(self):
+        jobs = [{
+            "source_table": "jobs", "job_id": 1, "company_name": "Beco",
+            "company_website": "https://letsbeco.com", "title": "Brand Manager",
+            "published_at": "2026-12-20", "is_synced": True,
+        }]
+        now = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
+        stale_row = {
+            "domain": "letsbeco.com", "employee_count": 1, "headcount_source": "apollo",
+            "manual_override": False, "enriched_at": "2026-12-28T00:00:00+00:00",
+            "discovery": {"version": 3, "paid_attempted_at": "2026-12-28T00:00:00+00:00"},
+        }
+        apollo = MagicMock(disabled=False)
+        apollo.name = "apollo"
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])), \
+             patch.object(ce, "lookup_free_headcount", return_value={"claims": [], "headcount_claims": [], "size_bands": [], "source_statuses": {"wikipedia": "not_found"}}) as fhc:
+            results, _, _ = ce._run_enrichment_core(
+                jobs, {}, {"letsbeco.com": stale_row},
+                dry_run=True, skip_site_crawl=True, skip_wikidata=True,
+                skip_web_discovery=True, skip_llm=True, max_workers=1,
+                apollo=apollo, now=now,
+            )
+        self.assertTrue(fhc.called)
+        apollo.enrich.assert_not_called()
+        self.assertEqual(results[0]["employee_count"], None)
+        self.assertEqual(results[0]["discovery"]["free_headcount_statuses"]["wikipedia"], "not_found")
+
+        # Already-checked apollo<=2 row does NOT loop again.
+        checked_row = {
+            **stale_row,
+            "discovery": {**stale_row["discovery"], "free_headcount_statuses": {"wikipedia": "not_found"}},
+        }
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])), \
+             patch.object(ce, "lookup_free_headcount") as fhc2:
+            res2, _, _ = ce._run_enrichment_core(
+                jobs, {}, {"letsbeco.com": checked_row},
+                dry_run=True, skip_site_crawl=True, skip_wikidata=True,
+                skip_web_discovery=True, skip_llm=True, max_workers=1,
+                now=now,
+            )
+        fhc2.assert_not_called()
+        self.assertEqual(res2, [])
+
+    def test_gap7_persists_subdomain_mx_hosts_without_hunter(self):
+        people = [
+            {"name": "A", "title": "Founder", "email": "a@careers.acme.io", "provider": "site_crawl"},
+            {"name": "B", "title": "CEO", "email": "b@careers.acme.io", "provider": "site_crawl"},
+            {"name": "C", "title": "COO", "email": "c@broken.acme.io", "provider": "site_crawl"},
+        ]
+
+        def _fake_mx(host, session=None):
+            if host == "careers.acme.io":
+                return (True, "Google", [])
+            raise RuntimeError("dns timeout")
+
+        with patch.object(ce, "check_mx_details", side_effect=_fake_mx) as mx_mock:
+            row = ce.enrich_company(
+                "acme.io",
+                self._base_info(job_managers=[people[0]]),
+                None, None, None,
+                precomputed_mx=(False, None),
+                precomputed_site={"employee_count": 10, "headcount_source": "jsonld", "people": people},
+                precomputed_wikidata={},
+            )
+        self.assertEqual([c.args[0] for c in mx_mock.call_args_list], ["careers.acme.io", "broken.acme.io"])
+        self.assertEqual(row["discovery"]["mx_hosts"], {"acme.io": False, "careers.acme.io": True})
+
+
 if __name__ == "__main__":
     unittest.main()

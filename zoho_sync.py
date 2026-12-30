@@ -820,7 +820,170 @@ def fetch_live_job_outreach(db, page_size=SUPABASE_PAGE_SIZE):
     return all_rows
 
 
-def _prepare_job_rows(raw_rows, synced_at_iso):
+_RANGE_HEADCOUNT_SOURCES = frozenset({
+    "reported_range", "site_range", "listing_range", "conflict",
+})
+_MAX_HEADCOUNT_EVIDENCE_SOURCES = 5
+_MAX_HEADCOUNT_EVIDENCE_LEN = 180
+
+
+def fetch_company_discoveries(db, page_size=SUPABASE_PAGE_SIZE):
+    """Fetch {domain: discovery} from company_contacts, failing soft to {} on error."""
+    if db is None:
+        return {}
+    out = {}
+    offset = 0
+    try:
+        while True:
+            resp = retry_call(
+                lambda o=offset: db.table("company_contacts")
+                .select("domain,discovery")
+                .order("domain")
+                .range(o, o + page_size - 1)
+                .execute()
+            )
+            batch = getattr(resp, "data", None) or []
+            for row in batch:
+                if not isinstance(row, dict):
+                    continue
+                domain = str(row.get("domain") or "").strip().lower()
+                discovery = row.get("discovery")
+                if domain and isinstance(discovery, dict):
+                    out[domain] = discovery
+            if len(batch) < page_size:
+                break
+            offset += page_size
+    except Exception as exc:
+        print(
+            f"Warning: fetch_company_discoveries failed ({type(exc).__name__}); "
+            "continuing without headcount breakdown",
+            file=sys.stderr,
+        )
+        return {}
+    return out
+
+
+def _positive_int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    text = str(value or "").strip()
+    if re.fullmatch(r"[1-9][0-9]{0,6}", text):
+        return int(text)
+    return None
+
+
+def _fmt_headcount_band(lo, hi):
+    lo_i, hi_i = _positive_int(lo), _positive_int(hi)
+    if lo_i is None or hi_i is None or lo_i > hi_i:
+        return ""
+    if lo_i == hi_i:
+        return str(lo_i)
+    return f"{lo_i}+" if hi_i >= 5_000_000 else f"{lo_i}-{hi_i}"
+
+
+def _format_headcount_evidence(headcount_source, discovery):
+    """Format the Col V Headcount [...] prefix from optional company_contacts.discovery."""
+    source = re.sub(r"\s+", " ", str(headcount_source or "")).strip()
+    if not source:
+        return ""
+    disc = discovery if isinstance(discovery, dict) else {}
+    hc_ev = disc.get("headcount_evidence") if isinstance(disc.get("headcount_evidence"), dict) else {}
+
+    if source not in _RANGE_HEADCOUNT_SOURCES:
+        entries = hc_ev.get(source)
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                url = safe_http_url(entry.get("url"))
+                if url:
+                    candidate = f"Headcount [{source} · {url}]"
+                    if len(candidate) <= _MAX_HEADCOUNT_EVIDENCE_LEN:
+                        return candidate
+        return f"Headcount [{source}]"
+
+    by_source = {}
+    evidence_bands = set()
+
+    def add(key, token):
+        clean_key = re.sub(r"\s+", " ", str(key or "")).strip()
+        if clean_key and token:
+            by_source.setdefault(clean_key, set()).add(token)
+
+    claims = disc.get("headcount_claims")
+    if isinstance(claims, dict):
+        for key, vals in claims.items():
+            if not isinstance(vals, (list, tuple)):
+                continue
+            for val in vals:
+                if (n := _positive_int(val)) is not None:
+                    add(key, str(n))
+
+    for key, entries in hc_ev.items():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if (n := _positive_int(entry.get("count"))) is not None:
+                add(key, str(n))
+            elif (band := _fmt_headcount_band(entry.get("min"), entry.get("max"))):
+                add(key, band)
+                evidence_bands.add(band)
+            elif (lo := _positive_int(entry.get("min"))) is not None:
+                token = f"{lo}+"
+                add(key, token)
+                evidence_bands.add(token)
+            elif (hi := _positive_int(entry.get("max"))) is not None:
+                add(key, f"<={hi}")
+
+    for field, label in (
+        ("listing_bands", "listing"),
+        ("reported_bands", "reported"),
+        ("site_bands", "site"),
+    ):
+        bands = disc.get(field)
+        if not isinstance(bands, (list, tuple)):
+            continue
+        for item in bands:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
+            if (band := _fmt_headcount_band(item[0], item[1])) and band not in evidence_bands:
+                add(label, band)
+
+    if not by_source:
+        return f"Headcount [{source}]"
+
+    def _tok_key(tok):
+        m = re.search(r"\d+", tok)
+        return (int(m.group(0)) if m else 0, tok)
+
+    items = [
+        f"{key}={'/'.join(sorted(tokens, key=_tok_key))}"
+        for key, tokens in sorted(by_source.items())
+    ]
+    prefix = f"Headcount [{source}: "
+    suffix = "]"
+    shown = []
+    total = len(items)
+    for idx, item in enumerate(items[:_MAX_HEADCOUNT_EVIDENCE_SOURCES]):
+        rem = total - (idx + 1)
+        tail = f", +{rem}" if rem > 0 else ""
+        candidate = prefix + ", ".join(shown + [item]) + tail + suffix
+        if len(candidate) > _MAX_HEADCOUNT_EVIDENCE_LEN:
+            if not shown:
+                room = max(0, _MAX_HEADCOUNT_EVIDENCE_LEN - len(prefix) - len(tail) - len(suffix) - 3)
+                shown.append(item[:room] + "...")
+            break
+        shown.append(item)
+    rem = total - len(shown)
+    tail = f", +{rem}" if rem > 0 else ""
+    return prefix + ", ".join(shown) + tail + suffix
+
+
+def _prepare_job_rows(raw_rows, synced_at_iso, discoveries=None):
     """Dedupe by listing and contact position, classify queues via outreach_exports, and sort."""
     by_key = {}
     for raw in raw_rows or []:
@@ -863,8 +1026,10 @@ def _prepare_job_rows(raw_rows, synced_at_iso):
             lo, hi = row["employee_min"], row["employee_max"]
             if all(re.fullmatch(r"[1-9][0-9]{0,6}", str(n)) for n in (lo, hi)) and int(lo) <= int(hi) <= 5000000:
                 employees = f"{lo}+" if str(hi) == "5000000" else f"{lo}–{hi}"
-        if source := row.get("headcount_source"):
-            evidence = f"Headcount [{source}] {evidence}".strip()
+        if source := str(row.get("headcount_source") or "").strip():
+            domain_key = str(row.get("domain") or "").strip().lower()
+            disc = discoveries.get(domain_key) if isinstance(discoveries, dict) else None
+            evidence = f"{_format_headcount_evidence(source, disc)} {evidence}".strip()
         best_source = str(row.get("best_email_source") or row.get("source_provider") or "").strip()
         if best_source == "none" and not best_email:
             best_source = ""
@@ -1185,15 +1350,17 @@ def sync_jobs_to_zoho(
             "missing": missing,
         }
 
+    discoveries = None
     if csv_in:
         raw_rows = load_contacts_from_csv(csv_in)
     else:
         if db is None:
             db = _create_supabase_client(cfg)
         raw_rows = fetch_live_job_outreach(db)
+        discoveries = fetch_company_discoveries(db)
 
     sync_ts = datetime.now(timezone.utc).isoformat()
-    prepared = _prepare_job_rows(raw_rows, sync_ts)
+    prepared = _prepare_job_rows(raw_rows, sync_ts, discoveries=discoveries)
     if limit and int(limit) > 0:
         prepared = prepared[: int(limit)]
 
