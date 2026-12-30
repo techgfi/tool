@@ -462,12 +462,13 @@ class TestJDExtractionAndConsensus(unittest.TestCase):
         self.assertEqual(len(results), 1)
         row = results[0]
         self.assertIsNone(row["primary_email"])
-        self.assertEqual(jd_rows[0]["contact_email"], "priya.nair@sunleaf.io")
-        self.assertEqual(jd_rows[0]["contact_name"], "Priya Nair")
+        self.assertIsNone(jd_rows[0]["contact_email"])
+        self.assertIsNone(jd_rows[0]["contact_name"])
+        self.assertIsNone(jd_rows[0]["hiring_clue"])
         self.assertTrue(all(r["outreach"]["match_status"] == "missing_headcount" for r in jd_rows))
         self.assertEqual(summary["jobs_with_target_email"], 0)
         self.assertIn("mx:Google Workspace", row["notes"])
-        self.assertEqual(summary["jd_direct_emails"], 3)
+        self.assertEqual(summary["jd_direct_emails"], 2)
         self.assertEqual(summary["mail_providers"], {"Google Workspace": 1})
 
 
@@ -506,7 +507,7 @@ class TestJsonLDAndHeadcount(unittest.TestCase):
         </html>
         """
         parsed = ce.parse_jsonld_and_meta(html)
-        self.assertEqual(parsed["employee_count"], 40)
+        self.assertIsNone(parsed["employee_count"])
         self.assertEqual(parsed["company_linkedin_url"], "https://www.linkedin.com/company/greenpulse")
         self.assertEqual(parsed["emails"], ["hello@greenpulse.io", "careers@greenpulse.io"])
         self.assertEqual(len(parsed["people"]), 1)
@@ -518,7 +519,7 @@ class TestJsonLDAndHeadcount(unittest.TestCase):
     def test_headcount_regex_catches_real_sizes_and_rejects_false_positives(self):
         positives = [
             ("We are a team of 45 people building solar grids.", 45),
-            ("With over 120 employees worldwide, we move fast.", 120),
+            ("With over 120 employees worldwide, we move fast.", None),
             ("A 28-person startup transforming carbon accounting.", 28),
             ("Company size: 20-40", None),
             ("Wir beschäftigen 85 Mitarbeiterinnen in Berlin.", 85),
@@ -612,7 +613,7 @@ class TestSizeRankingConfidenceAndMX(unittest.TestCase):
         self.assertEqual(out["confidence"], "low")
         self.assertIn("review", out["notes"].lower())
 
-    def test_fuzzy_bucket_keeps_opposite_role_in_alts(self):
+    def test_fuzzy_bucket_keeps_cofounder_and_excludes_recruiter(self):
         cands = [
             {"name": "Founder", "title": "Founder", "email": "f@x.io", "email_status": "verified", "provider": "apollo"},
             {"name": "TA", "title": "Technical Recruiter", "email": "ta@x.io", "email_status": "verified", "provider": "apollo"},
@@ -620,7 +621,7 @@ class TestSizeRankingConfidenceAndMX(unittest.TestCase):
         ]
         out = ce.select_company_contact("startup_lt30", "founder", True, cands, mx_valid=True)
         self.assertEqual(out["primary_name"], "Founder")
-        self.assertEqual(out["alt_contacts"][0]["name"], "TA")
+        self.assertEqual([c["name"] for c in out["alt_contacts"]], ["Founder 2"])
         self.assertIn("Fuzzy headcount", out["notes"])
 
     def test_honest_confidence_and_email_verified_tags(self):
@@ -771,8 +772,7 @@ class TestBudgetFallbackAndExports(unittest.TestCase):
                 self.assertEqual(tracker.last_status["apollo"], expected_status)
                 self.assertEqual(tracker.run_spend["hunter"], 1.0)
                 self.assertIsNone(row["primary_email"])
-                self.assertEqual(row["alt_contacts"][0]["email"], "meera@sungrid.in")
-                self.assertEqual(row["alt_contacts"][0]["provider"], "hunter")
+                self.assertEqual(row["alt_contacts"], [])
                 self.assertEqual(row["confidence"], "none")
 
     def test_snov_caches_oauth_token_and_disables_on_403(self):
@@ -847,7 +847,11 @@ class TestBudgetFallbackAndExports(unittest.TestCase):
             csv_path = os.path.join(td, "sub", "contacts.csv")
             sum_path = os.path.join(td, "sub", "summary.json")
             args = ce.parse_args(
-                ["--dry-run", "--skip-site-crawl", "--skip-wikidata", "--max-workers", "1", "--csv-out", csv_path, "--summary-out", sum_path]
+                [
+                    "--dry-run", "--skip-site-crawl", "--skip-wikidata",
+                    "--skip-free-headcount", "--skip-web-discovery", "--skip-llm",
+                    "--max-workers", "1", "--csv-out", csv_path, "--summary-out", sum_path,
+                ]
             )
             buf = io.StringIO()
             with patch.object(ce, "check_mx_details", return_value=(True, "Zoho", ["mx.zoho.in"])), \
@@ -1393,7 +1397,7 @@ class TestWikidataAndCreditOpt(unittest.TestCase):
         self.assertTrue(parsed.only_missing_contacts)
         self.assertEqual(parsed.refresh_days, 0)
 
-    def test_crawl_early_stop_and_deadline(self):
+    def test_crawl_continues_after_first_founder_and_respects_deadline(self):
         def _fake_addrinfo(*_args, **_kwargs):
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
 
@@ -1418,9 +1422,9 @@ class TestWikidataAndCreditOpt(unittest.TestCase):
         sess.get.side_effect = _fake_get_complete
         with patch.object(ce.socket, "getaddrinfo", side_effect=_fake_addrinfo):
             info = ce.crawl_company_site("fastco.io", "https://fastco.io", session=sess)
-        self.assertEqual(info["pages_fetched"], 1)
+        self.assertGreater(info["pages_fetched"], 1)
         self.assertEqual(ce.role_category(info["people"][0]["title"]), "founder")
-        self.assertNotIn("https://fastco.io/team", requested)
+        self.assertIn("https://fastco.io/team", requested)
 
         # Deadline exceeded skips remaining discovered pages.
         requested.clear()
@@ -2095,7 +2099,7 @@ class TestEnrichmentHardening(unittest.TestCase):
         self.assertIsNone(ce.extract_headcount_from_text("Join our marketing team of 5 people."))
         self.assertIsNone(ce.extract_headcount_from_text("We work with partners with 15 employees."))
 
-        # Prior wikidata/snov preserved against site_text; wikidata overrides job_description.
+        # Conflicting evidence must leave the count unresolved.
         for src in ("wikidata", "snov"):
             with self.subTest(src=src):
                 row = ce.enrich_company(
@@ -2113,7 +2117,7 @@ class TestEnrichmentHardening(unittest.TestCase):
                     precomputed_site={"employee_count": 5, "headcount_source": "site_text"},
                     precomputed_wikidata={},
                 )
-                self.assertEqual((row["employee_count"], row["headcount_source"]), (2000, src))
+                self.assertEqual((row["employee_count"], row["headcount_source"]), (None, "conflict"))
 
         row_wd = ce.enrich_company(
             "wd.io",
@@ -2130,7 +2134,7 @@ class TestEnrichmentHardening(unittest.TestCase):
             precomputed_site={},
             precomputed_wikidata={"qid": "Q1", "employee_count": 5000},
         )
-        self.assertEqual((row_wd["employee_count"], row_wd["headcount_source"]), (5000, "wikidata"))
+        self.assertEqual((row_wd["employee_count"], row_wd["headcount_source"]), (None, "conflict"))
 
         # Subdomain MX False still verifies allowed parent-domain email via parent MX check, capped at 3.
         hunter = MagicMock(disabled=False)
@@ -2204,6 +2208,9 @@ class TestEnrichmentHardening(unittest.TestCase):
                 dry_run=False,
                 skip_site_crawl=True,
                 skip_wikidata=True,
+                skip_free_headcount=True,
+                skip_web_discovery=True,
+                skip_llm=True,
                 max_workers=1,
                 db=MagicMock(),
                 now=datetime(2026, 12, 29, 12, tzinfo=timezone.utc),
@@ -2252,6 +2259,9 @@ class TestEnrichmentHardening(unittest.TestCase):
                 dry_run=False,
                 skip_site_crawl=True,
                 skip_wikidata=True,
+                skip_free_headcount=True,
+                skip_web_discovery=True,
+                skip_llm=True,
                 max_workers=1,
                 runtime_budget_sec=10.0,
                 db=MagicMock(),

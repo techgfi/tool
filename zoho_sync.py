@@ -117,7 +117,8 @@ _VIEW_SELECT_FIELDS = ",".join((
     "best_email", "best_email_source", "best_contact_name", "best_contact_title",
     "best_linkedin_url", "company_linkedin_url", "email_status", "confidence",
     "hiring_clue", "enriched_at", "match_status", "match_evidence", "review_email",
-    "outreach_restricted", "review_name", "review_title",
+    "outreach_restricted", "review_name", "review_title", "contact_index", "mapped_department", "headcount_source",
+    "employee_min", "employee_max",
 ))
 
 _REQUIRED_ZOHO_ENV = (
@@ -807,6 +808,7 @@ def fetch_live_job_outreach(db, page_size=SUPABASE_PAGE_SIZE):
             .select(_VIEW_SELECT_FIELDS)
             .order("source_table")
             .order("job_id")
+            .order("contact_index")
             .range(o, o + page_size - 1)
             .execute()
         )
@@ -819,7 +821,7 @@ def fetch_live_job_outreach(db, page_size=SUPABASE_PAGE_SIZE):
 
 
 def _prepare_job_rows(raw_rows, synced_at_iso):
-    """Dedupe by source_table/job_id, classify queues via outreach_exports, and sort."""
+    """Dedupe by listing and contact position, classify queues via outreach_exports, and sort."""
     by_key = {}
     for raw in raw_rows or []:
         source_table = str(raw.get("source_table") or "").strip()
@@ -827,6 +829,9 @@ def _prepare_job_rows(raw_rows, synced_at_iso):
         if not source_table or not job_id:
             continue
         key = f"{source_table}/{job_id}"
+        index = str(raw.get("contact_index") or "1")
+        if index.isdecimal() and index != "1":
+            key += f"/{index}"
         by_key[key] = dict(raw, job_key=key)
 
     work_rows = []
@@ -853,6 +858,13 @@ def _prepare_job_rows(raw_rows, synced_at_iso):
 
         title = str(row.get("title") or row.get("job_title") or "").strip()
         evidence = str(row.get("match_evidence") or row.get("hiring_clue") or "").strip()
+        employees = row.get("employee_count")
+        if not employees and row.get("employee_min") and row.get("employee_max"):
+            lo, hi = row["employee_min"], row["employee_max"]
+            if all(re.fullmatch(r"[1-9][0-9]{0,6}", str(n)) for n in (lo, hi)) and int(lo) <= int(hi) <= 5000000:
+                employees = f"{lo}+" if str(hi) == "5000000" else f"{lo}–{hi}"
+        if source := row.get("headcount_source"):
+            evidence = f"Headcount [{source}] {evidence}".strip()
         best_source = str(row.get("best_email_source") or row.get("source_provider") or "").strip()
         if best_source == "none" and not best_email:
             best_source = ""
@@ -864,13 +876,14 @@ def _prepare_job_rows(raw_rows, synced_at_iso):
 
         prepared.append({
             "job_key": row["job_key"],
+            "listing_key": (row["source_table"], str(row["job_id"])),
             "live": "Yes",
             "queue": queue,
             "company_name": row.get("company_name"),
             "title": title,
-            "department": row.get("department"),
+            "department": row.get("mapped_department") or row.get("department"),
             "location": row.get("location"),
-            "employee_count": row.get("employee_count"),
+            "employee_count": employees,
             "target_role": target_role,
             "best_email": best_email,
             "best_email_source": best_source if best_email else "",
@@ -1185,12 +1198,12 @@ def sync_jobs_to_zoho(
         prepared = prepared[: int(limit)]
 
     queue_counts = dict(sorted(Counter(r["queue"] for r in prepared).items()))
-    matched_jobs = sum(1 for r in prepared if r["match_status"] == "matched" and r["best_email"])
+    matched_jobs = len({r["listing_key"] for r in prepared if r["match_status"] == "matched" and r["best_email"]})
     distinct_emails = len({
         r["best_email"].lower() for r in prepared
         if r["match_status"] == "matched" and r["best_email"]
     })
-    restricted_jobs = sum(1 for r in prepared if r["restricted_label"] == "Yes")
+    restricted_jobs = len({r["listing_key"] for r in prepared if r["restricted_label"] == "Yes"})
     live_mapped = [(r["job_key"].lower(), map_job_to_sheet_row(r)) for r in prepared]
 
     base_summary = {

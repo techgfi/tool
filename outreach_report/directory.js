@@ -192,7 +192,9 @@
     if (jobs) cell(r.job_title || ref(r), r.location || r.department, "opening");
     cell(r.company_name, r.domain, "company");
     if (!jobs) cell(format(r.jobs_30d));
-    cell(target(r), r.employee_count ? format(r.employee_count) + " people" : "Check headcount", "target");
+    const band = r.employee_min && r.employee_max
+      ? format(r.employee_min) + (r.employee_max === 5000000 ? "+" : "–" + format(r.employee_max)) : "";
+    cell(target(r), r.employee_count ? format(r.employee_count) + " people" : band || "Check headcount", "target");
     const address = r.primary_email || r.review_email;
     const contact = r.primary_name || address || (jobs ? "No address" : r.primary_title);
     cell(contact, r.primary_name && address || (address && r.primary_title) || "", "person");

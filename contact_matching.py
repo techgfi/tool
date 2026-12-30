@@ -1,6 +1,7 @@
 """Contact evidence and routing. No network calls or database access."""
 
 import re
+import unicodedata
 from collections import defaultdict
 from urllib.parse import unquote, urlparse
 
@@ -208,9 +209,8 @@ _RECRUITER_RE = re.compile(
     re.I,
 )
 _HR_RE = re.compile(
-    r"\b(?:hr\s+manager|head\s+of\s+hr|head\s+of\s+people|people\s+(?:ops|operations|and\s+culture|"
-    r"partner|lead)|human\s+resources|hrbp|chief\s+people\s+officer|hr\s+lead|"
-    r"hr\s+executive|hr\s+generalist|hr\s+director|hr\s+business\s+partner|"
+    r"\b(?:hr|hrbp|human\s+resources|people\s*(?:&|and)\s*culture|talent (?:management|operations)|"
+    r"head of people|people (?:ops|operations|partner|lead|director|manager)|chief people officer|"
     r"personalleiter(?:in)?)\b",
     re.I,
 )
@@ -220,7 +220,7 @@ _DEPT_HEAD_RE = re.compile(
 )
 _EXCLUDED_ROLE_RE = re.compile(
     r"\b(?:former|ex[\-\s]|retired|late|investor|advisor|advisory|board\s+observer|"
-    r"mentor|testimonial|customer|client|venture\s+capitalist|vc|invests?\s+in|"
+    r"mentor|testimonial|customer(?!\s+(?:success|support|service|experience))|client|venture\s+capitalist|vc|invests?\s+in|"
     r"portfolio\s+founder|speaker|panelist|keynote|author\s+of|featured\s+in|"
     r"recruitment\s+process)\b",
     re.I,
@@ -297,13 +297,17 @@ def _deobfuscate_line(text):
         return text
 
     def _rebuild(match):
+        # A literal mailbox ending a sentence is already complete. Do not
+        # turn "name@company.com. Please" into "name@company.com.Please".
+        if _EMAIL_RE.match(match[0]) and re.search(r"\.\s+[A-Z][a-z]+\b", match[0]):
+            return match[0]
         local = match.group(1).strip(" .")
-        dom_raw = match.group(2)
+        dom_raw, *suffix = re.split(r"(?=\.\s+[A-Z][a-z]+\b)", match.group(2), maxsplit=1)
         dom = re.sub(rf"\s*{_OBFUSCATED_DOT_BRACKET}\s*", ".", dom_raw)
         dom = re.sub(r"\s+(?:dot|punkt)\s+", ".", dom, flags=re.I)
         dom = re.sub(r"\s*\.\s*", ".", dom).strip(" .")
         candidate = f"{local}@{dom}"
-        return candidate if _clean_email(candidate) else match.group(0)
+        return candidate + "".join(suffix) if _clean_email(candidate) else match.group(0)
 
     out = _OBFUSCATED_EMAIL_RE.sub(_rebuild, collapsed)
     out = _OBFUSCATED_PLAIN_WORD_RE.sub(_rebuild, out)
@@ -407,15 +411,15 @@ def _html_to_text_and_links(raw):
 # mentioned in responsibilities, or next to another address, is not evidence.
 _MANAGER_RE = re.compile(
     r"\b(?:hiring\s+manager|recruiting\s+manager\s+for\s+this\s+role|"
-    r"rekryterande\s+chef|rekrytoiva\s+esihenkilö|rekryterende\s+leder)\b", re.I,
+    r"rekryterande\s+chef|din (?:framtida|närmaste) chef(?=\s*[:–-])|your (?:future |direct )?(?:line manager|supervisor)(?=\s*(?:is |[:–-]))|rekrytoiva\s+esihenkilö|rekryterende\s+leder)\b", re.I,
 )
 _REPORTS_RE = re.compile(r"\breport(?:s|ing)?\s+(?:directly\s+)?to\b", re.I)
 _JD_RECRUITER_RE = re.compile(
     r"\b(?:recruit(?:er|ment|ing)|talent\s+acquisition|hr|ta\s+(?:contact|partner)|human resources|"
-    r"rekryterings\w*|rekrytointi\w*|rekrutterings\w*|personalreferent\w*)\b", re.I,
+    r"rekryterings\w*|rekryterare|rekrytointi\w*|rekrutterings\w*|personalreferent\w*|talent advisor|people partner)\b", re.I,
 )
 _JOB_LEAD_RE = re.compile(
-    r"\b(?:[\w-]+chef|[\w-]+leder|[\w-]+päällikkö|director|manager|head of|team lead)\b", re.I,
+    r"\b(?:[\w-]+chef|[\w-]+leder|[\w-]+päällikkö|director|manager|head of|team ?lead(?:er)?|group managar)\b", re.I,
 )
 _RESTRICTED_RE = re.compile(
     r"(?:no\s+(?:recruitment\s+)?agencies|(?:not to be contacted|do not (?:accept|contact)|"
@@ -451,8 +455,29 @@ def _reporting_contacts(lines):
     return list(names.values())[:3], list(dict.fromkeys(titles))[:3]
 
 
+def _name_key(name):
+    folded = unicodedata.normalize("NFKD", name.casefold())
+    return "".join(c for c in folded if not unicodedata.combining(c)).replace(" ", ".")
+
+
+def _mailbox_name(context, email):
+    """Use a literal first.last address to select a printed name, never infer one."""
+    local = email.partition("@")[0].lower()
+    if "." not in local:
+        return None
+    for match in re.finditer(r"\b[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'’\-A-ZÀ-ÖØ-Þ]+\b", context):
+        words = context[match.start():].split()[:4]
+        for length in range(2, len(words) + 1):
+            name = " ".join(words[:length]).strip(" ,:;()–—.")
+            if _name_key(name) == local and _looks_like_person_name(name):
+                return name
+    return None
+
+
 def _contact_name(context, email):
     # Never derive a name, much less a new address, from a mailbox.
+    if name := _mailbox_name(context, email):
+        return name
     match = _NAME_BEFORE_EMAIL_RE.search(context)
     if match and _looks_like_person_name(match[1]):
         return match[1]
@@ -530,10 +555,17 @@ def _filter_right_context(right):
     return re.split(r"[;|]|(?<=[.!?])\s+", cleaned, maxsplit=1)[0][:65]
 
 
+# Nordic job ads often put phone numbers between the role and the address.
+# Only bridge lines containing a phone number alone, never a second person.
+_PHONE_LINE = re.compile(r"(?:tel|telefon|phone|mob|puh|p)?[.: ]*\+?\d[\d ()–-]{5,24}\d[, ]*", re.I)
+_PHONE_LABEL = re.compile(r"\b(?:tel|puh|p|mob)\.\s*(?=\+?\d)", re.I)
+
+
 def _contact_block(lines, index, match):
     line = lines[index]
     left = _EMAIL_RE.split(line[:match.start()])[-1][-145:]
     right = line[match.end():]
+    left = _PHONE_LABEL.sub("", left)
     left = re.split(r"[;|]|(?<=[.!?])\s+(?![Ee]mail\b)", left)[-1]
     if _EMAIL_RE.search(right):
         right = ""
@@ -544,9 +576,12 @@ def _contact_block(lines, index, match):
         for previous in reversed(lines[max(0, index - 2):index]):
             if len(previous) > 95 or "@" in previous or _BOILERPLATE_LINE_RE.search(previous):
                 break
+            if _PHONE_LINE.fullmatch(previous):
+                continue
             if _STANDALONE_REPORTS_RE.match(previous):
                 break
-            if _MANAGER_RE.search(left) or _JD_RECRUITER_RE.search(left) or _FOUNDER_RE.search(left):
+            if (_MANAGER_RE.search(left) or _JD_RECRUITER_RE.search(left) or _FOUNDER_RE.search(left)
+                    or _JOB_LEAD_RE.search(left)):
                 break
             if not (_MANAGER_RE.search(previous) or _FOUNDER_RE.search(previous)
                     or _JD_RECRUITER_RE.search(previous) or _JOB_LEAD_RE.search(previous)
@@ -565,9 +600,13 @@ def extract_jd_contacts(raw_description, comp_domain=""):
     ))[:10]
     clue = None
     contacts = {}
+    recruiter_emails = set()
     for index, line in enumerate(lines):
-        if not clue and _HIRING_CLUE_RE.search(line) and not _BOILERPLATE_LINE_RE.search(line):
+        if (not clue and _HIRING_CLUE_RE.search(line) and not _BOILERPLATE_LINE_RE.search(line)
+                and not _JD_RECRUITER_RE.search(line) and not _HR_RE.search(line)
+                and not _RECRUITER_RE.search(line)):
             clue = line[:240]
+        group = re.match(r"^(?:our )?((?:co[- ]?)?founders|hiring managers)\s*:", line, re.I)
         for match in _EMAIL_RE.finditer(line):
             email = _clean_email(match[0])
             if not email or is_boilerplate_email(email):
@@ -576,11 +615,18 @@ def extract_jd_contacts(raw_description, comp_domain=""):
             if host in _FREEMAIL_DOMAINS or not _matches_company_email_domain(host, comp_domain):
                 continue
             context = _contact_block(lines, index, match)
+            if group and not re.search(r"[.!?]\s", line[:match.start()]):
+                # Carry an explicit plural heading only across a list of named people.
+                detail = context.removeprefix(group[0]).strip(" ,;()")
+                detail = re.sub(r"^(?:and|&)\s+", "", detail, flags=re.I)
+                if _looks_like_person_name(detail):
+                    context = f"{group[1][:-1]}: {detail}"
             if _BOILERPLATE_LINE_RE.search(context) or _EXCLUDED_ROLE_RE.search(context):
                 continue
             if is_generic_email(email):
                 title, rank = "Company inbox", 0
-            elif _JD_RECRUITER_RE.search(context):
+            elif _JD_RECRUITER_RE.search(context) or _HR_RE.search(context) or _RECRUITER_RE.search(context):
+                recruiter_emails.add(email)
                 title, rank = "Recruiter", 1
             elif _MANAGER_RE.search(context):
                 title, rank = "Hiring Manager", 5
@@ -588,28 +634,34 @@ def extract_jd_contacts(raw_description, comp_domain=""):
                 title, rank = "Founder", 4
             elif _REPORTS_RE.search(context):
                 title, rank = "Reporting Manager", 5
-            elif _JOB_LEAD_RE.search(context):
-                title, rank = "Team lead (job listing)", 3
+            elif lead := _JOB_LEAD_RE.search(context):
+                label = lead[0]
+                title, rank = f"{label} (job listing)", 3
             else:
                 title, rank = "Job contact", 2
-            if email not in contacts or rank > contacts[email][0]:
+            if rank == 1 or (email not in recruiter_emails and rank > contacts.get(email, (-1,))[0]):
                 contacts[email] = (rank, {
                     "name": _contact_name(context, email) if rank else None,
                     "email": email, "title": title, "provider": "jd_direct",
                     "source_kind": "jd", "evidence": context[:200],
                 })
 
-    people = [person for _, person in sorted(contacts.values(), key=lambda pair: -pair[0])][:10]
+    people = [person for _, person in sorted(contacts.values(), key=lambda pair: -pair[0])]
     restricted = any(_RESTRICTED_RE.search(line) for line in lines)
     if not (people or linkedin or clue or manager_names or reporting_titles or restricted):
         return None
-    first = people[0] if people else {}
+    # Retain negative evidence internally so the same mailbox cannot re-enter
+    # through the company cache. Never export it as the listing's contact.
+    visible = [person for person in people if person["email"] not in recruiter_emails]
+    first = visible[0] if visible else {}
+    if recruiter_emails:
+        linkedin = []
     return {
         "contact_name": first.get("name"),
         "contact_email": first.get("email"),
         "contact_linkedin_url": linkedin[0] if linkedin else None,
         "hiring_clue": clue,
-        "emails": [c["email"] for c in people],
+        "emails": [c["email"] for c in visible],
         "linkedin_urls": linkedin,
         "candidates": people,
         "manager_names": manager_names,
@@ -636,18 +688,35 @@ def classify_size(employee_count):
     return "enterprise_gt300", "hiring_manager", False
 
 
+def company_size(company):
+    """Route using the whole supported interval, keeping the exact count nullable."""
+    if company.get("employee_count") not in (None, ""):
+        return classify_size(company["employee_count"])
+    if company.get("manual_override") or company.get("headcount_source") not in {"listing_range", "site_range", "reported_range"}:
+        return classify_size(None)
+    bounds = company.get("discovery") or company
+    lo, hi = bounds.get("employee_min"), bounds.get("employee_max")
+    if classify_size(lo)[1] == "unknown" or classify_size(hi)[1] == "unknown":
+        return classify_size(None)
+    lo, hi = int(lo), int(hi)
+    if lo > hi or lo < 30 <= hi:
+        return classify_size(None)
+    bucket, role, _ = classify_size(lo)
+    return (bucket if classify_size(hi)[0] == bucket else "unknown", role, lo <= 45 and hi >= 20)
+
+
 def role_category(title):
     t = title or ""
     if _EXCLUDED_ROLE_RE.search(t) or re.search(
         r"\b(?:assistant to|office of|chief of staff to|founder['’]s office|founder in residence)\b", t, re.I
     ):
         return "other"
-    if _FOUNDER_RE.search(t):
-        return "founder"
     if _RECRUITER_RE.search(t):
         return "recruiter"
     if _HR_RE.search(t):
         return "hr"
+    if _FOUNDER_RE.search(t):
+        return "founder"
     if _MANAGER_RE.search(t) or re.search(r"\breporting manager\b", t, re.I):
         return "hiring_manager"
     if _DEPT_HEAD_RE.search(t):
@@ -657,7 +726,42 @@ def role_category(title):
     return "other"
 
 
+# Prefer specific functions over generic words like "engineer" or "manager".
+_JOB_FUNCTIONS = (
+    ("Marketing", r"marketing|growth marketer|communications|public relations|seo|content writer"),
+    ("Sales", r"sales|account executive|account manager|business development|partnerships"),
+    ("Customer Success", r"customer success|customer support|customer service"),
+    ("Finance", r"finance|financial|accounting|accountant|controller|treasury|fp&a"),
+    ("Product", r"product (?:manager|owner|lead|management)"),
+    ("EHS", r"ehs|hse|hseq|occupational safety|health (?:and|&) safety"),
+    ("Civil Engineering", r"civil|structural|geotechnical|byggnadskonstruktör"),
+    ("Electrical Engineering", r"electrical|ec&i|power systems|substation|elektrotechnik"),
+    ("Mechanical Engineering", r"mechanical|piping|stress engineer|maschinenbau"),
+    ("Design", r"ux|ui|graphic designer|product designer|user experience"),
+    ("Data", r"data (?:analyst|scien\w+|engineer\w*|architect)|analytics|machine learning"),
+    ("IT", r"cybersecurity|information security|it (?:support|systems|administrator|manager)"),
+    ("Engineering", r"software|frontend|backend|front[ -]end|back[ -]end|full[ -]stack|devops|developer|sre|platform engineer|engineering manager"),
+    ("Supply Chain", r"supply chain|procurement|logistics"),
+    ("Sustainability", r"sustainability|esg|carbon accounting"),
+    ("Legal", r"legal|counsel|lawyer"),
+    ("Operations", r"operations"),
+)
+
+
+def job_department(job):
+    title = job.get("title") or ""
+    if _HR_RE.search(title) or _RECRUITER_RE.search(title):
+        return "HR"
+    for department, pattern in _JOB_FUNCTIONS:
+        if re.search(r"\b(?:" + pattern + r")\b", title, re.I):
+            return department
+    return job.get("department")
+
+
 _FUNCTION_ALIASES = {
+    "structural": "civil", "geotechnical": "civil", "piping": "mechanical", "hseq": "ehs",
+    "esg": "sustainability", "procurement": "supply", "logistics": "supply",
+    "software": "engineering", "analytics": "data", "accounting": "finance",
     "cto": "engineering", "coo": "operations", "cfo": "finance", "cmo": "marketing",
     "hse": "ehs", "supply chain": "supply", "human resources": "hr",
     "information technology": "it", "business development": "sales",
@@ -681,7 +785,20 @@ def department_match(title, departments):
     if role_category(title) != "dept_head":
         return False
     terms = _function_terms(title)
-    return any(terms & _function_terms(dept) for dept in departments)
+    disciplines = {"civil", "mechanical", "electrical"}
+    if terms & disciplines:
+        terms.discard("engineering")
+    if terms & {"sales", "data", "marketing"}:
+        terms.discard("engineering")
+    if "marketing" in terms:
+        terms.discard("product")
+    for dept in departments:
+        wanted = _function_terms(dept)
+        if wanted & disciplines:
+            wanted.discard("engineering")
+        if terms & wanted:
+            return True
+    return False
 
 
 def matches_target(title, role, departments=()):
@@ -744,7 +861,12 @@ def candidate_status(candidate, domain, mx_valid):
     # An MX result is specific to the exact mail domain queried.
     if email and domain and email.partition("@")[2] != domain:
         mx_valid = None
-    return normalize_email_status(candidate.get("email_status"), email, mx_valid)
+    status = normalize_email_status(candidate.get("email_status"), email, mx_valid)
+    if candidate.get("provider") in {
+        "site_name_match", "web_search", "web_press_release", "github_public", "llm_jd", "llm_site",
+    } and status == "mx_valid":
+        return "unverified"
+    return status
 
 
 def normalize_email_status(raw_status, email, mx_valid):
@@ -793,15 +915,84 @@ def _compute_confidence(email_type, verified_status, linkedin_url):
     return "none"
 
 
+def link_listing_contacts(openings):
+    """Share identity evidence only. The hiring relationship must come from this job."""
+    blocked = set()
+    identities = defaultdict(dict)
+    restricted = set()
+    for _, jd in openings:
+        blocked.update(jd.get("blocked_emails") or ())
+        for person in jd.get("candidates", []):
+            email = person["email"]
+            name = person.get("name")
+            if jd.get("restricted"):
+                restricted.add(email)
+            if role_category(person["title"]) in {"recruiter", "hr"}:
+                blocked.add(email)
+            elif name and work_email(email, jd["domain"]) and _mailbox_name(name, email):
+                identities[name.casefold()][email] = person
+    for _, jd in openings:
+        jd["blocked_emails"] = blocked
+        for name in jd.get("manager_names", []):
+            matches = identities.get(name.casefold(), {})
+            if len(matches) != 1:
+                continue
+            email, person = next(iter(matches.items()))
+            if email not in blocked and email not in restricted and email not in jd.get("emails", []):
+                jd.setdefault("candidates", []).append({
+                    **person, "title": "Reporting Manager", "provider": "jd_named_manager",
+                })
+
+
 def founders_by_domain(jd_rows):
     """Only a founder attribution can legitimately span jobs at the same company."""
     out = defaultdict(list)
     for row in jd_rows:
         if row.get("domain"):
             for cand in row.get("candidates", []):
-                if role_category(cand.get("title")) == "founder":
+                if (role_category(cand.get("title")) == "founder"
+                        and cand["email"] not in row.get("blocked_emails", ())):
                     out[row["domain"]].append({**cand, "provider": "jd_founder"})
     return out
+
+
+def published_name_matches(domain, people, emails, manager_names, *, allow_founder_first_name=False):
+    """Join an explicit role to an independently published first.last (or unique founder first) mailbox."""
+    by_local = defaultdict(set)
+    for raw in emails:
+        if email := work_email(raw, domain):
+            by_local[email.partition("@")[0]].add(email)
+    known = {p.get("email") for p in people if p.get("email")}
+    named = {p["name"].casefold() for p in people if p.get("name")}
+    supervisors = [
+        {"name": name, "title": "Named supervisor (listing)"}
+        for name in manager_names if name.casefold() not in named
+    ]
+    all_people = [*people, *supervisors]
+    first_name_counts = defaultdict(int)
+    if allow_founder_first_name:
+        seen_names = set()
+        for person in all_people:
+            nm = (person.get("name") or "").strip()
+            if nm and nm.casefold() not in seen_names and _looks_like_person_name(nm):
+                seen_names.add(nm.casefold())
+                first_name_counts[nm.split()[0].casefold()] += 1
+    for person in all_people:
+        name = person.get("name")
+        if not name or person.get("email") or not _looks_like_person_name(name):
+            continue
+        if role_category(person.get("title")) in {"hr", "recruiter"}:
+            continue
+        matches = by_local.get(_name_key(name), set())
+        if len(matches) != 1 and allow_founder_first_name and role_category(person.get("title")) == "founder":
+            first_key = _name_key(name.split()[0])
+            if len(first_key) >= 4 and "." not in first_key and first_name_counts.get(name.split()[0].casefold()) == 1:
+                matches = by_local.get(first_key, set())
+        if len(matches) != 1:
+            continue
+        email = next(iter(matches))
+        if email not in known:
+            yield {**person, "email": email, "email_status": "unverified", "provider": "site_name_match"}
 
 
 def select_company_contact(
@@ -819,7 +1010,8 @@ def select_company_contact(
 
     invalid = {
         _clean_email(person.get("email")) for person in people
-        if person.get("email") and candidate_status(person, domain, mx_valid) == "invalid"
+        if person.get("email") and (candidate_status(person, domain, mx_valid) == "invalid"
+                                    or role_category(person.get("title")) in {"hr", "recruiter"})
     }
     usable = []
     for person in people:
@@ -829,6 +1021,8 @@ def select_company_contact(
         linkedin = _clean_linkedin(person.get("linkedin_url"))
         name = person.get("name")
         title = person.get("title")
+        if role_category(title) in {"hr", "recruiter"}:
+            continue
         if not (name or linkedin or email) or _EXCLUDED_ROLE_RE.search(title or ""):
             continue
         usable.append({
@@ -884,7 +1078,7 @@ def select_company_contact(
         "primary_email": primary.get("email"), "primary_email_type": email_type,
         "primary_email_verified": status, "primary_linkedin_url": primary.get("linkedin_url"),
         "company_linkedin_url": _clean_linkedin(site_info.get("company_linkedin_url")) or None,
-        "alt_contacts": alts[:20], "source_provider": primary.get("provider"),
+        "alt_contacts": alts, "source_provider": primary.get("provider"),
         "confidence": confidence, "notes": " ".join(notes) or None,
     }
 
@@ -900,7 +1094,7 @@ def company_candidates(company):
         return [{**primary, "provider": "manual"}]
     return [
         person for person in [primary, *(company.get("alt_contacts") or [])]
-        if isinstance(person, dict) and person.get("provider") not in {"jd_consensus", "jd_direct"}
+        if isinstance(person, dict) and person.get("provider") not in {"jd_consensus", "jd_direct", "jd_founder", "llm_jd"}
         and (person.get("title") or person.get("email"))
     ]
 
@@ -909,7 +1103,7 @@ def select_job_contact(job, jd, company):
     """Resolve one opening. Company-level JD consensus never proves ownership."""
     company = company or {}
     domain = jd.get("domain")
-    size_bucket, role, _ = classify_size(company.get("employee_count"))
+    size_bucket, role, _ = company_size(company)
     outcome = {
         "size_bucket": size_bucket, "target_role": role,
         "primary_name": None, "primary_title": None, "primary_email": None,
@@ -925,6 +1119,12 @@ def select_job_contact(job, jd, company):
 
     people = list(jd.get("candidates", ())) + company_candidates(company)
     manager_names = {name.casefold() for name in jd.get("manager_names", ())}
+    blocked = {
+        _clean_email(c.get("email")) for c in people
+        if role_category(c.get("title")) in {"hr", "recruiter"}
+        or _EXCLUDED_ROLE_RE.search(c.get("title") or "")
+    }
+    department = job_department(job)
     choices = []
     for person in people:
         title = person.get("title") or ""
@@ -933,20 +1133,23 @@ def select_job_contact(job, jd, company):
             if role_category(title) != "founder":
                 continue
             kind = "matched"
-        elif source == "jd_direct" and role_category(title) == "hiring_manager":
+        elif source in {"jd_direct", "llm_jd"} and role_category(title) == "hiring_manager":
             kind = "matched"
         elif ((person.get("name") or "").casefold() in manager_names
               and role_category(title) not in {"hr", "recruiter"}):
             kind = "matched"
-            person = {**person, "evidence": f"Hiring manager named in listing: {person['name']}"}
-        elif source == "jd_direct" and title == "Team lead (job listing)":
+            evidence = f"Hiring manager named in listing: {person['name']}"
+            if source == "jd_named_manager":
+                evidence += ". Work address published in another live listing."
+            person = {**person, "evidence": evidence}
+        elif source == "jd_direct" and title.endswith(" (job listing)"):
             kind = "job_lead"
-        elif department_match(title, [job.get("department")]):
+        elif department_match(title, [department]):
             kind = "department_lead"
         else:
             continue
         email = work_email(person.get("email"), domain)
-        if not email:
+        if not email or email in blocked or email in jd.get("blocked_emails", ()):
             continue
         verdict = (company.get("discovery") or {}).get("checks", {}).get(email)
         if verdict:
@@ -954,15 +1157,23 @@ def select_job_contact(job, jd, company):
         status = candidate_status({**person, "email": email}, domain, company.get("mx_valid"))
         if status == "invalid":
             continue
+        if source == "site_name_match" and status != "verified":
+            status = "unverified"
+            person = {**person, "evidence": f"{title}. Full name matches a published work address. Check identity."}
         if status == "unverified" and kind == "matched":
             kind = "verify_email"
         priority = {"matched": 4, "verify_email": 3, "job_lead": 2, "department_lead": 1}[kind]
         rank = (priority, status == "verified", status == "mx_valid", bool(person.get("name")))
         choices.append((rank, person, email, status, kind))
-    if choices:
-        _, person, email, status, kind = max(choices, key=lambda x: x[0])
+    contacts = []
+    seen = set()
+    for _, person, email, status, kind in sorted(choices, key=lambda x: x[0], reverse=True):
+        if email in seen:
+            continue
+        seen.add(email)
+        contact = outcome.copy()
         matched = kind == "matched"
-        outcome.update(
+        contact.update(
             primary_name=person.get("name"), primary_title=person["title"],
             primary_email=email if matched else None, review_email=None if matched else email,
             primary_linkedin_url=_clean_linkedin(person.get("linkedin_url")) or None,
@@ -971,4 +1182,18 @@ def select_job_contact(job, jd, company):
             match_status=kind, match_evidence=person.get("evidence") or person["title"],
             confidence=_compute_confidence("direct_named", status, None) if matched else "low",
         )
+        if source and (
+            source in {
+                "site_crawl", "jsonld", "site_name_match",
+                "llm_site", "llm_jd", "github_public", "web_search", "web_press_release",
+            }
+            or source.startswith("spa_")
+        ):
+            page = (company.get("discovery") or {}).get("email_sources", {}).get(email) or person.get("source_url")
+            if page and page not in str(contact["match_evidence"] or ""):
+                contact["match_evidence"] = f"{contact['match_evidence']} · {page}"
+        contacts.append(contact)
+    if contacts:
+        outcome = contacts[0]
+        outcome["additional_contacts"] = contacts[1:]
     return outcome

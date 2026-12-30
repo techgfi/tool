@@ -200,10 +200,24 @@ with normalized as (
               and position('..' in p.raw_domain) = 0
              then p.raw_domain else '' end as domain
     from parsed_host p
+), sizes as (
+    select c.*,
+        case when not c.manual_override and c.employee_count is null
+                  and c.headcount_source in ('site_range','listing_range','reported_range')
+                  and c.discovery->>'employee_min' ~ '^[1-9][0-9]{0,6}$'
+             then (c.discovery->>'employee_min')::integer end as employee_min,
+        case when not c.manual_override and c.employee_count is null
+                  and c.headcount_source in ('site_range','listing_range','reported_range')
+                  and c.discovery->>'employee_max' ~ '^[1-9][0-9]{0,6}$'
+             then (c.discovery->>'employee_max')::integer end as employee_max
+    from public.company_contacts c
 ), resolved as (
-    select w.*, c.employee_count, c.company_linkedin_url, c.enriched_at, j.hiring_clue,
+    select w.*, c.employee_min, c.employee_max, c.headcount_source, c.employee_count, c.company_linkedin_url, c.enriched_at, j.hiring_clue,
         case when c.employee_count between 1 and 29 then 'founder'
-             when c.employee_count between 30 and 5000000 then 'hiring_manager' else 'unknown' end as role,
+             when c.employee_count between 30 and 5000000 then 'hiring_manager'
+             when c.employee_min <= c.employee_max and c.employee_max < 30 then 'founder'
+             when c.employee_min >= 30 and c.employee_max between c.employee_min and 5000000 then 'hiring_manager'
+             else 'unknown' end as role,
         case when jsonb_typeof(j.outreach) = 'object'
               and w.id = (case when (j.outreach->>'listing_id') ~ '^[0-9]{1,18}$'
                                then (j.outreach->>'listing_id')::bigint end)
@@ -216,10 +230,18 @@ with normalized as (
                   (c.updated_at is null and j.outreach->>'company_updated_at' is null)
                   or c.updated_at = public.safe_timestamptz(j.outreach->>'company_updated_at')
               )
-             then j.outreach end as result
+             then j.outreach end as decision
     from live w
-    left join public.company_contacts c on c.domain = w.domain
+    left join sizes c on c.domain = w.domain
     left join public.job_contacts j on j.source_table = w.source_table and j.job_id = w.job_id
+), expanded as (
+    select r.*, contact.result, contact.contact_index
+    from resolved r
+    cross join lateral jsonb_array_elements(
+        jsonb_build_array(r.decision - 'additional_contacts') ||
+        case when jsonb_typeof(r.decision->'additional_contacts') = 'array'
+             then r.decision->'additional_contacts' else '[]'::jsonb end
+    ) with ordinality as contact(result, contact_index)
 ), checked as (
     select *,
         coalesce(role <> 'unknown' and role = result->>'target_role', false) as role_ok,
@@ -227,11 +249,14 @@ with normalized as (
             and result->>'match_status' = 'matched'
             and result->>'primary_email_verified' in ('verified','mx_valid')
             and nullif(result->>'primary_email','') is not null, false) as matched
-    from resolved
+    from expanded
 )
 select source_table,job_id,published_at,company_name,domain,title,department,location,job_url,employee_count,
     case when role='founder' then 'startup_lt30' when employee_count between 30 and 300 then 'mid_30_300'
-         when employee_count between 301 and 5000000 then 'enterprise_gt300' else 'unknown' end as size_bucket,
+         when employee_count between 301 and 5000000 then 'enterprise_gt300'
+         when role='hiring_manager' and employee_max <= 300 then 'mid_30_300'
+         when role='hiring_manager' and employee_min > 300 then 'enterprise_gt300'
+         else 'unknown' end as size_bucket,
     role as target_role,
     case when matched then result->>'primary_email' end as best_email,
     case when matched then result->>'source_provider' else 'none' end as best_email_source,
@@ -247,7 +272,8 @@ select source_table,job_id,published_at,company_name,domain,title,department,loc
     case when lower(listing_result->>'restricted') in ('true','false')
          then (listing_result->>'restricted')::boolean else false end as outreach_restricted,
     case when role_ok and not matched and nullif(result->>'review_email','') is not null then result->>'primary_name' end as review_name,
-    case when role_ok and not matched and nullif(result->>'review_email','') is not null then result->>'primary_title' end as review_title
+    case when role_ok and not matched and nullif(result->>'review_email','') is not null then result->>'primary_title' end as review_title,
+    contact_index, decision->>'department' as mapped_department, headcount_source, employee_min, employee_max
 from checked;
 revoke all on public.v_job_outreach_contacts from public, anon, authenticated;
 grant select on public.v_job_outreach_contacts to service_role;

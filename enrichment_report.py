@@ -32,10 +32,16 @@ CONFIDENCE_ORDER = ("high", "medium", "low", "none")
 
 SIZE_ORDER = ("startup_lt30", "mid_30_300", "enterprise_gt300", "unknown")
 
-SOURCE_ORDER = ("jd_consensus", "site_crawl", "apollo", "hunter", "snov", "wikidata", "none")
+SOURCE_ORDER = (
+    "jd_consensus", "site_crawl", "spa_extract", "web_discovery", "llm_extract",
+    "apollo", "hunter", "snov", "wikidata", "none",
+)
 SOURCE_LABELS = {
     "jd_consensus": "Job listing",
     "site_crawl": "Site Crawl",
+    "spa_extract": "SPA / CMS",
+    "web_discovery": "Public Web",
+    "llm_extract": "LLM Extract",
     "apollo": "Apollo",
     "hunter": "Hunter",
     "snov": "Snov",
@@ -51,10 +57,28 @@ _SOURCE_ALIASES = {
     "jd": "jd_consensus",
     "job_description": "jd_consensus",
     "site_crawl": "site_crawl",
+    "site_name_match": "site_crawl",
     "company_site": "site_crawl",
     "site": "site_crawl",
     "website": "site_crawl",
     "jsonld": "site_crawl",
+    "spa_next_data": "spa_extract",
+    "spa_next_data_route": "spa_extract",
+    "spa_rsc": "spa_extract",
+    "spa_nuxt_data": "spa_extract",
+    "spa_nuxt_state": "spa_extract",
+    "spa_sveltekit": "spa_extract",
+    "spa_remix": "spa_extract",
+    "spa_astro_island": "spa_extract",
+    "spa_gatsby": "spa_extract",
+    "spa_json_island": "spa_extract",
+    "spa_wp_json_pages": "spa_extract",
+    "spa_wp_json_users": "spa_extract",
+    "github_public": "web_discovery",
+    "web_search": "web_discovery",
+    "web_press_release": "web_discovery",
+    "llm_jd": "llm_extract",
+    "llm_site": "llm_extract",
     "apollo": "apollo",
     "hunter": "hunter",
     "snov": "snov",
@@ -342,7 +366,7 @@ def _normalize_row(raw: dict[str, Any]) -> dict[str, Any]:
     job_fields = {}
     if "job_id" in raw:
         job_fields = {k: _str(raw.get(k)) for k in (
-            "source_table", "job_id", "job_title", "department", "location", "published_at",
+            "source_table", "job_id", "contact_index", "job_title", "department", "location", "published_at",
             "expiry_date", "match_status", "match_evidence", "review_email",
         )}
         job_fields["job_url"] = _safe_http_url(raw.get("job_url"))
@@ -356,6 +380,8 @@ def _normalize_row(raw: dict[str, Any]) -> dict[str, Any]:
         "company_website": company_website,
         "jobs_30d": jobs_30d,
         "employee_count": emp_count,
+        "employee_min": _parse_int(raw.get("employee_min"), None),
+        "employee_max": _parse_int(raw.get("employee_max"), None),
         "headcount_source": _str(raw.get("headcount_source")),
         "size_bucket": size_bucket,
         "target_role": _str(raw.get("target_role")).lower() or "unknown",
@@ -574,6 +600,9 @@ def _render_charts(metrics: dict[str, Any]) -> str:
     src_colors = {
         "jd_consensus": "fill-emerald",
         "site_crawl": "fill-teal",
+        "spa_extract": "fill-teal",
+        "web_discovery": "fill-moss",
+        "llm_extract": "fill-plum",
         "apollo": "fill-slate",
         "hunter": "fill-moss",
         "snov": "fill-ochre",
@@ -581,7 +610,11 @@ def _render_charts(metrics: dict[str, Any]) -> str:
         "none": "fill-muted",
         "other": "fill-slate-soft",
     }
-    src_keys = [k for k in SOURCE_ORDER if k != "wikidata" or metrics["source_counts"].get("wikidata", 0) > 0]
+    optional_sources = {"wikidata", "spa_extract", "web_discovery", "llm_extract"}
+    src_keys = [
+        k for k in SOURCE_ORDER
+        if k not in optional_sources or metrics["source_counts"].get(k, 0) > 0
+    ]
     if metrics["source_counts"].get("other", 0) > 0:
         src_keys.append("other")
 

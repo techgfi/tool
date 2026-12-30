@@ -7,18 +7,18 @@ from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urlparse
 
-from contact_matching import classify_size, work_email
+from contact_matching import company_size, work_email
 
 CSV_FIELDS = [
     "domain", "company_name", "company_website", "jobs_30d", "employee_count",
-    "headcount_source", "size_bucket", "target_role", "primary_name", "primary_title",
+    "employee_min", "employee_max", "headcount_source", "size_bucket", "target_role", "primary_name", "primary_title",
     "primary_email", "primary_email_type", "primary_email_verified",
     "primary_linkedin_url", "company_linkedin_url", "mx_valid",
     "source_provider", "confidence", "alt_contacts_count", "alt_contacts_json",
     "notes", "last_error", "updated_at",
 ]
 JOB_FIELDS = [
-    "source_table", "job_id", "job_title", "department", "location", "job_url",
+    "source_table", "job_id", "contact_index", "job_title", "department", "location", "job_url",
     "published_at", "expiry_date", "match_status", "match_evidence", "review_email",
     "restricted", "recipient_restricted", "queue", *[k for k in CSV_FIELDS if not k.startswith("alt_contacts")],
 ]
@@ -87,7 +87,7 @@ def annotate_queue(rows):
         row["recipient_restricted"] = email in restricted
         status = str(row.get("match_status") or "").strip()
         check = str(row.get("primary_email_verified") or row.get("email_status") or "").strip().lower()
-        role = classify_size(row.get("employee_count"))[1]
+        role = company_size(row)[1]
         domain = str(row.get("domain") or "").strip().lower()
         primary_email = str(row.get("primary_email") or row.get("best_email") or "").strip()
         review_email = str(row.get("review_email") or "").strip()
@@ -135,6 +135,8 @@ def write_csv(rows, path, fields=CSV_FIELDS):
                 for k in fields
             }
             if "alt_contacts_json" in fields:
+                for key in ("employee_min", "employee_max"):
+                    out[key] = (row.get("discovery") or {}).get(key)
                 alts = row.get("alt_contacts") or []
                 out["alt_contacts_count"] = len(alts)
                 out["alt_contacts_json"] = json.dumps(alts, ensure_ascii=False)
@@ -150,7 +152,9 @@ def job_export(job, jd, company):
     row.update({k: job.get(k) for k in (
         "company_name", "company_website", "department", "location", "job_url", "published_at", "expiry_date",
     )})
-    row.update(source_table=jd["source_table"], job_id=jd["job_id"], domain=jd["domain"],
+    for key in ("employee_min", "employee_max"):
+        row[key] = (company.get("discovery") or {}).get(key)
+    row.update(contact_index=1, source_table=jd["source_table"], job_id=jd["job_id"], domain=jd["domain"],
                job_title=job.get("title"), updated_at=jd["updated_at"], **jd["outreach"])
     provider = re.search(r"\bmx:(Microsoft 365|Google Workspace|\w+)", str(company.get("notes") or ""))
     row["notes"] = provider[0] if provider else None

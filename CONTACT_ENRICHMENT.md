@@ -1,6 +1,6 @@
 # Contact Enrichment Operator Guide
 
-Automated daily pipeline that resolves every live job posting to the **founder** (companies `<30` employees) or the **hiring manager** (`>=30` employees), stores all evidence and decisions in Supabase, and syncs a live **Job Outreach** tab to Zoho Sheet (leaving the existing `Contacts` tab intact).
+Automated daily pipeline that resolves every live job posting to **founders and co-founders** (companies `<30` employees) or **hiring managers for that opening** (`>=30` employees), stores all evidence and decisions in Supabase, and syncs a live **Job Outreach** tab to Zoho Sheet (leaving the existing `Contacts` tab intact).
 
 Because this repository is public, GitHub Actions logs and uploaded artifacts contain **counts and run health only** — never contact emails, names, or CSV/HTML dumps.
 
@@ -10,20 +10,36 @@ Because this repository is public, GitHub Actions logs and uploaded artifacts co
 
 ```mermaid
 flowchart LR
-    A["Live Jobs (Supabase)<br/>jobs_uploadable_wp + raw JDs"] --> B["Per-Job Evidence Extraction<br/>(contact_matching.py)"]
-    B --> C["Free Company Signals<br/>DNS MX + Site Crawl + Wikidata"]
+    A["Live Jobs (Supabase)<br/>jobs_uploadable_wp + raw JDs"] --> B["Per-Job Evidence Extraction<br/>(contact_matching.py + optional llm_extract.py)"]
+    B --> C["Free Company Signals<br/>DNS MX + Site Crawl/SPA + Wikidata<br/>+ free_headcount.py + web_discovery.py"]
     C --> D["Optional Paid Waterfall<br/>Apollo → Hunter → Snov<br/>(atomic credit reservation)"]
     D --> E["Supabase (Source of Truth)<br/>company_contacts + job_contacts<br/>+ v_job_outreach_contacts"]
-    E --> F["Zoho Sheet (Everyday View)<br/>Job Outreach tab (1 row per job)<br/>Contacts tab left intact"]
+    E --> F["Zoho Sheet & Priority Rollup<br/>Job Outreach tab + outreach_priority.py"]
 ```
 
 - **Schedule:** Dispatched daily at `13:00 UTC` (**18:30 IST**) by `github-actions-scheduler`.
 - **Workflow:** `.github/workflows/contact-enrichment.yml` (Environment `api_key`, `permissions: {}`, non-canceling concurrency).
-- **Routing rule:** `1–29` employees → `founder`; `>=30` employees → `hiring_manager`; missing or cross-threshold ranges (e.g. `11–50`, `20+`) stay `unknown` rather than guessing.
+- **Routing rule:** `1–29` employees → `founder`; `>=30` employees → `hiring_manager`; a range qualifies only when every supported value selects the same role. For example, `1–10` qualifies for founders and `500+` for managers. `11–50` stays unknown. When sources disagree on the number but agree on the role, Employees shows the spread. The exact count stays blank in Supabase. Inspect `company_contacts.discovery.headcount_claims`, `listing_bands` and `site_bands` for the evidence. Provider estimates can be outdated. An Apollo startup estimate smaller than the number of distinct open job titles triggers a recheck.
+- **Published addresses** can fill a missing mailbox for an explicitly named supervisor when another live listing for the same domain prints the matching full name and address. An address found separately on the company website goes to review unless independently verified. Recruitment mailboxes identified in other live listings for the domain are excluded.
+- **Matching** uses the job title first, then the board department. A backend developer and an account executive at the same company get separate engineering and sales leads. Only a listing-specific hiring or reporting relationship confirms a manager. Founders can be shared across live listings for the same domain.
 - **No false matches:** Recruiters, HR contacts, generic inboxes, boilerplate/privacy addresses, and unconfirmed executives never populate `Target Email`. Department leads and unverified addresses stay in `Review Email` (`Queue = Check role` or `Check mailbox`).
 - **Outreach restrictions:** Warnings such as `"no recruitment agencies"` / Swedish `"undanber"` propagate across every listing sharing that email address (`Restricted = Yes`).
 
 ---
+
+## Free website & public discovery
+
+All new free layers run by default with zero required secrets and zero paid credit burn (each can be skipped individually via CLI or workflow inputs):
+
+- **Site crawl + SPA/CMS extraction (`spa_extract.py`):** Prioritizes named supervisors, founders, and departments with open jobs across English and Nordic/DE/FR navigation terms; reads up to 1.5 MiB per page, deduplicates identical SPA HTML shells, follows up to 2 child sitemaps from a `<sitemapindex>` (1 level, non-recursive), parses Next.js (`__NEXT_DATA__`, App Router RSC), Nuxt, SvelteKit, Remix, Astro, Gatsby, and generic JSON data islands, and probes up to 3 same-origin public CMS endpoints (`/_next/data/...`, `/wp-json/wp/v2/pages|users`) when hints exist.
+- **Free public headcount (`free_headcount.py`):** Resolves unknown domains without inventing midpoints via conservative open-role floors (`>=30` distinct live titles → `listing_range`), SEC EDGAR 10-K/20-F (`SEC_EDGAR_USER_AGENT` optional), UK Companies House (`COMPANIES_HOUSE_API_KEY` optional), Nordic registries (`allabolag.se`, `proff.*`, `bolagsfakta.se`), and Wikipedia infoboxes. Fresh Wikidata `P1128` stays exact; 3–5 year old large (`>=200`) disclosures emit a conservative `(30, 5_000_000)` `reported_range` floor. Conflicting claims always block paid reveals.
+- **Public web discovery (`web_discovery.py`):** Runs only when JD + site + Wikidata find zero target emails, using the GitHub public API (`GITHUB_TOKEN` optional) plus strictly budgeted DuckDuckGo HTML (or `BRAVE_SEARCH_API_KEY` if set) and press-release hints. Circuit-breaks immediately on 403/429/CAPTCHA with zero retries or bypasses. Discovered emails stay `"unverified"` (review-only) until verified.
+- **Optional grounded Groq fallback (`llm_extract.py`):** Disabled/noop when no Groq key (`GROQ_API_KEY` or `API_KEY1..6`) is set. When configured, runs lightly (default cap `--llm-max-calls 50`) on missed JDs/site excerpts and drops any name, email, quote, or headcount claim not grounded verbatim in the exact source window sent to the model.
+- **Priority rollup (`outreach_priority.py`):** Deduplicates per-job outreach rows into a scored person-level priority queue (`<30` founder > `30+` hiring manager > dept lead > LinkedIn > gaps) and ranks uncontacted `(domain, department)` gaps. Only counts-only metrics appear in `summary["priority"]` and GitHub Actions summaries; local CSVs (`--priority-csv-out`, `--priority-gaps-csv-out`) stay offline and are never uploaded to public CI.
+
+The crawler uses the employer’s own website. It follows up to three levels of links and tries the first-party sitemap when navigation offers no relevant team links. Normal host, redirect, robots, byte, and time limits apply to all HTTP calls.
+
+The first free run with crawling enabled revisits older unlocked company records once. Set `--limit` to process a smaller batch. Check the Evidence column for the public page that supplied a work address. A name match alone stays in review.
 
 ## Setup (GitHub Environment: `api_key`)
 
@@ -35,7 +51,9 @@ Open **Repo Settings → Environments → `api_key`**.
 | `SUPABASE_URL` | Project URL (`https://<ref>.supabase.co`) |
 | `SUPABASE_SERVICE_ROLE_KEY` (fallback: `SUPABASE_KEY`) | Service-role key to read live jobs and persist contacts |
 
-### Optional Paid Discovery Secrets (skip with `skip_paid: true` for $0 mode)
+### Optional Paid Discovery Secrets
+
+The workflow and CLI use free discovery by default. Set `skip_paid` to false or pass `--use-paid` to enable capped providers.
 | Secret | Default cap | Notes |
 | :--- | :--- | :--- |
 | `APOLLO_API_KEY` | `75` / month | Role-filtered search + reveal for founders / department hiring managers. Company enrichments count against the cap. |
@@ -59,7 +77,7 @@ Credits are reserved **atomically before each billable HTTP call** via `public.r
 
 ## Everyday Workflow: Zoho Sheet (`Job Outreach` tab)
 
-One row per job, keyed by `Job Key` (`jobs/<id>` or `jobs_sustain/<id>`), sorted with actionable matches first:
+Each live job has one row per distinct eligible work address, or one research row when no address qualifies. The first row keeps `jobs/<id>` or `jobs_sustain/<id>`. Additional rows use `/2`, `/3`, and so on. The suffix is a ranking position and can change on refresh. Use the email address for person-specific tracking. The recipient CSV deduplicates across jobs.
 
 ```text
 Job Key | Live | Queue | Company | Job Title | Department | Location | Employees | Target Role | Target Email | Contact Name | Contact Title | Email Status | Confidence | Source | LinkedIn | Restricted | Review Email | Review Name | Review Title | Match Status | Evidence | Job URL | Published At | Domain | Company LinkedIn | Synced At
@@ -74,12 +92,12 @@ Job Key | Live | Queue | Company | Job Title | Department | Location | Employees
 
 ## Supabase Schema & Recovery
 
-Apply `sql/contact_enrichment.sql` before enabling the job-level writer (safe to repeat):
+Reapply `sql/contact_enrichment.sql` before running this version, including on existing installs. The first run rechecks older counts from sources that previously accepted ranges. Manual overrides are preserved.
 
 - `public.company_contacts` — company headcount, site/Wikidata signals, `discovery` ledger, `manual_override` lock.
 - `public.job_contacts` — raw JD evidence plus per-job `outreach` JSON decision (written via `public.save_job_contacts`).
 - `public.enrichment_api_usage` — monthly credit ledger (reserved via `public.reserve_enrichment_credit`).
-- `public.v_job_outreach_contacts` — live-only view (`security_invoker = true`, service-role only) preserving all v2 columns and appending `match_status`, `match_evidence`, `review_email`, `outreach_restricted`, `review_name`, `review_title`.
+- `public.v_job_outreach_contacts` — live-only view (`security_invoker = true`, service-role only) with one row per contact, including `contact_index`, `mapped_department`, `headcount_source`, `employee_min` and `employee_max`.
 
 If the Zoho Sheet tab is ever deleted or out of sync, the next `python zoho_sync.py --mode jobs` rebuilds it from `public.v_job_outreach_contacts`.
 
@@ -88,7 +106,8 @@ If the Zoho Sheet tab is ever deleted or out of sync, the next `python zoho_sync
 ## Manual Runs
 
 ### GitHub Actions (`Actions → Contact enrichment → Run workflow`)
-- **`skip_paid: true`** — Run free checks (JD, MX, site crawl, Wikidata) + live DB write + Zoho `Job Outreach` sync without spending any API credits.
+- **`skip_paid: true`** (default) — Run free checks (JD, MX, site crawl/SPA, Wikidata, free headcount, public web, optional Groq fallback) + live DB write + Zoho `Job Outreach` sync without spending any API credits. Paid secrets remain withheld unless `skip_paid: false` and `dry_run: false` (or `smoke_test: true`).
+- **`skip_free_headcount: true` / `skip_web_discovery: true` / `skip_llm: true`** — Individually disable any of the free discovery layers.
 - **`zoho_verify: true`** — Read-only check of OAuth token, `Job Outreach` tab existence, and Row 1 headers.
 - **`dry_run: true`, `sync_zoho: true`** — Preview counts only (no Supabase or Zoho writes).
 - **`days: "0"`** (default) — Process all live published unexpired jobs; set e.g. `30` to narrow the window.
@@ -102,6 +121,8 @@ python contact_enrichment.py --dry-run --skip-paid \
   --csv-out artifacts/companies.csv \
   --job-csv-out artifacts/job_contacts.csv \
   --email-csv-out artifacts/target_emails.csv \
+  --priority-csv-out artifacts/priority_queue.csv \
+  --priority-gaps-csv-out artifacts/priority_gaps.csv \
   --summary-out artifacts/summary.json
 
 # Optional local HTML report (not uploaded in CI)

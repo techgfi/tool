@@ -194,6 +194,26 @@ begin
   assert (select match_status='pending' and not outreach_restricted from public.v_job_outreach_contacts where job_id=12);
   assert (select match_status='pending' and not outreach_restricted from public.v_job_outreach_contacts where job_id=13);
 
+  -- Secondary contacts inherit the listing checks and get separate sheet rows.
+  update public.job_contacts set outreach = outreach || '{
+    "department":"Sales","additional_contacts":[
+      {"target_role":"hiring_manager","match_status":"matched","primary_email":"second@power.test","primary_email_verified":"verified"},
+      {"target_role":"founder","match_status":"matched","primary_email":"wrong@power.test","primary_email_verified":"verified"}
+    ]}'::jsonb where job_id=24;
+  assert (select count(*)=3 and count(best_email)=2 from public.v_job_outreach_contacts where job_id=24);
+  assert (select best_email='second@power.test' and mapped_department='Sales'
+          from public.v_job_outreach_contacts where job_id=24 and contact_index=2);
+
+  -- A band can prove the role without a fabricated employee_count.
+  update public.company_contacts set employee_count=null, headcount_source='reported_range',
+    discovery='{"employee_min":18000,"employee_max":19000}' where domain='power.test';
+  assert (select count(best_email)=2 from public.v_job_outreach_contacts where job_id=24);
+  update public.company_contacts set discovery='{"employee_min":11,"employee_max":50}' where domain='power.test';
+  assert (select count(best_email)=0 from public.v_job_outreach_contacts where job_id=24);
+  update public.company_contacts set discovery='{"employee_min":"bad","employee_max":50}' where domain='power.test';
+  assert (select count(best_email)=0 from public.v_job_outreach_contacts where job_id=24);
+  update public.company_contacts set employee_count=40, headcount_source=null, discovery='{}' where domain='power.test';
+
   -- Edits and manual locks invalidate old matches while keeping outreach_restricted keyed to listing_id.
   update public.company_contacts set manual_override=true, updated_at=now();
   assert (select count(best_email) from public.v_job_outreach_contacts) = 0;

@@ -2,12 +2,14 @@
 
 import argparse
 import concurrent.futures
+import hashlib
 import ipaddress
 import json
 import os
 import re
 import socket
 import sys
+import threading
 import time
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -35,9 +37,13 @@ from contact_matching import (
     _brand_label,
     candidate_status,
     company_candidates,
+    company_size,
     department_match,
+    job_department,
+    link_listing_contacts,
     matches_target,
     provider_rank,
+    published_name_matches,
     search_titles,
     work_email,
     _clean_email,
@@ -58,10 +64,21 @@ from contact_matching import (
     select_company_contact,
     select_job_contact,
 )
+from free_headcount import lookup_free_headcount
+from llm_extract import build_extractor, extract_with_llm
 from outreach_exports import CSV_FIELDS as CSV_FIELDS
 from outreach_exports import EMAIL_FIELDS, JOB_FIELDS, annotate_queue, job_export, recipient_rows, write_csv
+from outreach_priority import (
+    build_company_dept_gaps,
+    build_priority_queue,
+    priority_summary_metrics,
+    write_priority_csv,
+    write_priority_gaps_csv,
+)
 from publishing import company_domain
 from scraper_utils import fetch_all_rows as _fetch_all_rows, retry_call
+from spa_extract import extract_spa_data, probe_spa_cms
+from web_discovery import discover_web_contacts
 
 USER_AGENT = "GFIContactEnrichment/1.0 (+https://growthforimpact.co)"
 DEFAULT_REFRESH_DAYS = 90
@@ -69,7 +86,7 @@ DEFAULT_MAX_WORKERS = 6
 DEFAULT_CRAWL_DEADLINE_SEC = 60.0
 DEFAULT_RUN_BUDGET_SEC = 16 * 60
 WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
-MAX_PAGE_BYTES = 512 * 1024
+MAX_PAGE_BYTES = 1536 * 1024
 MAX_ROBOTS_BYTES = 128 * 1024
 MAX_DOH_BYTES = 64 * 1024
 MAX_WIKIDATA_BYTES = 1024 * 1024
@@ -111,12 +128,27 @@ _SKIP_DISCOVERY_PATH_RE = re.compile(
 )
 _HEADCOUNT_ALLOWED_PATH_RE = re.compile(
     r"^/(?:(?:[a-z]{2}(?:-[a-z]{2})?/)?(?:about|about-us|company|our-story|mission|"
-    r"careers?|jobs?|karriere|ueber-uns|über-uns|who-we-are)?)?$",
+    r"careers?|jobs?|karriere|karri[aä]r|ueber-uns|über-uns|who-we-are|"
+    r"om[\s\-]?oss|om[\s\-]?os|meista|a[\s\-]?propos|unternehmen)?)?$",
     re.I,
 )
 _LOCALE_PREFIX_RE = re.compile(r"^/([a-z]{2}(?:-[a-z]{2})?)(?:/|$)", re.I)
 _SPA_MARKER_RE = re.compile(
     r"(?:id=[\"'](?:root|app|__next|__nuxt)[\"']|data-reactroot|__NEXT_DATA__)",
+    re.I,
+)
+_SPA_EXTRACT_MARKER_RE = re.compile(
+    r"(?:__NEXT_DATA__|__next_f|__NUXT|__sveltekit|__remixContext|__remixRouterData|"
+    r"<astro-island|___pageData|pageData|application/json|wp-json|wp-content|_next/static|"
+    r"data-reactroot|id=[\"'](?:root|app|__next|__nuxt)[\"'])",
+    re.I,
+)
+_SITEMAP_CHILD_PREFER_RE = re.compile(
+    r"(?:page|team|about|company|corporate|people|leader|exec|management|en[-_/.])",
+    re.I,
+)
+_SITEMAP_CHILD_SKIP_RE = re.compile(
+    r"(?:blog|news|post|article|press|product|service|career|job|tag|category|author|attachment)",
     re.I,
 )
 _WIKIDATA_NON_ORG_DESC_RE = re.compile(
@@ -126,67 +158,38 @@ _WIKIDATA_NON_ORG_DESC_RE = re.compile(
 )
 _DISCOVERY_TIER1_RE = re.compile(
     r"/(?:team|our-team|meet-the-team|leadership|leadership-team|leaders|founders?|"
-    r"people|our-people|management|our-management|executives|execs|who-we-are|board|impressum)(?:/|\s|$)|"
-    r"\b(?:our\s+team|team|leadership|founders?|meet\s+the\s+team|our\s+people|impressum|who\s+we\s+are)\b",
+    r"people|our-people|management|our-management|executives|execs|who-we-are|board|impressum|"
+    r"ledarskap|ledningsgrupp|ledelse|johto|notre[\s\-]?equipe|leitung|styrning)(?:/|\s|$)|"
+    r"\b(?:our\s+team|team|leadership|founders?|meet\s+the\s+team|our\s+people|impressum|who\s+we\s+are|"
+    r"ledarskap|ledningsgrupp|ledelse|johtoryhm[aä]|notre\s+[eé]quipe)\b",
     re.I,
 )
 _DISCOVERY_TIER2_RE = re.compile(
-    r"/(?:about|about-us|company|our-company|our-story|mission|ueber-uns|über-uns)(?:/|\s|$)|"
-    r"\b(?:about(?:\s+us)?|our\s+story|our\s+company|über\s+uns)\b",
+    r"/(?:about|about-us|company|our-company|our-story|mission|ueber-uns|über-uns|"
+    r"om[\s\-]?oss|om[\s\-]?os|meista|a[\s\-]?propos|unternehmen)(?:/|\s|$)|"
+    r"\b(?:about(?:\s+us)?|our\s+story|our\s+company|über\s+uns|om\s+oss|om\s+os|meist[aä]|[àa]\s+propos)\b",
     re.I,
 )
 _DISCOVERY_TIER3_RE = re.compile(
-    r"/(?:contact|contact-us|kontakt|careers?|jobs?|karriere|work-with-us|join-us|hiring)(?:/|\s|$)|"
-    r"\b(?:contact(?:\s+us)?|kontakt|careers?|jobs?|karriere|join\s+us|work\s+with\s+us)\b",
+    r"/(?:contact|contact-us|kontakt|kontakta[\s\-]?oss|careers?|jobs?|karriere|karri[aä]r|"
+    r"work-with-us|join-us|hiring)(?:/|\s|$)|"
+    r"\b(?:contact(?:\s+us)?|kontakt|kontakta\s+oss|careers?|jobs?|karriere|karri[aä]r|join\s+us|work\s+with\s+us)\b",
     re.I,
 )
 
+# Require an explicit company-wide statement. Bare staff counts on careers
+# pages routinely describe a local office, a department or a customer.
+_COUNT = r"([1-9]\d{0,2}(?:,\d{3}){1,2}|[1-9]\d{0,6})(?![\w+]|[.,]\d)"
 _HEADCOUNT_PATTERNS = (
-    # "team/company/staff of 45 people/employees/engineers"
-    re.compile(
-        r"\b(?:team|company|staff|workforce|organi[sz]ation)\s+of\s+"
-        r"(?:over|more\s+than|nearly|around|about|approx\.?|approximately|~)?\s*"
-        r"(\d{1,3}(?:,\d{3})*|\d{1,6})\s*\+?\s*"
-        r"(?:people|employees|team\s+members|staff|professionals|engineers|scientists|"
-        r"experts|specialists|colleagues|folks|individuals|humans|strong)\b",
-        re.I,
-    ),
-    # "over/employ/have/with 80 employees / team members / FTEs / colleagues"
-    re.compile(
-        r"\b(?:over|more\s+than|nearly|around|about|approx\.?|approximately|"
-        r"employ(?:s|ing)?|with|have|has|now|grew\s+to|grown\s+to|currently)\s+"
-        r"(\d{1,3}(?:,\d{3})*|\d{1,6})\s*\+?\s*"
-        r"(?:employees|full[\s\-]time\s+employees|ftes?|team\s+members|staff(?:\s+members)?|"
-        r"colleagues|mitarbeiter(?:innen)?|mitarbeitende|"
-        r"people\s+(?:worldwide|globally|across|strong|working|in\s+our\s+team|on\s+our\s+team))\b",
-        re.I,
-    ),
-    # "120+ employees / team members / FTEs / headcount"
-    re.compile(
-        r"\b(\d{1,3}(?:,\d{3})*|\d{1,6})\s*\+?\s*"
-        r"(?:employees|full[\s\-]time\s+employees|ftes?|team\s+members|staff\s+members|"
-        r"headcount|mitarbeiter(?:innen)?|mitarbeitende)\b",
-        re.I,
-    ),
-    # "25-person team / 40-member startup"
-    re.compile(
-        r"\b(\d{1,3}(?:,\d{3})*|\d{1,6})[\s\-]+(?:person|member|employee|people)\s+"
-        r"(?:team|company|startup|organi[sz]ation|workforce|firm)\b",
-        re.I,
-    ),
-    # "we are a 35+ people / we're 40 strong"
-    re.compile(
-        r"\b(?:we\s+are|we['’]re)\s+(?:a\s+)?(?:team\s+of\s+)?"
-        r"(\d{1,3}(?:,\d{3})*|\d{1,6})\s*\+?\s*"
-        r"(?:people|strong|employees|team\s+members|person\s+team)\b",
-        re.I,
-    ),
-    # "headcount: 50" or "company size: 20-40"
-    re.compile(
-        r"\b(?:headcount|company\s+size|team\s+size|number\s+of\s+employees)\s*[:\-–]\s*"
-        r"(\d{1,3}(?:,\d{3})*|\d{1,6})(?:\s*[-–]\s*(\d{1,3}(?:,\d{3})*|\d{1,6}))?\s*\+?\b",
-        re.I,
-    ),
+    re.compile(r"\bwith\s+" + _COUNT + r"\s+(?:experts|employees|professionals|people) worldwide,? we\b", re.I),
+    re.compile(r"\b(?:we (?:employ|have|are)|our (?:company|organi[sz]ation) (?:has|employs)|"
+               r"we['’]re|we are (?:a |an )?(?:global team|team|company|workforce|organi[sz]ation) of)"
+               r"\s+" + _COUNT + r"\s+(?:employees|people|team members|staff|colleagues)\b", re.I),
+    re.compile(r"\b(?:company size|number of employees|company headcount)\s*[:–-]\s*" +
+               _COUNT + r"(?!\s*(?:[-–—+]|to\b|or more))", re.I),
+    re.compile(r"\b(?:a|an|we are a)\s+" + _COUNT +
+               r"[- ](?:person|employee|member)\s+(?:company|startup|firm|organi[sz]ation)\b", re.I),
+    re.compile(r"\bwir beschäftigen\s+" + _COUNT + r"\s+mitarbeiter(?:innen)?\b", re.I),
 )
 _HEADCOUNT_PREV_REJECT_RE = re.compile(
     r"(?:\b(?:impacted|impacting|reached|reaching|helped|helping|served|serving|trained|"
@@ -223,17 +226,29 @@ _ALLOWED_TITLE_ORG_WORDS = {
     "singapore", "dubai", "japan", "china", "united", "kingdom", "states", "ireland",
     "australia", "canada", "middle", "east", "west", "north", "south", "pacific",
     "global", "international", "regional", "worldwide", "group", "corporate", "sales",
-    "marketing", "product", "products", "engineering", "operations", "finance",
-    "legal", "hr", "human", "resources", "people", "talent", "culture", "practices",
-    "sustainability", "strategy", "design", "growth", "policy", "technology",
-    "communications", "procurement", "bd", "business", "development", "m&a",
-    "grid", "automation", "high", "voltage", "bu", "unit", "division", "generics",
-    "biosciences", "places", "services", "electronics", "mechanics", "vision",
-    "platform", "environment", "power", "clean", "energy", "commercial", "supply",
-    "compensation", "governance", "cyber", "risk", "social", "initiatives",
-    "chief", "officer", "financial", "operating", "information", "executive",
-    "secretary", "chairman", "chairperson", "treasurer", "counsel", "general",
-    "technical", "scientific", "medical", "revenue", "digital", "analytics",
+    "marketing", "product", "products", "engineering", "operations", "ops", "finance",
+    "legal", "hr", "human", "resources", "people", "talent", "acquisition", "culture",
+    "practices", "sustainability", "esg", "strategy", "strategic", "design", "growth",
+    "policy", "technology", "communications", "procurement", "sourcing", "bd",
+    "business", "development", "m&a", "grid", "automation", "high", "voltage", "bu",
+    "unit", "division", "generics", "biosciences", "places", "services", "electronics",
+    "mechanics", "vision", "platform", "environment", "environmental", "power", "clean",
+    "energy", "commercial", "supply", "chain", "logistics", "compensation", "rewards",
+    "benefits", "governance", "compliance", "cyber", "cybersecurity", "security",
+    "risk", "social", "initiatives", "chief", "officer", "financial", "operating",
+    "information", "executive", "secretary", "chairman", "chairperson", "treasurer",
+    "counsel", "general", "technical", "scientific", "medical", "revenue", "digital",
+    "analytics", "insights", "data", "science", "machine", "learning", "ai", "ml",
+    "software", "hardware", "cloud", "infrastructure", "devops", "it", "quality",
+    "assurance", "manufacturing", "research", "r&d", "customer", "success", "support",
+    "experience", "partnerships", "field", "content", "brand", "demand", "generation",
+    "public", "relations", "pr", "ehs", "hse", "hseq", "safety", "health", "climate",
+    "carbon", "renewable", "renewables", "solar", "wind", "battery", "hydrogen",
+    "circular", "economy", "civil", "mechanical", "electrical", "structural",
+    "geotechnical", "piping", "markets", "projects", "program", "programs", "programme",
+    "regulatory", "affairs", "external", "internal", "creative", "ux", "ui",
+    "accounting", "tax", "audit", "payroll", "trading", "diversity", "equity",
+    "inclusion", "workplace", "facilities",
     "the", "and", "of", "for", "in", "to", "a", "&",
 }
 _OWN_TOKEN_STOPWORDS = {
@@ -252,6 +267,83 @@ _CARD_FOOTER_REJECT_RE = re.compile(
     re.I,
 )
 _ORG_TYPE_KEYWORDS = ("organization", "business", "corporation", "ngo")
+_HONORIFIC_PREFIX_RE = re.compile(
+    r"^(?:(?:prof(?:essor)?|dr|mr|mrs|ms|mx|ing)\.?\s+)+",
+    re.I,
+)
+_EXCLUDED_SECTION_RE = re.compile(
+    r"\b(?:(?:our\s+)?investors?|backed\s+by|backing|venture\s+partners?|shareholders?|"
+    r"(?:our\s+)?advis(?:or|er)s?|advisory\s+board|board\s+of\s+advis(?:or|er)s?|"
+    r"scientific\s+advisory|(?:our\s+)?mentors?|testimonials?|customer\s+stories|"
+    r"what\s+our\s+(?:customers?|clients?)\s+say|client\s+stories|reviews?|"
+    r"case\s+studies|in\s+the\s+news|press|media\s+coverage|featured\s+in|"
+    r"speakers?|panelists?|portfolio(?:\s+companies)?|alumni)\b",
+    re.I,
+)
+_TEAM_SECTION_RE = re.compile(
+    r"\b(?:our\s+team|meet\s+the\s+team|leadership|management|founders?|executives?|"
+    r"our\s+people|who\s+we\s+are|impressum)\b",
+    re.I,
+)
+_CARD_PERSON_REJECT_RE = re.compile(
+    r"\b(?:advisor|advisory|investor|mentor|testimonial|board\s+observer|"
+    r"alumni|emeritus|in\s+memoriam|non[\s\-]?executive|independent\s+director|"
+    r"customer(?!\s+(?:success|support|service|experience|care|operations|ops|relations|onboarding|acquisition|retention|insights))|"
+    r"client(?!\s+(?:success|support|service|services|experience|care|relations|delivery|management|operations|partnerships))|"
+    r"speaker|panelist|keynote|venture\s+capitalist|vc)\b",
+    re.I,
+)
+_BLOCK_TAGS = frozenset({
+    "address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt",
+    "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header",
+    "hr", "li", "main", "nav", "ol", "p", "section", "table", "tbody", "td", "tfoot",
+    "th", "thead", "tr", "ul",
+})
+_DANGLING_TITLE_END_RE = re.compile(r"(?:\bof|\bfor|\band|&|,|/|-|–|—)$", re.I)
+_ROLE_PRIORITY = {
+    "founder": 4,
+    "dept_head": 3,
+    "exec": 2,
+    "hiring_manager": 2,
+    "recruiter": 1,
+    "hr": 1,
+    "other": 0,
+}
+_INLINE_DELIM_RE = re.compile(r"\s*[:–—]\s*|\s+-\s+")
+_SITE_NAME_CHARS = (
+    r"(?:(?:Prof|Dr|Mr|Mrs|Ms)\.?\s+)*"
+    r"[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'\-]+"
+    r"(?:\s+(?:[A-Z]\.|van|de|von|da|di|der|den|bin|al|la|[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'\-]+)){1,3}"
+)
+_SITE_ROLE_PHRASE = (
+    r"(?:co[\s\-]?founder(?:\s*(?:&|and|/)\s*(?:ceo|cto|coo|cfo|cmo|cpo|md|president|chief\s+\w+\s+officer))?|"
+    r"founder(?:\s*(?:&|and|/)\s*(?:ceo|cto|coo|cfo|cmo|cpo|md|president|chief\s+\w+\s+officer))?|"
+    r"founding\s+partner|managing\s+director|executive\s+director|"
+    r"gesch[aä]ftsf[uü]hrer(?:in)?|mitgr[uü]nder(?:in)?|gr[uü]nder(?:in)?|"
+    r"chief\s+executive(?:\s+officer)?|ceo|cto|coo|cfo|cmo|president|"
+    r"head\s+of\s+[A-Za-z&/\-]+(?:\s+[A-Za-z&/\-]+){0,3}|"
+    r"(?:vp|vice\s+president)(?:\s+of|,)?\s+[A-Za-z&/\-]+(?:\s+[A-Za-z&/\-]+){0,3}|"
+    r"director\s+of\s+[A-Za-z&/\-]+(?:\s+[A-Za-z&/\-]+){0,3}|"
+    r"[A-Za-z&/\-]+\s+director|"
+    r"head\s+of\s+(?:talent|hr|people)|talent\s+acquisition(?:\s+(?:manager|lead))?|hr\s+manager)"
+)
+_SITE_INLINE_ROLE_NAME_RE = re.compile(
+    rf"(?<!\w)(?i:{_SITE_ROLE_PHRASE})\s*(?:[:–—]|\s-\s)\s*({_SITE_NAME_CHARS})(?!\w)",
+)
+_SITE_NAME_PAREN_ROLE_RE = re.compile(
+    rf"^\s*({_SITE_NAME_CHARS})\s*\(\s*(?i:{_SITE_ROLE_PHRASE})\s*\)\s*$",
+)
+_FOUNDED_BY_RE = re.compile(
+    rf"^(?:(?:[Ww]e|[A-Z][A-Za-z0-9&'\-]*(?:\s+[A-Z][A-Za-z0-9&'\-]*){{0,2}})\s+"
+    rf"(?:was|were)\s+)?(?i:(?:co[\s\-]?)?founded\s+by)\s+"
+    rf"({_SITE_NAME_CHARS}(?:\s*(?:,|\band\b|&)\s*{_SITE_NAME_CHARS}){{0,3}})"
+    rf"(?:\s+(?:in\s+(?:19|20)\d{{2}}|to\b|with\b)|[.,;]|$)",
+)
+_FOUNDED_BY_REJECT_RE = re.compile(
+    r"\b(?:acquired|acquisition|subsidiary|partner(?:ed|s)?|investor|invested|client|"
+    r"customer|backed|portfolio|former|previously|originally|merged|spun\s+out)\b",
+    re.I,
+)
 
 def _company_brand_tokens(company_name="", domain=""):
     tokens = set()
@@ -270,13 +362,55 @@ def _clean_title(raw_title):
     t = re.sub(r"[^\w.)]+$", "", t)
     t = re.sub(r"\s+", " ", t).strip()
     t = re.sub(r"\bCo\s*-\s*founder\b", "Co-Founder", t, flags=re.I)
-    if not t or len(t) > 75:
+    if not t or len(t) > 75 or "@" in t or "http://" in t.lower() or "https://" in t.lower():
+        return ""
+    if t.isdigit():
         return ""
     if t.endswith(".") and not re.search(r"\b(?:inc|ltd|jr|sr)\.$", t, re.I):
         return ""
     if _SENTENCE_TITLE_VERB_RE.search(t):
         return ""
     return t
+
+
+def _clean_person_name(raw_name, brand_tokens=()):
+    name = re.sub(r"\s+", " ", str(raw_name or "")).strip(" .,;:|—–-")
+    name = _HONORIFIC_PREFIX_RE.sub("", name).strip(" .,;:|—–-")
+    if _looks_like_person_name(name, brand_tokens=brand_tokens):
+        return name
+    return ""
+
+
+def _merge_person_record(by_name, person):
+    name = (person.get("name") or "").strip()
+    if not name:
+        return
+    key = name.lower()
+    prev = by_name.get(key)
+    if not prev:
+        by_name[key] = dict(person)
+        return
+    if role_category(prev.get("title")) in {"hr", "recruiter"}:
+        return
+    if role_category(person.get("title")) in {"hr", "recruiter"}:
+        by_name[key] = dict(person)
+        return
+    if not prev.get("email") and person.get("email"):
+        prev["email"] = person["email"]
+        prev["email_status"] = person.get("email_status", "unverified")
+        if person.get("source_url"):
+            prev["source_url"] = person["source_url"]
+    if not prev.get("linkedin_url") and person.get("linkedin_url"):
+        prev["linkedin_url"] = person["linkedin_url"]
+    for meta_key in ("source_url", "evidence", "department", "role_kind"):
+        if not prev.get(meta_key) and person.get(meta_key):
+            prev[meta_key] = person[meta_key]
+    prev_title = prev.get("title") or ""
+    new_title = person.get("title") or ""
+    prev_rank = _ROLE_PRIORITY.get(role_category(prev_title), 0)
+    new_rank = _ROLE_PRIORITY.get(role_category(new_title), 0)
+    if new_rank > prev_rank or (new_rank == prev_rank and len(new_title) > len(prev_title)):
+        prev["title"] = new_title
 
 
 def _is_foreign_company_title(title, company_name="", domain=""):
@@ -602,6 +736,7 @@ def _safe_get(
     max_redirects=MAX_REDIRECTS,
     safe_hosts=None,
     allow_plain_text=False,
+    sitemap=False,
     robot_cache=None,
     deadline=None,
     domain=None,
@@ -650,7 +785,10 @@ def _safe_get(
             if resp.status_code != 200:
                 return None, None
             ctype = ((resp.headers or {}).get("Content-Type") or "").lower()
-            if allow_plain_text:
+            if sitemap:
+                if "xml" not in ctype and "text/plain" not in ctype:
+                    return None, None
+            elif allow_plain_text:
                 if ctype and "text" not in ctype and "plain" not in ctype and "html" not in ctype:
                     return None, None
             else:
@@ -681,43 +819,57 @@ def _safe_get(
 
 
 def _parse_int_count(raw):
-    """A range may stand for its midpoint only if both ends target the same role."""
+    """Store only point counts. Never manufacture an employee count from a band."""
     if isinstance(raw, float) and raw.is_integer():
         raw = int(raw)
-    text = str(raw).replace(",", "").strip()
-    match = re.fullmatch(r"(\d{1,7})(?:\s*(?:[-–—]|to)\s*(\d{1,7})|(\+))?", text, re.I)
-    if not match:
-        return None
-    lo, hi = int(match[1]), int(match[2] or match[1])
-    if not 1 <= lo <= hi <= 5_000_000 or (lo < 30 <= hi) or (lo < 30 and match[3]):
-        return None
-    return round((lo + hi) / 2)
+    match = re.fullmatch(_COUNT, str(raw).strip())
+    if match and (value := int(match[1].replace(",", ""))) <= 5_000_000:
+        return value
+    return None
+
+
+def _headcounts(text):
+    norm = re.sub(r"\s+", " ", text or "")
+    counts = set()
+    for pat in _HEADCOUNT_PATTERNS:
+        for m in pat.finditer(norm):
+            before = norm[max(0, m.start()-60):m.start()]
+            after = norm[m.end():m.end()+60]
+            if _HEADCOUNT_PREV_REJECT_RE.search(before) or _HEADCOUNT_NEXT_REJECT_RE.search(after):
+                continue
+            if re.search(r"^\s*(?:in (?:our|the) |on (?:our|the) |at our |by 20\d\d|in 20\d\d|or more)", after, re.I):
+                continue
+            if value := _parse_int_count(m[1]):
+                counts.add(value)
+    return counts
+
+
+_SIZE_BAND = re.compile(
+    r"\b(?:company size|number of employees|company headcount)\s*[:–-]\s*" +
+    _COUNT + r"\s*(?:[-–—]|to)\s*" + _COUNT + r"(?!\s*\+)", re.I)
+_SIZE_FLOOR = re.compile(
+    r"\b(?:we (?:employ|have)|our company (?:has|employs)|company size:)\s+"
+    r"(?:(?:more than|at least|over)\s+([\d,]{1,9})|([\d,]{1,9})\s*\+)"
+    r"\s+(?:employees|people|team members|professionals)\b", re.I)
+
+
+def _size_bands(text):
+    norm = re.sub(r"\s+", " ", text or "")
+    for pattern in (_SIZE_BAND, _SIZE_FLOOR):
+        for m in pattern.finditer(norm):
+            if _HEADCOUNT_PREV_REJECT_RE.search(norm[max(0, m.start()-60):m.start()]):
+                continue
+            if pattern is _SIZE_BAND:
+                lo, hi = _parse_int_count(m[1]), _parse_int_count(m[2])
+            else:
+                lo, hi = _parse_int_count(m[1] or m[2]), 5_000_000
+            if lo and hi and lo < hi:
+                yield lo, hi
 
 
 def extract_headcount_from_text(text):
-    """Extract high-precision explicit company headcount from visible text or meta descriptions."""
-    if not text:
-        return None
-    norm = re.sub(
-        r"\b[\d,]+\s*(?:[-–—]|to)\s*[\d,]+\b",
-        lambda m: str(_parse_int_count(m[0]) or "unspecified"),
-        text.replace("\u00a0", " "), flags=re.I,
-    )
-    for pat in _HEADCOUNT_PATTERNS:
-        for m in pat.finditer(norm):
-            prev_ctx = norm[max(0, m.start() - 45) : m.start()]
-            if _HEADCOUNT_PREV_REJECT_RE.search(prev_ctx):
-                continue
-            next_ctx = norm[m.end() : m.end() + 35]
-            if _HEADCOUNT_NEXT_REJECT_RE.search(next_ctx):
-                continue
-            val = int(m[1].replace(",", ""))
-            if val < 30 and (re.search(r"(?:over|more than|at least)\s*$", norm[max(0, m.start(1)-16):m.start(1)], re.I)
-                             or norm[m.end(1):].lstrip().startswith("+")):
-                continue
-            if 1 <= val <= 5_000_000:
-                return val
-    return None
+    counts = _headcounts(text)
+    return next(iter(counts)) if len(counts) == 1 else None
 
 
 def _is_org_type(raw_type):
@@ -734,12 +886,75 @@ def _is_person_type(raw_type):
     return any(str(t or "").lower().endswith("person") for t in types)
 
 
-def _extract_person_from_jsonld(item, default_title=None, company_name="", domain=""):
+def _pick_jsonld_title(raw_title, default_title=None, company_name="", domain=""):
+    items = raw_title if isinstance(raw_title, list) else ([raw_title] if raw_title else [])
+    cleaned = []
+    for entry in items:
+        if not isinstance(entry, str):
+            continue
+        t = _clean_title(entry)
+        if not t or _is_foreign_company_title(t, company_name=company_name, domain=domain):
+            continue
+        if t.lower() not in {c.lower() for c in cleaned}:
+            cleaned.append(t)
+    if not cleaned:
+        fallback = _clean_title(default_title)
+        if fallback and not _is_foreign_company_title(fallback, company_name=company_name, domain=domain):
+            return fallback
+        return ""
+    cleaned.sort(key=lambda t: (_ROLE_PRIORITY.get(role_category(t), 0), len(t)), reverse=True)
+    best = cleaned[0]
+    if len(cleaned) >= 2 and role_category(best) == "founder":
+        second = next((t for t in cleaned[1:] if role_category(t) in {"dept_head", "exec"}), None)
+        if second and second.lower() not in best.lower():
+            combined = f"{best} & {second}"
+            if len(combined) <= 75:
+                best = combined
+    if default_title == "Founder" and role_category(best) != "founder":
+        combined = f"Founder & {best}"
+        best = combined if len(combined) <= 75 else "Founder"
+    return best
+
+
+def _is_foreign_works_for(item, domain=""):
+    if not domain:
+        return False
+    wf = item.get("worksFor") or item.get("affiliation")
+    if not wf:
+        return False
+    entries = wf if isinstance(wf, list) else [wf]
+    saw_url = False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get("url") or "").strip()
+        if url.startswith(("http://", "https://")):
+            saw_url = True
+            if _is_same_or_subdomain(company_domain(url), domain):
+                return False
+    return saw_url
+
+
+def _resolve_jsonld_ref(item, id_map):
+    if not isinstance(item, dict) or not id_map:
+        return item
+    ref = item.get("@id")
+    if not ref or ref not in id_map:
+        return item
+    target = id_map[ref]
+    if target is item or not isinstance(target, dict):
+        return item
+    merged = dict(target)
+    merged.update({k: v for k, v in item.items() if k != "@id"})
+    return merged
+
+
+def _extract_person_from_jsonld(item, default_title=None, company_name="", domain="", id_map=None):
     brand_tokens = _company_brand_tokens(company_name, domain)
     if isinstance(item, str):
-        nm = item.strip()
+        nm = _clean_person_name(item, brand_tokens=brand_tokens)
         cleaned_default = _clean_title(default_title)
-        if _looks_like_person_name(nm, brand_tokens=brand_tokens) and cleaned_default:
+        if nm and cleaned_default:
             return {
                 "name": nm,
                 "title": cleaned_default,
@@ -751,27 +966,43 @@ def _extract_person_from_jsonld(item, default_title=None, company_name="", domai
         return None
     if not isinstance(item, dict):
         return None
-    name = str(item.get("name") or "").strip()
-    if not _looks_like_person_name(name, brand_tokens=brand_tokens):
+    item = _resolve_jsonld_ref(item, id_map)
+    if not isinstance(item, dict):
         return None
-    raw_title = item.get("jobTitle") or default_title or ""
-    if isinstance(raw_title, list):
-        raw_title = str(raw_title[0]) if raw_title else ""
-    title = _clean_title(raw_title)
-    if not title or _is_foreign_company_title(title, company_name=company_name, domain=domain):
+    if _is_foreign_works_for(item, domain=domain):
         return None
-    if default_title == "Founder" and role_category(title) != "founder":
-        title = "Founder & " + title
-    if role_category(title) == "other":
+    raw_name = item.get("name") or ""
+    if not raw_name and (item.get("givenName") or item.get("familyName")):
+        raw_name = f"{item.get('givenName') or ''} {item.get('familyName') or ''}"
+    name = _clean_person_name(raw_name, brand_tokens=brand_tokens)
+    if not name:
         return None
-    email = _clean_email(item.get("email"))
-    if email and (is_boilerplate_email(email) or (domain and not _matches_company_email_domain(email.split("@", 1)[1], domain))):
-        email = ""
+    title = _pick_jsonld_title(
+        item.get("jobTitle"),
+        default_title=default_title,
+        company_name=company_name,
+        domain=domain,
+    )
+    if not title or role_category(title) == "other":
+        return None
+    raw_emails = item.get("email")
+    email_list = raw_emails if isinstance(raw_emails, list) else ([raw_emails] if raw_emails else [])
+    email = ""
+    for raw_em in email_list:
+        cand_em = _clean_email(raw_em)
+        if cand_em and not is_boilerplate_email(cand_em) and (
+            not domain or _matches_company_email_domain(cand_em.split("@", 1)[1], domain)
+        ):
+            email = cand_em
+            break
     same_as = item.get("sameAs") or []
     if isinstance(same_as, str):
         same_as = [same_as]
+    li_candidates = list(same_as)
+    if item.get("url"):
+        li_candidates.append(item["url"])
     li = None
-    for s in same_as:
+    for s in li_candidates:
         cleaned = _clean_linkedin(str(s))
         if cleaned and "/in/" in cleaned:
             li = cleaned
@@ -784,6 +1015,73 @@ def _extract_person_from_jsonld(item, default_title=None, company_name="", domai
         "linkedin_url": li,
         "provider": "jsonld",
     }
+
+
+def _extract_card_lines(el):
+    parts = []
+
+    def _collect(node):
+        if isinstance(node, str):
+            txt = str(node)
+            if txt:
+                parts.append(txt)
+            return
+        tag = getattr(node, "name", None)
+        if not tag:
+            return
+        if tag == "br":
+            parts.append("\n")
+            return
+        is_block = tag in _BLOCK_TAGS
+        if is_block:
+            parts.append("\n")
+        for child in node.children:
+            _collect(child)
+        if is_block:
+            parts.append("\n")
+
+    _collect(el)
+    joined = "".join(parts)
+    lines = []
+    for raw_ln in joined.splitlines():
+        ln = re.sub(r"\s+", " ", raw_ln).strip()
+        if ln:
+            lines.append(ln)
+    return lines
+
+
+def _is_bio_line(ln):
+    return len(ln) > 90 or (ln.endswith(".") and len(ln.split()) > 6)
+
+
+def _mark_excluded_sections(soup):
+    excluded_ids = set()
+    for tag in soup.find_all(["blockquote"]):
+        excluded_ids.add(id(tag))
+        for desc in tag.descendants:
+            excluded_ids.add(id(desc))
+    for el in soup.find_all(["section", "aside", "div"]):
+        if id(el) in excluded_ids:
+            continue
+        headings = el.find_all(["h1", "h2", "h3", "h4"], limit=4)
+        if not headings:
+            continue
+        head_texts = [re.sub(r"\s+", " ", h.get_text(" ", strip=True)).strip() for h in headings]
+        first = head_texts[0]
+        if len(first) > 80:
+            continue
+        if not _EXCLUDED_SECTION_RE.search(first):
+            continue
+        if any(_TEAM_SECTION_RE.search(ht) for ht in head_texts):
+            continue
+        # Only mark when the excluded heading belongs directly to this container,
+        # not a distant page wrapper that happens to hold the whole site body.
+        parent = headings[0].parent
+        if parent is el or (parent is not None and parent.parent is el):
+            excluded_ids.add(id(el))
+            for desc in el.descendants:
+                excluded_ids.add(id(desc))
+    return excluded_ids
 
 
 def parse_jsonld_and_meta(html, company_name="", domain=""):
@@ -817,8 +1115,48 @@ def parse_jsonld_and_meta(html, company_name="", domain=""):
         seen_emails.add(em)
         out["emails"].append(em)
 
+    docs = []
+    for script in soup.find_all("script"):
+        stype = str(script.get("type") or "").lower()
+        if "application/ld+json" not in stype:
+            continue
+        raw_json = script.string or script.get_text() or ""
+        if not raw_json.strip():
+            continue
+        try:
+            docs.append(json.loads(raw_json, strict=False))
+        except Exception:
+            continue
+
+    id_map = {}
+
+    def _index_ids(node, depth=0):
+        if depth > 6:
+            return
+        if isinstance(node, list):
+            for el in node:
+                _index_ids(el, depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+        nid = node.get("@id")
+        if isinstance(nid, str) and nid and node.get("@type"):
+            prev = id_map.get(nid)
+            if not prev or len(node) > len(prev):
+                id_map[nid] = node
+        for key in ("@graph", "mainEntity", "itemListElement", "item"):
+            if key in node:
+                _index_ids(node[key], depth + 1)
+
+    for doc in docs:
+        _index_ids(doc)
+
+    counts = set()
+    bands = set()
+    people_by_name = {}
+
     def _walk(node, depth=0):
-        if depth > 5:
+        if depth > 6:
             return
         if isinstance(node, list):
             for el in node:
@@ -834,21 +1172,28 @@ def parse_jsonld_and_meta(html, company_name="", domain=""):
             site = str(node.get("url") or "")
             if domain and site.startswith(("http://", "https://")) and not _is_same_or_subdomain(company_domain(site), domain):
                 return
-            if out["employee_count"] is None and "numberOfEmployees" in node:
+            if "numberOfEmployees" in node:
                 ne = node["numberOfEmployees"]
+                count = None
                 if isinstance(ne, dict):
                     if ne.get("value") is not None:
-                        out["employee_count"] = _parse_int_count(ne.get("value"))
+                        count = _parse_int_count(ne.get("value"))
                     elif ne.get("minValue") is not None and ne.get("maxValue") is not None:
                         lo = _parse_int_count(ne.get("minValue"))
                         hi = _parse_int_count(ne.get("maxValue"))
-                        if lo and hi:
-                            out["employee_count"] = _parse_int_count(f"{lo}-{hi}")
+                        if lo and lo == hi:
+                            count = lo
+                        elif lo and hi and lo < hi:
+                            bands.add((lo, hi))
                 else:
-                    out["employee_count"] = _parse_int_count(ne)
+                    count = _parse_int_count(ne)
+                if count:
+                    counts.add(count)
 
             if node.get("email"):
-                _add_email(node["email"])
+                raw_em = node["email"]
+                for em_item in (raw_em if isinstance(raw_em, list) else [raw_em]):
+                    _add_email(em_item)
 
             cps = node.get("contactPoint") or []
             if isinstance(cps, dict):
@@ -879,10 +1224,14 @@ def parse_jsonld_and_meta(html, company_name="", domain=""):
                     continue
                 for item in (val if isinstance(val, list) else [val]):
                     person = _extract_person_from_jsonld(
-                        item, default_title=default_title, company_name=company_name, domain=domain
+                        item,
+                        default_title=default_title,
+                        company_name=company_name,
+                        domain=domain,
+                        id_map=id_map,
                     )
                     if person:
-                        out["people"].append(person)
+                        _merge_person_record(people_by_name, person)
 
             for key in ("employee", "employees", "member", "members"):
                 val = node.get(key)
@@ -890,29 +1239,32 @@ def parse_jsonld_and_meta(html, company_name="", domain=""):
                     continue
                 for item in (val if isinstance(val, list) else [val]):
                     person = _extract_person_from_jsonld(
-                        item, company_name=company_name, domain=domain
+                        item,
+                        company_name=company_name,
+                        domain=domain,
+                        id_map=id_map,
                     )
                     if person:
-                        out["people"].append(person)
+                        _merge_person_record(people_by_name, person)
 
         elif _is_person_type(raw_type):
-            person = _extract_person_from_jsonld(node, company_name=company_name, domain=domain)
+            person = _extract_person_from_jsonld(
+                node, company_name=company_name, domain=domain, id_map=id_map
+            )
             if person:
-                out["people"].append(person)
+                _merge_person_record(people_by_name, person)
+        else:
+            for key in ("mainEntity", "itemListElement", "item"):
+                if key in node:
+                    _walk(node[key], depth + 1)
 
-    for script in soup.find_all("script"):
-        stype = str(script.get("type") or "").lower()
-        if "application/ld+json" not in stype:
-            continue
-        raw_json = script.string or script.get_text() or ""
-        if not raw_json.strip():
-            continue
-        try:
-            parsed = json.loads(raw_json)
-        except Exception:
-            continue
-        _walk(parsed)
+    for doc in docs:
+        _walk(doc)
 
+    out["people"] = list(people_by_name.values())
+    out["size_bands"] = sorted(bands)
+    out["headcount_claims"] = sorted(counts)
+    out["employee_count"] = next(iter(counts)) if len(counts) == 1 else None
     return out
 
 
@@ -925,39 +1277,21 @@ def extract_site_people(html, domain="", company_name="", deadline=None):
     for tag in soup(["script", "style", "noscript", "template"]):
         tag.decompose()
 
+    excluded_ids = _mark_excluded_sections(soup)
     by_name = {}
 
     def _save(person):
-        key = person["name"].lower()
-        prev = by_name.get(key)
-        if not prev:
-            by_name[key] = person
-            return
-        if not prev.get("email") and person.get("email"):
-            prev["email"] = person["email"]
-            prev["email_status"] = person["email_status"]
-        if not prev.get("linkedin_url") and person.get("linkedin_url"):
-            prev["linkedin_url"] = person["linkedin_url"]
-        if len(person.get("title") or "") > len(prev.get("title") or ""):
-            prev["title"] = person["title"]
+        _merge_person_record(by_name, person)
 
-    # 1. Card-like containers (single person card: <= 1 /in/ link, concise text).
-    for el in soup.find_all(["article", "li", "figure", "div", "tr"]):
-        if deadline is not None and time.monotonic() >= deadline:
-            break
-        text = el.get_text("\n", strip=True)
-        if not (10 <= len(text) <= 320):
-            continue
-        if _CARD_FOOTER_REJECT_RE.search(text):
-            continue
-        if len(el.find_all(["h2", "h3", "h4"])) > 2:
-            continue
+    def _extract_links_and_emails(el):
         in_links = []
         seen_li = set()
         emails = []
         seen_em = set()
         for a in el.find_all("a", href=True):
             href = str(a["href"]).strip()
+            if href.startswith("//"):
+                href = "https:" + href
             if "linkedin.com/in/" in href.lower():
                 li = _clean_linkedin(href)
                 if li and li not in seen_li:
@@ -974,17 +1308,44 @@ def extract_site_people(html, domain="", company_name="", deadline=None):
                 ):
                     seen_em.add(em)
                     emails.append(em)
+        return in_links, emails
+
+    # 1. Card-like containers, innermost-first so outer wrappers cannot steal a neighbor's email/LinkedIn.
+    ancestor_has_card = set()
+    candidates = soup.find_all(["article", "li", "figure", "figcaption", "div", "tr"])
+    for el in reversed(candidates):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if id(el) in excluded_ids or id(el) in ancestor_has_card:
+            continue
+        lines = _extract_card_lines(el)
+        if not (1 <= len(lines) <= 12):
+            continue
+        full_card_text = "\n".join(lines)
+        if not (10 <= len(full_card_text) <= 900):
+            continue
+        if _CARD_FOOTER_REJECT_RE.search(full_card_text):
+            continue
+        if len(el.find_all(["h2", "h3", "h4"])) > 1:
+            continue
+        in_links, emails = _extract_links_and_emails(el)
         if len(in_links) > 1 or len(emails) > 1:
             continue
 
-        lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
-        if not (1 <= len(lines) <= 8):
+        short_lines = [ln for ln in lines if not _is_bio_line(ln)]
+        if not short_lines:
+            continue
+        if any(
+            _CARD_PERSON_REJECT_RE.search(ln)
+            for ln in short_lines
+            if len(ln) <= 60
+        ):
             continue
 
         title_idx = None
         matched_title = None
         for idx, ln in enumerate(lines):
-            if len(ln) > 90 or "http" in ln.lower() or "@" in ln:
+            if _is_bio_line(ln) or "http" in ln.lower() or "@" in ln:
                 continue
             if role_category(ln) != "other":
                 title_idx = idx
@@ -998,32 +1359,66 @@ def extract_site_people(html, domain="", company_name="", deadline=None):
         parts = re.split(r"\s*(?:[—–|:]|\s-\s|,\s)\s*", matched_title, maxsplit=1)
         if len(parts) == 2:
             left, right = parts[0].strip(), parts[1].strip()
-            if _looks_like_person_name(left, brand_tokens=brand_tokens) and role_category(right) != "other":
-                name, raw_title = left, right
-            elif _looks_like_person_name(right, brand_tokens=brand_tokens) and role_category(left) != "other":
-                name, raw_title = right, left
+            left_name = _clean_person_name(left, brand_tokens=brand_tokens)
+            right_name = _clean_person_name(right, brand_tokens=brand_tokens)
+            if left_name and role_category(right) != "other":
+                name, raw_title = left_name, right
+            elif right_name and role_category(left) != "other":
+                name, raw_title = right_name, left
 
         if not name:
-            for h in el.find_all(["h2", "h3", "h4", "h5", "strong", "b"]):
-                cand = re.sub(r"\s+", " ", h.get_text(" ", strip=True)).strip()
-                if _looks_like_person_name(cand, brand_tokens=brand_tokens):
+            for h in el.find_all(["h2", "h3", "h4", "h5", "h6", "strong", "b"]):
+                cand = _clean_person_name(h.get_text(" ", strip=True), brand_tokens=brand_tokens)
+                if cand:
                     name = cand
                     break
 
-        if not name and title_idx is not None and title_idx > 0:
-            prev_ln = lines[title_idx - 1]
-            if _looks_like_person_name(prev_ln, brand_tokens=brand_tokens):
-                name = prev_ln
+        if not name and title_idx is not None and title_idx > 0 and not _is_bio_line(lines[title_idx - 1]):
+            cand = _clean_person_name(lines[title_idx - 1], brand_tokens=brand_tokens)
+            if cand:
+                name = cand
+
+        if not name and title_idx is not None and title_idx + 1 < len(lines) and len(short_lines) <= 4:
+            nxt = lines[title_idx + 1]
+            if not _is_bio_line(nxt) and role_category(nxt) == "other" and "@" not in nxt and "http" not in nxt.lower():
+                cand = _clean_person_name(nxt, brand_tokens=brand_tokens)
+                if cand:
+                    name = cand
 
         if not name:
             continue
+
+        # Rejoin split titles (e.g. "Head of" / "Engineering") or dual-role lines ("Co-Founder" / "CTO").
+        if title_idx is not None and title_idx + 1 < len(lines):
+            nxt = lines[title_idx + 1]
+            if (
+                not _is_bio_line(nxt)
+                and "@" not in nxt
+                and "http" not in nxt.lower()
+                and not _CARD_PERSON_REJECT_RE.search(nxt)
+                and not _EXCLUDED_ROLE_RE.search(nxt)
+            ):
+                if _DANGLING_TITLE_END_RE.search(raw_title) and len(nxt) <= 45:
+                    combined = f"{raw_title} {nxt}"
+                    if len(combined) <= 75 and role_category(combined) != "other":
+                        raw_title = combined
+                elif (
+                    not _clean_person_name(nxt, brand_tokens=brand_tokens)
+                    and role_category(nxt) != "other"
+                    and nxt.lower() not in raw_title.lower()
+                ):
+                    combined = f"{raw_title} & {nxt}"
+                    if len(combined) <= 75 and not _is_foreign_company_title(
+                        combined, company_name=company_name, domain=domain
+                    ):
+                        raw_title = combined
 
         clean_title = _clean_title(raw_title)
         if not clean_title or _is_foreign_company_title(clean_title, company_name=company_name, domain=domain):
             continue
 
         if not emails:
-            card_deobf = _deobfuscate_line(text)
+            card_deobf = _deobfuscate_line(full_card_text)
             for raw_em in _EMAIL_RE.findall(card_deobf):
                 em = _clean_email(raw_em)
                 if (
@@ -1032,8 +1427,8 @@ def extract_site_people(html, domain="", company_name="", deadline=None):
                     and not is_generic_email(em)
                     and _matches_company_email_domain(em.split("@", 1)[1], domain)
                 ):
-                    emails.append(em)
-                    break
+                    if em not in emails:
+                        emails.append(em)
 
         email = emails[0] if len(emails) == 1 else None
         li = in_links[0] if len(in_links) == 1 else None
@@ -1045,98 +1440,232 @@ def extract_site_people(html, domain="", company_name="", deadline=None):
             "linkedin_url": li,
             "provider": "site_crawl",
         })
+        for parent in el.parents:
+            ancestor_has_card.add(id(parent))
 
-    # 2. Inline lines like "Geschäftsführer: Max Mustermann" or "Founder & CEO: Priya Nair".
-    full_text = soup.get_text("\n", strip=True)
-    for ln in full_text.splitlines():
+    # 1b. Definition lists (<dl><dt>Role</dt><dd>Name</dd></dl> or reverse).
+    for dl in soup.find_all("dl"):
         if deadline is not None and time.monotonic() >= deadline:
             break
-        if len(ln) > 160 or _EXCLUDED_ROLE_RE.search(ln):
+        if id(dl) in excluded_ids:
             continue
-        m = _INLINE_ROLE_NAME_RE.search(ln)
-        if not m:
+        items = dl.find_all(["dt", "dd"], recursive=False)
+        idx = 0
+        while idx + 1 < len(items):
+            if items[idx].name != "dt" or items[idx + 1].name != "dd":
+                idx += 1
+                continue
+            dt, dd = items[idx], items[idx + 1]
+            idx += 2
+            in_links, emails = _extract_links_and_emails(dd)
+            t1 = re.sub(r"\s+", " ", dt.get_text(" ", strip=True)).strip()
+            t2_parts = []
+            for child in dd.children:
+                if getattr(child, "name", None) == "a":
+                    href = str(child.get("href") or "").strip().lower()
+                    if href.startswith("mailto:") or "linkedin.com/in/" in href:
+                        continue
+                txt = child.get_text(" ", strip=True) if hasattr(child, "get_text") else str(child)
+                if txt and txt.strip():
+                    t2_parts.append(txt.strip())
+            t2 = re.sub(r"\s+", " ", " ".join(t2_parts)).strip()
+            if not t2:
+                t2 = re.sub(r"\s+", " ", dd.get_text(" ", strip=True)).strip()
+            if not t1 or not t2 or len(t1) > 90 or len(t2) > 90:
+                continue
+            if _CARD_PERSON_REJECT_RE.search(t1) or _CARD_PERSON_REJECT_RE.search(t2):
+                continue
+            n1 = _clean_person_name(t1, brand_tokens=brand_tokens)
+            n2 = _clean_person_name(t2, brand_tokens=brand_tokens)
+            if role_category(t1) != "other" and n2:
+                name, raw_title = n2, t1
+            elif role_category(t2) != "other" and n1:
+                name, raw_title = n1, t2
+            else:
+                continue
+            clean_title = _clean_title(raw_title)
+            if not clean_title or _is_foreign_company_title(clean_title, company_name=company_name, domain=domain):
+                continue
+            email = emails[0] if len(emails) == 1 else None
+            li = in_links[0] if len(in_links) == 1 else None
+            _save({
+                "name": name,
+                "title": clean_title,
+                "email": email,
+                "email_status": "unverified" if email else "unknown",
+                "linkedin_url": li,
+                "provider": "site_crawl",
+            })
+
+    # 2. Inline lines like "Geschäftsführer: Max Mustermann", "Head of Engineering: Priya Nair",
+    #    "Priya Nair (Founder & CEO)", and "Founded by Maya Sen and Rohan Kulkarni".
+    inline_text_lines = []
+    for node in soup.find_all(["p", "li", "dd", "td", "h1", "h2", "h3", "h4", "h5", "div", "footer", "section", "article"]):
+        if id(node) in excluded_ids:
             continue
-        cand_name = re.sub(r"\s+", " ", m.group(1)).strip()
-        if not _looks_like_person_name(cand_name, brand_tokens=brand_tokens):
+        if node.name in {"div", "footer", "section", "article"} and node.find(["p", "li", "dd", "td", "div", "h1", "h2", "h3", "h4", "h5"]):
             continue
-        label = _clean_title(m.group(0).split(":", 1)[0].split("–", 1)[0].split("—", 1)[0])
-        if not label or _is_foreign_company_title(label, company_name=company_name, domain=domain):
+        for ln in _extract_card_lines(node):
+            inline_text_lines.append(ln)
+
+    for ln in inline_text_lines:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if len(ln) > 180 or _EXCLUDED_ROLE_RE.search(ln) or _CARD_PERSON_REJECT_RE.search(ln):
             continue
-        _save({
-            "name": cand_name,
-            "title": label,
-            "email": None,
-            "email_status": "unknown",
-            "linkedin_url": None,
-            "provider": "site_crawl",
-        })
+        matched_inline = False
+        for pat in (_INLINE_ROLE_NAME_RE, _SITE_INLINE_ROLE_NAME_RE):
+            m = pat.search(ln)
+            if not m:
+                continue
+            raw_label, raw_name = _INLINE_DELIM_RE.split(m.group(0), maxsplit=1) if pat is _SITE_INLINE_ROLE_NAME_RE else (
+                _INLINE_DELIM_RE.split(m.group(0), maxsplit=1)[0], m.group(1)
+            )
+            cand_name = _clean_person_name(raw_name, brand_tokens=brand_tokens)
+            if not cand_name:
+                continue
+            label = _clean_title(raw_label)
+            if not label or role_category(label) == "other" or _is_foreign_company_title(
+                label, company_name=company_name, domain=domain
+            ):
+                continue
+            _save({
+                "name": cand_name,
+                "title": label,
+                "email": None,
+                "email_status": "unknown",
+                "linkedin_url": None,
+                "provider": "site_crawl",
+            })
+            matched_inline = True
+            break
+        if matched_inline:
+            continue
+
+        if len(ln) <= 95:
+            m_paren = _SITE_NAME_PAREN_ROLE_RE.match(ln)
+            if m_paren:
+                cand_name = _clean_person_name(m_paren.group(1), brand_tokens=brand_tokens)
+                raw_role = ln[ln.rfind("(") + 1 : ln.rfind(")")]
+                label = _clean_title(raw_role)
+                if cand_name and label and role_category(label) != "other" and not _is_foreign_company_title(
+                    label, company_name=company_name, domain=domain
+                ):
+                    _save({
+                        "name": cand_name,
+                        "title": label,
+                        "email": None,
+                        "email_status": "unknown",
+                        "linkedin_url": None,
+                        "provider": "site_crawl",
+                    })
+                    continue
+
+        if not _FOUNDED_BY_REJECT_RE.search(ln):
+            m_fb = _FOUNDED_BY_RE.match(ln)
+            if m_fb:
+                names_blob = m_fb.group(1)
+                for chunk in re.split(r"\s*(?:,|\band\b|&)\s*", names_blob):
+                    cand_name = _clean_person_name(chunk, brand_tokens=brand_tokens)
+                    if cand_name:
+                        _save({
+                            "name": cand_name,
+                            "title": "Founder",
+                            "email": None,
+                            "email_status": "unknown",
+                            "linkedin_url": None,
+                            "provider": "site_crawl",
+                        })
 
     return list(by_name.values())
 
 
+def _page_terms(value):
+    return " ".join(re.findall(r"[^\W_]+", str(value or "").casefold()))
+
+
+class _CompanyPages:
+    """Prioritize evidence for live openings within the existing domain budget."""
+
+    def __init__(self, root, domain, manager_names=(), departments=()):
+        self.domain = domain
+        self.pending = {}
+        self.visited = {root.rstrip("/")}
+        self.names = {_page_terms(n) for n in manager_names if _looks_like_person_name(n)}
+        self.teams = {_page_terms(d) for d in departments if d and len(d) > 2}
+        self.teams.discard("hr")
+
+    def prioritize_profiles(self, people):
+        for person in people:
+            if person.get("email") or not person.get("name"):
+                continue
+            title = person.get("title")
+            if role_category(title) == "founder" or department_match(title, self.teams):
+                self.names.add(_page_terms(person["name"]))
+
+    def offer(self, href, base, anchor="", depth=1, fallback=False):
+        if not href or href.startswith("#") or len(href) > 2048:
+            return
+        try:
+            parsed = urlparse(urljoin(base, href))
+        except ValueError:
+            return
+        if not _is_same_or_subdomain(parsed.hostname, self.domain):
+            return
+        path = parsed.path or "/"
+        if path.lower().endswith(_SKIP_LINK_EXTS) or _SKIP_DISCOVERY_PATH_RE.search(path):
+            return
+        url = urlunparse((parsed.scheme, parsed.netloc, path, "", "", ""))
+        key = url.rstrip("/")
+        if key in self.visited or not is_safe_public_url(url, resolve_dns=False):
+            return
+        probe = f"{path} {anchor[:120]}"
+        words = f" {_page_terms(probe)} "
+        if fallback:
+            rank = 8
+        elif any(f" {name} " in words for name in self.names):
+            rank = 0
+        elif re.search(r"\b(?:founders?|cofounders?|gründer|fondateurs?)\b", words):
+            rank = 1
+        elif any(f" {team} " in words for team in self.teams) and re.search(
+                r"\b(?:leadership|departments?|teams?|people|directors?|managers?|head|experts|contact)\b", words):
+            rank = 2
+        elif _DISCOVERY_TIER1_RE.search(probe) or re.search(
+                r"\b(?:equipe|équipe|leitung|ledningsgrupp|johtoryhmä|management team)\b", words):
+            rank = 3
+        elif _DISCOVERY_TIER2_RE.search(probe):
+            rank = 4
+        elif _DISCOVERY_TIER3_RE.search(probe):
+            rank = 6
+        else:
+            return
+        if key not in self.pending or rank < self.pending[key][0]:
+            self.pending[key] = (rank, depth, url)
+
+    def links(self, html, base, depth):
+        if not html or depth > 3:
+            return
+        soup = BeautifulSoup(html, "html.parser")
+        for a in soup.find_all("a", href=True, limit=1000):
+            self.offer(str(a["href"]).strip(), base, a.get_text(" ", strip=True), depth)
+
+    def seed(self, html, root):
+        self.links(html, root, 1)
+        locale = _LOCALE_PREFIX_RE.match(urlparse(root).path or "")
+        for prefix in ([f"/{locale[1]}", ""] if locale else [""]):
+            for path in STATIC_SITE_PATHS:
+                self.offer(prefix + path, root, fallback=True)
+
+    def pop(self):
+        key = min(self.pending, key=lambda k: self.pending[k][:2])
+        self.visited.add(key)
+        return self.pending.pop(key)
+
+
 def discover_site_pages(homepage_html, root_url, domain, max_pages=MAX_PAGES_PER_DOMAIN):
-    """Discover up to max_pages-1 priority internal pages from homepage <a> tags."""
-    if max_pages <= 1:
-        return []
-    parsed_root = urlparse(root_url)
-    root_host = parsed_root.hostname or domain
-    seen = {
-        (
-            _host_without_www(root_host),
-            parsed_root.path.rstrip("/") or "/",
-        )
-    }
-    tier1, tier2, tier3 = [], [], []
-
-    if homepage_html:
-        soup = BeautifulSoup(homepage_html, "html.parser")
-        for a in soup.find_all("a", href=True):
-            raw_href = str(a["href"]).strip()
-            if not raw_href or raw_href.startswith(("#", "mailto:", "tel:", "javascript:")):
-                continue
-            try:
-                p = urlparse(urljoin(root_url, raw_href))
-            except ValueError:
-                continue
-            if p.scheme.lower() not in {"http", "https"}:
-                continue
-            if not (_is_same_or_subdomain(p.hostname, domain) or _is_same_or_subdomain(p.hostname, root_host)):
-                continue
-            path = (p.path or "/").rstrip("/") or "/"
-            if any(path.lower().endswith(ext) for ext in _SKIP_LINK_EXTS):
-                continue
-            if _SKIP_DISCOVERY_PATH_RE.search(path):
-                continue
-            key = (_host_without_www(p.hostname), path)
-            if key in seen:
-                continue
-            anchor = a.get_text(" ", strip=True)[:80]
-            probe = f"{path} {anchor}"
-            clean_url = urlunparse((p.scheme, p.netloc, path, "", "", ""))
-            if _DISCOVERY_TIER1_RE.search(probe):
-                seen.add(key)
-                tier1.append(clean_url)
-            elif _DISCOVERY_TIER2_RE.search(probe):
-                seen.add(key)
-                tier2.append(clean_url)
-            elif _DISCOVERY_TIER3_RE.search(probe):
-                seen.add(key)
-                tier3.append(clean_url)
-
-    ordered = tier1 + tier2 + tier3
-    fallback_paths = list(STATIC_SITE_PATHS)
-    loc_m = _LOCALE_PREFIX_RE.match(parsed_root.path or "")
-    if loc_m:
-        prefix = f"/{loc_m.group(1)}"
-        fallback_paths = [f"{prefix}{p}" for p in STATIC_SITE_PATHS] + fallback_paths
-    for path in fallback_paths:
-        if len(ordered) >= max_pages - 1:
-            break
-        key = (_host_without_www(root_host), path.rstrip("/"))
-        if key not in seen:
-            seen.add(key)
-            ordered.append(urljoin(root_url, path))
-    return ordered[: max_pages - 1]
+    pages = _CompanyPages(root_url, domain)
+    pages.seed(homepage_html, root_url)
+    return [pages.pop()[2] for _ in range(min(len(pages.pending), max_pages - 1))]
 
 
 def detect_mail_provider(mx_hosts):
@@ -1304,19 +1833,42 @@ def _wikidata_best_headcount(claims):
         try:
             dv = st["mainsnak"]["datavalue"]["value"]
             raw_amount = str(dv.get("amount", "")).lstrip("+")
-            count = int(float(raw_amount))
+            count = _parse_int_count(raw_amount)
         except Exception:
             continue
-        if not (1 <= count <= 5_000_000):
+        if not count:
             continue
         quals = st.get("qualifiers") or {}
-        has_end = bool(quals.get("P582"))
+        if quals.get("P582"):
+            continue
         pit = max((_wikidata_time_tuple(q) for q in quals.get("P585") or ()), default=(0, 0, 0))
         rank_score = 2 if st.get("rank") == "preferred" else 1
-        key = (rank_score, int(not has_end), pit)
+        if pit[0] and not date.today().year - 2 <= pit[0] <= date.today().year:
+            continue
+        key = (pit, rank_score)
         if best is None or key > best[0]:
             best = (key, count)
     return best[1] if best else None
+
+
+def _wikidata_stale_headcount_bands(claims):
+    """Turn 3-5 yr old large (>=200) P1128 disclosures into a conservative (30, 5_000_000) floor."""
+    yr_now = date.today().year
+    for st in _wikidata_entity_claims(claims, "P1128"):
+        try:
+            dv = st["mainsnak"]["datavalue"]["value"]
+            count = _parse_int_count(str(dv.get("amount", "")).lstrip("+"))
+        except Exception:
+            continue
+        if not count or count < 200:
+            continue
+        quals = st.get("qualifiers") or {}
+        if quals.get("P582"):
+            continue
+        pit = max((_wikidata_time_tuple(q) for q in quals.get("P585") or ()), default=(0, 0, 0))
+        if pit[0] and yr_now - 5 <= pit[0] < yr_now - 2:
+            return [(30, 5_000_000)]
+    return []
 
 
 def _wikidata_best_linkedin(claims):
@@ -1363,7 +1915,7 @@ def _wikidata_person_qids(claims, prop, skip_ended=False):
         if qid not in seen:
             seen.add(qid)
             out.append(qid)
-    return out[:4]
+    return out[:25]
 
 
 def fetch_wikidata_company(domain, company_name="", session=None):
@@ -1480,13 +2032,14 @@ def fetch_wikidata_company(domain, company_name="", session=None):
         verified.sort(reverse=True)
         _, chosen_qid, chosen_claims = verified[0]
         emp_count = _wikidata_best_headcount(chosen_claims)
+        size_bands = [] if emp_count is not None else _wikidata_stale_headcount_bands(chosen_claims)
         company_li = _wikidata_best_linkedin(chosen_claims)
         ceo_qids = _wikidata_person_qids(chosen_claims, "P169", skip_ended=True)
-        # Skip historical founders when a current CEO exists or company has >=30 employees.
-        if ceo_qids or (emp_count is not None and emp_count >= 30):
+        # A separate CEO does not rule out living co-founders.
+        if emp_count is not None and emp_count >= 30:
             founder_qids = []
         else:
-            founder_qids = _wikidata_person_qids(chosen_claims, "P112", skip_ended=False)
+            founder_qids = _wikidata_person_qids(chosen_claims, "P112", skip_ended=True)
         person_qids = list(dict.fromkeys(founder_qids + ceo_qids))
 
         people = []
@@ -1554,6 +2107,7 @@ def fetch_wikidata_company(domain, company_name="", session=None):
         return {
             "qid": chosen_qid,
             "employee_count": emp_count,
+            "size_bands": size_bands,
             "company_linkedin_url": company_li,
             "people": people,
         }
@@ -1567,6 +2121,7 @@ def crawl_company_site(
     session=None,
     company_name="",
     deadline_sec=DEFAULT_CRAWL_DEADLINE_SEC,
+    *, manager_names=(), departments=(),
 ):
     """Fetch up to 8 public company pages (SSRF-safe, robots.txt-compliant, bounded deadline)."""
     deadline = time.monotonic() + float(deadline_sec) if deadline_sec and deadline_sec > 0 else None
@@ -1600,9 +2155,21 @@ def crawl_company_site(
         person_lis = []
         seen_person_li = set()
         people_by_name = {}
-        jsonld_headcount = None
-        site_text_headcount = None
+        excluded_people = []
+        excluded_emails = set()
+        sources = {}
+        structured_counts = set()
+        spa_counts = set()
+        bands = set()
+        text_counts = set()
         pages_fetched = 0
+        seen_body_hashes = set()
+        home_body_hash = None
+        dup_fallback_hits = 0
+        spa_build_id = None
+        spa_cms_hints = set()
+        spa_payload_types = set()
+        site_excerpt_parts = []
 
         def _add_company_li(raw_li, from_jsonld=False):
             li = _clean_linkedin(raw_li)
@@ -1614,11 +2181,61 @@ def crawl_company_site(
             if from_jsonld and li not in jsonld_company_lis:
                 jsonld_company_lis.append(li)
 
+        def _merge_spa_result(spa_res, fallback_url=""):
+            nonlocal spa_build_id
+            if not isinstance(spa_res, dict):
+                return
+            if not spa_build_id and spa_res.get("build_id"):
+                spa_build_id = spa_res["build_id"]
+            spa_cms_hints.update(spa_res.get("cms_hints") or ())
+            spa_payload_types.update(spa_res.get("payload_types") or ())
+            if spa_res.get("company_linkedin_url"):
+                _add_company_li(spa_res["company_linkedin_url"])
+            spa_counts.update(spa_res.get("headcount_claims") or ())
+            for band in spa_res.get("size_bands") or ():
+                if isinstance(band, (list, tuple)) and len(band) == 2:
+                    bands.add((int(band[0]), int(band[1])))
+            spa_sources = spa_res.get("email_sources") or {}
+            for em in spa_res.get("emails") or ():
+                if em not in seen_emails and _matches_company_email_domain(em.split("@", 1)[1], domain):
+                    seen_emails.add(em)
+                    emails.append(em)
+                    src = spa_sources.get(em) or fallback_url
+                    if src:
+                        sources.setdefault(em, src)
+            for excl in spa_res.get("excluded_people") or ():
+                if isinstance(excl, dict):
+                    excluded_people.append(excl)
+                    em = _clean_email(excl.get("email"))
+                    if em:
+                        excluded_emails.add(em)
+            for person in spa_res.get("people") or ():
+                if not isinstance(person, dict):
+                    continue
+                if role_category(person.get("title")) in {"hr", "recruiter"}:
+                    excluded_people.append(person)
+                    em = _clean_email(person.get("email"))
+                    if em:
+                        excluded_emails.add(em)
+                    continue
+                _merge_person_record(people_by_name, person)
+                em = person.get("email")
+                if em:
+                    src = person.get("source_url") or spa_sources.get(em) or fallback_url
+                    if src:
+                        sources.setdefault(em, src)
+
         def _ingest_page(html, page_url=""):
-            nonlocal jsonld_headcount, site_text_headcount
+            body_hash = hashlib.sha256(html.encode("utf-8", errors="ignore")).hexdigest()
+            if body_hash in seen_body_hashes:
+                return False, body_hash
+            seen_body_hashes.add(body_hash)
+
+            source = urlparse(page_url)
+            public_url = urlunparse((source.scheme, source.netloc, source.path, "", "", ""))
             jld = parse_jsonld_and_meta(html, company_name=company_name, domain=domain)
-            if jsonld_headcount is None and jld["employee_count"] is not None:
-                jsonld_headcount = jld["employee_count"]
+            structured_counts.update(jld["headcount_claims"])
+            bands.update(jld["size_bands"])
             for li in jld.get("company_linkedin_urls") or ():
                 _add_company_li(li, from_jsonld=True)
             for em in jld["emails"]:
@@ -1626,39 +2243,41 @@ def crawl_company_site(
                     seen_emails.add(em)
                     emails.append(em)
             for person in jld["people"]:
-                key = person["name"].lower()
-                if key not in people_by_name:
-                    people_by_name[key] = person
+                _merge_person_record(people_by_name, person)
 
             path = (urlparse(page_url).path or "/").rstrip("/") or "/"
-            if not _SKIP_DISCOVERY_PATH_RE.search(path):
+            if not _SKIP_DISCOVERY_PATH_RE.search(path) or _DISCOVERY_TIER1_RE.search(path):
                 for person in extract_site_people(
                     html, domain=domain, company_name=company_name, deadline=deadline
                 ):
-                    key = person["name"].lower()
-                    prev = people_by_name.get(key)
-                    if not prev:
-                        people_by_name[key] = person
-                    else:
-                        if not prev.get("email") and person.get("email"):
-                            prev["email"] = person["email"]
-                            prev["email_status"] = person["email_status"]
-                        if not prev.get("linkedin_url") and person.get("linkedin_url"):
-                            prev["linkedin_url"] = person["linkedin_url"]
+                    _merge_person_record(people_by_name, person)
+
+            if _SPA_EXTRACT_MARKER_RE.search(html):
+                try:
+                    spa_res = extract_spa_data(
+                        html, page_url=public_url, domain=domain,
+                        company_name=company_name, deadline=deadline,
+                    )
+                    _merge_spa_result(spa_res, fallback_url=public_url)
+                except Exception:
+                    pass
 
             text, mailtos, href_lis = _html_to_text_and_links(html)
             deobf_text = "\n".join(_deobfuscate_line(ln) for ln in text.splitlines() if ln.strip())
             # Only pull site_text headcount from homepage / about / company / careers pages,
             # avoiding prior-employer bios on /people and /leadership.
-            if site_text_headcount is None:
-                if _HEADCOUNT_ALLOWED_PATH_RE.match(path):
-                    hc = extract_headcount_from_text(f"{jld['meta_text']}\n{text}")
-                    if hc is not None:
-                        site_text_headcount = hc
-                elif jld["meta_text"]:
-                    hc = extract_headcount_from_text(jld["meta_text"])
-                    if hc is not None:
-                        site_text_headcount = hc
+            if _HEADCOUNT_ALLOWED_PATH_RE.match(path):
+                text_counts.update(_headcounts(jld["meta_text"]))
+                text_counts.update(_headcounts(text))
+                bands.update(_size_bands(text))
+                bands.update(_size_bands(jld["meta_text"]))
+
+            if len(site_excerpt_parts) < 3 and (
+                _HEADCOUNT_ALLOWED_PATH_RE.match(path) or _DISCOVERY_TIER1_RE.search(path)
+            ):
+                compact = re.sub(r"\s+", " ", f"{jld['meta_text']}\n{deobf_text}").strip()
+                if len(compact) >= 60:
+                    site_excerpt_parts.append(compact[:2500])
 
             for raw in mailtos + _EMAIL_RE.findall(deobf_text):
                 em = _clean_email(raw)
@@ -1678,6 +2297,14 @@ def crawl_company_site(
                 elif "/in/" in li and li not in seen_person_li:
                     seen_person_li.add(li)
                     person_lis.append(li)
+
+            # Keep the first page that actually published each address.
+            for email in emails:
+                sources.setdefault(email, public_url)
+            for person in people_by_name.values():
+                if person.get("email"):
+                    sources.setdefault(person["email"], person.get("source_url") or public_url)
+            return True, body_hash
 
         home_url, home_html = _safe_get(
             s,
@@ -1703,22 +2330,49 @@ def crawl_company_site(
         if home_html:
             pages_fetched += 1
             spa_likely = _detect_spa(home_html)
-            _ingest_page(home_html, home_url or root)
-
-        def _has_sufficient_signals():
-            # A random employee with a mailbox says nothing about a specific opening.
-            return classify_size(jsonld_headcount or site_text_headcount)[1] == "founder" and any(
-                role_category(p.get("title")) == "founder" and work_email(p.get("email"), domain)
-                for p in people_by_name.values()
-            )
+            _, home_body_hash = _ingest_page(home_html, home_url or root)
 
         discovery_root = home_url or root
-        next_urls = discover_site_pages(home_html, discovery_root, domain, max_pages=MAX_PAGES_PER_DOMAIN)
-        for target in next_urls:
-            if pages_fetched >= MAX_PAGES_PER_DOMAIN:
-                break
-            if _has_sufficient_signals():
-                break
+        pages = _CompanyPages(discovery_root, domain, manager_names, departments)
+        pages.prioritize_profiles(people_by_name.values())
+        pages.seed(home_html, discovery_root)
+        # Spend one speculative URL on a sitemap when navigation is sparse.
+        # Support at most 1 level (2 preferred child sitemaps); never parse XML entities.
+        attempts = 0
+        if home_html and not any(rank <= 3 for rank, _, _ in pages.pending.values()):
+            attempts += 1
+            _, xml = _safe_get(
+                s, urljoin(discovery_root, "/sitemap.xml"), sitemap=True,
+                safe_hosts=safe_hosts, robot_cache=robot_cache, deadline=deadline, domain=domain,
+            )
+            xml_text = xml or ""
+            locs = re.findall(r"<loc>\s*([^<\s]{1,2048})\s*</loc>", xml_text, re.I)[:2000]
+            if re.search(r"<sitemapindex\b", xml_text, re.I):
+                child_candidates = [
+                    u for u in locs
+                    if _is_same_or_subdomain(urlparse(u).hostname, domain)
+                    and is_safe_public_url(u, resolve_dns=False)
+                    and not _SITEMAP_CHILD_SKIP_RE.search(urlparse(u).path or "")
+                ]
+                child_candidates.sort(
+                    key=lambda u: (not bool(_SITEMAP_CHILD_PREFER_RE.search(urlparse(u).path or "")), len(u))
+                )
+                for child_url in child_candidates[:2]:
+                    if attempts >= MAX_PAGES_PER_DOMAIN - 2:
+                        break
+                    attempts += 1
+                    _, child_xml = _safe_get(
+                        s, child_url, sitemap=True,
+                        safe_hosts=safe_hosts, robot_cache=robot_cache, deadline=deadline, domain=domain,
+                    )
+                    for loc in re.findall(r"<loc>\s*([^<\s]{1,2048})\s*</loc>", child_xml or "", re.I)[:2000]:
+                        pages.offer(loc, discovery_root)
+            else:
+                for loc in locs:
+                    pages.offer(loc, discovery_root)
+        while pages.pending and attempts < MAX_PAGES_PER_DOMAIN - 1:
+            attempts += 1
+            rank, depth, target = pages.pop()
             timeout = (CONNECT_TIMEOUT, READ_TIMEOUT)
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -1735,8 +2389,55 @@ def crawl_company_site(
             )
             if not page_html:
                 continue
+            resolved = final_url or target
+            if resolved.rstrip("/") != target.rstrip("/") and resolved.rstrip("/") in pages.visited:
+                continue
+            if _SKIP_DISCOVERY_PATH_RE.search(urlparse(resolved).path) and not _DISCOVERY_TIER1_RE.search(urlparse(resolved).path):
+                continue
+            pages.visited.add(resolved.rstrip("/"))
+            pages.pending.pop(resolved.rstrip("/"), None)
             pages_fetched += 1
-            _ingest_page(page_html, final_url or target)
+            is_new, body_hash = _ingest_page(page_html, resolved)
+            if not is_new:
+                if body_hash == home_body_hash and rank >= 6:
+                    dup_fallback_hits += 1
+                    if dup_fallback_hits >= 2:
+                        break
+                continue
+            if attempts < MAX_PAGES_PER_DOMAIN - 1:
+                pages.prioritize_profiles(people_by_name.values())
+                pages.links(page_html, resolved, depth + 1)
+
+        has_personal_email = any(
+            p.get("email") and not is_generic_email(p["email"]) for p in people_by_name.values()
+        )
+        if (spa_build_id or any("wordpress" in h or "next" in h for h in spa_cms_hints)) and (not has_personal_email or spa_likely):
+            def _robots_safe_url(u):
+                if not is_safe_public_url(u, resolve_dns=True, cache=safe_hosts):
+                    return False
+                p_u = urlparse(u)
+                origin_u = f"{p_u.scheme}://{p_u.netloc}".lower()
+                rp = robot_cache.get(origin_u)
+                if rp is None:
+                    rp = _load_robots(origin_u, s, safe_hosts=safe_hosts, deadline=deadline, domain=domain)
+                    robot_cache[origin_u] = rp
+                return rp.can_fetch(USER_AGENT, u)
+
+            try:
+                cms_res = probe_spa_cms(
+                    discovery_root,
+                    domain=domain,
+                    company_name=company_name,
+                    build_id=spa_build_id,
+                    cms_hints=sorted(spa_cms_hints),
+                    session=s,
+                    is_safe_url=_robots_safe_url,
+                    max_requests=3,
+                    deadline=deadline,
+                )
+                _merge_spa_result(cms_res, fallback_url=discovery_root)
+            except Exception:
+                pass
 
         company_li = _pick_best_company_linkedin(
             jsonld_company_lis or company_lis, company_name=company_name, domain=domain
@@ -1752,22 +2453,27 @@ def crawl_company_site(
             reverse=True,
         )
 
-        if jsonld_headcount is not None:
-            emp_count, hc_source = jsonld_headcount, "jsonld"
-        elif site_text_headcount is not None:
-            emp_count, hc_source = site_text_headcount, "site_text"
-        else:
-            emp_count, hc_source = None, None
+        counts = structured_counts | spa_counts | text_counts
+        emp_count = next(iter(counts)) if len(counts) == 1 else None
+        hc_source = ("jsonld" if structured_counts else "site_text") if emp_count else None
 
         return {
-            "emails": emails[:10],
+            "emails": emails,
+            "email_sources": sources,
             "company_linkedin_url": company_li,
             "person_linkedin_urls": person_lis[:8],
-            "people": list(people_by_name.values())[:10],
+            "people": list(people_by_name.values()),
+            "excluded_people": excluded_people,
+            "excluded_emails": sorted(excluded_emails),
+            "headcount_claims": sorted(counts),
+            "size_bands": sorted(bands),
             "employee_count": emp_count,
             "headcount_source": hc_source,
             "pages_fetched": pages_fetched,
             "spa_likely": spa_likely,
+            "cms_hints": sorted(spa_cms_hints),
+            "spa_payload_types": sorted(spa_payload_types),
+            "site_text_sample": "\n\n".join(site_excerpt_parts)[:8000],
         }
     finally:
         if owns_session:
@@ -1938,6 +2644,8 @@ class ApolloProvider:
         self._last_call_ok = False
         if self.disabled or (paid and not self.tracker.spend(self.name)):
             return {}
+        if paid:
+            self.last_call_attempted = True
         get = endpoint == "organizations/enrich"
         try:
             response = _request_with_retry(
@@ -1995,7 +2703,7 @@ class ApolloProvider:
         }
 
     def enrich(self, domain, target_role, *, departments=(), manager_names=(), reporting_titles=(),
-               lookup_company=None, is_fuzzy=False):
+               lookup_company=None, is_fuzzy=False, bounds=None):
         """Use known supervisors first, then at most two role-filtered reveals per domain."""
         self.last_call_attempted = False
         self.last_call_depts = []
@@ -2011,6 +2719,8 @@ class ApolloProvider:
             if not org.get("primary_domain") or _host_without_www(org["primary_domain"]) == domain:
                 employee_count = _parse_int_count(org.get("estimated_num_employees"))
                 company_li = org.get("linkedin_url")
+        if employee_count and bounds and not bounds["employee_min"] <= employee_count <= bounds["employee_max"]:
+            return employee_count, company_li, []
         role = classify_size(employee_count)[1] if employee_count else target_role
         if role == "unknown" or self.disabled or not self.tracker.can_spend(self.name):
             return employee_count, company_li, []
@@ -2210,6 +2920,7 @@ class SnovProvider:
         self._last_task_ok = False
         if not self.tracker.spend(self.name):
             return {}
+        self.last_call_attempted = True
         headers = {"Authorization": f"Bearer {self._token}"}
         base = f"{self.BASE}/v2/domain-search{resource}"
         suffix = f"/{prospect_id}" if prospect_id else ""
@@ -2256,7 +2967,7 @@ class SnovProvider:
             self.disabled = True
         self.tracker.record_status(self.name, f"http_{code}_{stage}")
 
-    def enrich(self, domain, target_role="unknown", *, departments=(), reporting_titles=()):
+    def enrich(self, domain, target_role="unknown", *, departments=(), reporting_titles=(), bounds=None):
         self.last_call_attempted = False
         self.last_call_depts = []
         self.last_call_managers = []
@@ -2266,6 +2977,8 @@ class SnovProvider:
         if target_role == "unknown":
             info = self._task("", {"domain": domain})
             count = _parse_int_count(info.get("size") or info.get("company_size") or info.get("employees"))
+            if count and bounds and not bounds["employee_min"] <= count <= bounds["employee_max"]:
+                return count, []
             target_role = classify_size(count)[1]
         if target_role == "unknown" or self.disabled:
             return count, []
@@ -2544,6 +3257,7 @@ def _should_process_domain(
     info=None,
     paid_enabled=False,
     apollo_enabled=None,
+    refresh_site_search=False,
 ):
     if apollo_enabled is None:
         apollo_enabled = paid_enabled
@@ -2552,7 +3266,7 @@ def _should_process_domain(
     if only_missing_headcount or only_missing_contacts:
         if not existing:
             return True
-        needs_hc = existing.get("employee_count") is None
+        needs_hc = company_size(existing)[1] == "unknown"
         needs_contact = not _cached_coverage(info) if info else not existing.get("primary_email")
         if only_missing_headcount and only_missing_contacts:
             return needs_hc or needs_contact
@@ -2561,6 +3275,15 @@ def _should_process_domain(
         return needs_contact
     if info and existing:
         prior = existing.get("discovery")
+        if refresh_site_search and not (prior or {}).get("site_search_version"):
+            return True
+        for source in ("company_description", "job_description"):
+            counts = info.get(source, set())
+            previous = (prior or {}).get("headcount_claims", {}).get(source, [])
+            if sorted(counts) != previous:
+                return True
+        if sorted(info.get("listing_bands", ())) != [tuple(b) for b in (prior or {}).get("listing_bands", [])]:
+            return True
         if prior is not None and not _cached_coverage(info):
             if prior.get("version") != 3:
                 return True
@@ -2568,7 +3291,7 @@ def _should_process_domain(
                 # Domains enriched only in --skip-paid mode become eligible once paid is enabled.
                 if not prior.get("paid_attempted_at"):
                     return True
-                if classify_size(existing.get("employee_count"))[1] == "hiring_manager":
+                if company_size(existing)[1] == "hiring_manager":
                     depts = info.get("search_departments", info["departments"])
                     if set(depts) - set(prior.get("paid_departments", [])):
                         return True
@@ -2586,7 +3309,7 @@ def _domain_priority_key(item):
     """Spend limited credits where they convert best: named JD -> <30 -> 30-300 -> unknown -> >300."""
     dom, info = item
     existing = info.get("existing") or {}
-    bucket = classify_size(existing.get("employee_count"))[0]
+    bucket = company_size(existing)[0]
     tier = (
         0 if info.get("manager_names") else
         1 if bucket == "startup_lt30" else
@@ -2603,24 +3326,146 @@ def write_summary(summary, path):
         json.dump(summary, f, indent=2, sort_keys=True, ensure_ascii=False)
 
 
-def _fetch_free_signals(domain, info, skip_site_crawl=False, skip_wikidata=False):
-    """Thread-safe free checks (MX + site crawl + Wikidata) using an isolated Session."""
+def _extract_job_countries(info):
+    """Best-effort country hints from live job locations (zero network)."""
+    countries = []
+    seen = set()
+    for job, _ in info.get("openings") or ():
+        loc = str(job.get("location") or "").strip()
+        if not loc:
+            continue
+        parts = [p.strip() for p in re.split(r"[,;/|]+", loc) if p.strip()]
+        if parts:
+            tail = parts[-1]
+            if 2 <= len(tail) <= 40 and tail.lower() not in {"remote", "hybrid", "onsite", "on-site", "wfh"}:
+                key = tail.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    countries.append(tail)
+    return tuple(countries[:6])
+
+
+def _is_domain_headcount_resolved(info, site_info, wikidata_info):
+    old = info.get("existing") or {}
+    if old.get("manual_override"):
+        return True
+    if _parse_int_count(old.get("employee_count")) and old.get("headcount_source") in {
+        "wikidata", "snov", "apollo", "jsonld", "sec_edgar", "companies_house", "nordic_registry", "wikipedia",
+    }:
+        return True
+    if info.get("company_description") or info.get("job_description") or info.get("listing_bands"):
+        return True
+    if site_info.get("headcount_claims") or _parse_int_count(site_info.get("employee_count")) or site_info.get("size_bands"):
+        return True
+    if _parse_int_count(wikidata_info.get("employee_count")) or wikidata_info.get("size_bands"):
+        return True
+    return False
+
+
+def _provisional_target_role(info, site_info, wikidata_info, free_hc_info):
+    old = info.get("existing") or {}
+    claims = set()
+    for v in (site_info.get("headcount_claims") or [site_info.get("employee_count")]):
+        if n := _parse_int_count(v):
+            claims.add(n)
+    if n := _parse_int_count(wikidata_info.get("employee_count")):
+        claims.add(n)
+    for src in ("company_description", "job_description"):
+        claims.update(n for v in info.get(src, ()) if (n := _parse_int_count(v)))
+    for c in (free_hc_info or {}).get("claims") or ():
+        if c.get("status") == "ok" and (n := _parse_int_count(c.get("count"))):
+            claims.add(n)
+    if not claims and (n := _parse_int_count(old.get("employee_count"))):
+        claims.add(n)
+    if len(claims) == 1:
+        return classify_size(next(iter(claims)))[1]
+    if claims and max(claims) < 30:
+        return "founder"
+    if claims and min(claims) >= 30:
+        return "hiring_manager"
+    bands = [
+        *(site_info.get("size_bands") or ()),
+        *(info.get("listing_bands") or ()),
+        *(wikidata_info.get("size_bands") or ()),
+        *((free_hc_info or {}).get("size_bands") or ()),
+    ]
+    if bands:
+        lo, hi = max(b[0] for b in bands), min(b[1] for b in bands)
+        if lo <= hi:
+            if hi < 30:
+                return "founder"
+            if lo >= 30:
+                return "hiring_manager"
+    return company_size(old)[1]
+
+
+def _has_free_target_email(domain, info, site_info, wikidata_info, target_role):
+    blocked = set(info.get("blocked_emails") or ())
+    blocked.update(site_info.get("excluded_emails") or ())
+    depts = info.get("search_departments", sorted(info.get("departments") or ()))
+    if target_role == "hiring_manager" and info.get("all_jobs_have_manager"):
+        return True
+    people = [
+        *(site_info.get("people") or ()),
+        *(wikidata_info.get("people") or ()),
+        *(info.get("job_managers") or ()),
+    ]
+    for _, jd in info.get("openings") or ():
+        people.extend(jd.get("candidates") or ())
+    for person in people:
+        email = work_email(person.get("email"), domain)
+        if not email or email in blocked:
+            continue
+        if role_category(person.get("title")) in {"hr", "recruiter"}:
+            continue
+        if target_role == "unknown" or matches_target(person.get("title"), target_role, depts):
+            return True
+    return False
+
+
+def _fetch_free_signals(
+    domain,
+    info,
+    skip_site_crawl=False,
+    skip_wikidata=False,
+    *,
+    skip_free_headcount=False,
+    skip_web_discovery=False,
+    sec_tickers_cache=None,
+    sec_cache_lock=None,
+    web_state=None,
+    web_cache=None,
+    web_lock=None,
+    run_deadline=None,
+):
+    """Thread-safe free checks (MX + site crawl/SPA + Wikidata + free headcount + public web)."""
     errors = []
     mx_valid, mail_provider = None, None
     site_info = {
         "emails": [],
         "company_linkedin_url": None,
         "people": [],
+        "excluded_people": [],
+        "excluded_emails": [],
         "employee_count": None,
         "headcount_source": None,
         "spa_likely": False,
+        "cms_hints": [],
+        "spa_payload_types": [],
         "wikidata_qid": None,
         "departments": sorted(info["departments"]),
     }
-    wikidata_info = {"qid": None, "employee_count": None, "company_linkedin_url": None, "people": []}
+    wikidata_info = {
+        "qid": None,
+        "employee_count": None,
+        "size_bands": [],
+        "company_linkedin_url": None,
+        "people": [],
+    }
     session = requests.Session()
     session.trust_env = False
-    crawl_session = _configure_crawl_session(requests.Session()) if not skip_site_crawl else None
+    need_crawl_session = not (skip_site_crawl and skip_free_headcount and skip_web_discovery)
+    crawl_session = _configure_crawl_session(requests.Session()) if need_crawl_session else None
     try:
         try:
             if check_mx is _DEFAULT_CHECK_MX:
@@ -2637,6 +3482,8 @@ def _fetch_free_signals(domain, info, skip_site_crawl=False, skip_wikidata=False
                         info["company_website"],
                         session=crawl_session,
                         company_name=info.get("company_name", ""),
+                        manager_names=info.get("manager_names", ()),
+                        departments=info.get("search_departments", info["departments"]),
                     )
                 )
             except Exception as exc:
@@ -2648,6 +3495,113 @@ def _fetch_free_signals(domain, info, skip_site_crawl=False, skip_wikidata=False
                 )
             except Exception as exc:
                 errors.append(f"wikidata:{type(exc).__name__}")
+
+        free_hc_info = None
+        if not skip_free_headcount:
+            titles = tuple(info.get("job_titles") or ())
+            need_ext_hc = not _is_domain_headcount_resolved(info, site_info, wikidata_info)
+            try:
+                if need_ext_hc:
+                    ext_sources = ("open_role_floor", "companies_house", "nordic_registry", "wikipedia")
+                    free_hc_info = lookup_free_headcount(
+                        domain,
+                        info.get("company_name", ""),
+                        open_job_titles=titles,
+                        countries=_extract_job_countries(info),
+                        session=crawl_session,
+                        is_safe_url=is_safe_public_url,
+                        deadline=run_deadline,
+                        sources=ext_sources,
+                        sec_tickers_cache=sec_tickers_cache,
+                    )
+                    # Serialize only until SEC ticker map is populated (or if absent).
+                    sec_countries = _extract_job_countries(info)
+                    if sec_tickers_cache is not None and sec_cache_lock is not None and "data" not in sec_tickers_cache:
+                        with sec_cache_lock:
+                            sec_res = lookup_free_headcount(
+                                domain,
+                                info.get("company_name", ""),
+                                countries=sec_countries,
+                                session=crawl_session,
+                                is_safe_url=is_safe_public_url,
+                                deadline=run_deadline,
+                                sources=("sec_edgar",),
+                                sec_tickers_cache=sec_tickers_cache,
+                            )
+                    else:
+                        sec_res = lookup_free_headcount(
+                            domain,
+                            info.get("company_name", ""),
+                            countries=sec_countries,
+                            session=crawl_session,
+                            is_safe_url=is_safe_public_url,
+                            deadline=run_deadline,
+                            sources=("sec_edgar",),
+                            sec_tickers_cache=sec_tickers_cache,
+                        )
+                    free_hc_info["claims"].extend(sec_res.get("claims") or ())
+                    free_hc_info["source_statuses"].update(sec_res.get("source_statuses") or {})
+                    free_hc_info["headcount_claims"] = sorted(
+                        set(free_hc_info.get("headcount_claims") or ()) | set(sec_res.get("headcount_claims") or ())
+                    )
+                    free_hc_info["size_bands"] = sorted(
+                        set(map(tuple, free_hc_info.get("size_bands") or ()))
+                        | set(map(tuple, sec_res.get("size_bands") or ()))
+                    )
+                elif len(titles) >= 30:
+                    free_hc_info = lookup_free_headcount(
+                        domain,
+                        info.get("company_name", ""),
+                        open_job_titles=titles,
+                        sources=("open_role_floor",),
+                    )
+            except Exception as exc:
+                errors.append(f"free_hc:{type(exc).__name__}")
+            if free_hc_info:
+                site_info["free_headcount"] = free_hc_info
+
+        if not skip_web_discovery:
+            prov_role = _provisional_target_role(info, site_info, wikidata_info, free_hc_info)
+            if not _has_free_target_email(domain, info, site_info, wikidata_info, prov_role):
+                local_state = {}
+                local_cache = {}
+                if web_lock is not None and web_state is not None:
+                    with web_lock:
+                        local_state = {
+                            k: (set(v) if isinstance(v, set) else v)
+                            for k, v in web_state.items()
+                        }
+                        if web_cache is not None:
+                            local_cache = dict(web_cache)
+                elif web_state is not None:
+                    local_state = web_state
+                    local_cache = web_cache if web_cache is not None else {}
+                try:
+                    web_res = discover_web_contacts(
+                        domain,
+                        info.get("company_name", ""),
+                        target_role=prov_role,
+                        departments=info.get("search_departments", sorted(info["departments"])),
+                        manager_names=info.get("manager_names", ()),
+                        reporting_titles=info.get("reporting_titles", ()),
+                        session=crawl_session,
+                        is_safe_url=is_safe_public_url,
+                        max_queries=3,
+                        max_github_requests=6,
+                        deadline=run_deadline,
+                        state=local_state,
+                        cache=local_cache,
+                    )
+                    site_info["web_discovery"] = web_res
+                except Exception as exc:
+                    errors.append(f"web:{type(exc).__name__}")
+                finally:
+                    if web_lock is not None and web_state is not None:
+                        with web_lock:
+                            blocked_prov = web_state.setdefault("blocked_providers", set())
+                            blocked_prov.update(local_state.get("blocked_providers") or ())
+                            if web_cache is not None and local_cache:
+                                web_cache.update(local_cache)
     finally:
         session.close()
         if crawl_session is not None:
@@ -2705,6 +3659,7 @@ def enrich_company(
     precomputed_errors=None,
     refresh_days=DEFAULT_REFRESH_DAYS,
     now=None,
+    llm_extractor=None,
 ):
     """Run free checks + JD consensus + Wikidata + credit-gated API waterfall."""
     errors = list(precomputed_errors or [])
@@ -2738,6 +3693,8 @@ def enrich_company(
                         info["company_website"],
                         session=session,
                         company_name=info.get("company_name", ""),
+                        manager_names=info.get("manager_names", ()),
+                        departments=info.get("search_departments", info["departments"]),
                     )
                 )
             except Exception as exc:
@@ -2768,33 +3725,155 @@ def enrich_company(
         mx_valid = old.get("mx_valid")
     if not site_info.get("company_linkedin_url"):
         site_info["company_linkedin_url"] = old.get("company_linkedin_url")
-    employee_count = site_info.get("employee_count")
-    headcount_source = site_info.get("headcount_source")
-    if not employee_count:
-        for source in ("company_description", "job_description"):
-            counts = info.get(source, set())
-            if counts and len({classify_size(n)[1] for n in counts}) == 1:
-                employee_count, headcount_source = max(counts), source
-                break
-    if wikidata_info.get("employee_count") is not None and headcount_source in (
-        None, "site_text", "company_description", "job_description",
-    ):
-        employee_count = int(wikidata_info["employee_count"])
-        headcount_source = "wikidata"
-    if not employee_count or (
-        headcount_source == "site_text"
-        and old.get("headcount_source") in {"apollo", "jsonld", "wikidata", "snov"}
-    ):
-        employee_count = old.get("employee_count")
-        headcount_source = old.get("headcount_source")
-    size_bucket, target_role, is_fuzzy = classify_size(employee_count)
+
+    free_hc_info = site_info.get("free_headcount") or {}
+    web_info = site_info.get("web_discovery") or {}
+    if web_info.get("company_linkedin_url") and not site_info.get("company_linkedin_url"):
+        site_info["company_linkedin_url"] = web_info["company_linkedin_url"]
+
+    prior_discovery = old.get("discovery") if isinstance(old.get("discovery"), dict) else {}
+    merged_email_sources = dict(prior_discovery.get("email_sources") or {})
+    merged_email_sources.update(site_info.get("email_sources") or {})
+    for em, src_url in (web_info.get("email_sources") or {}).items():
+        if src_url:
+            merged_email_sources.setdefault(em, src_url)
+
+    blocked = set(info.get("blocked_emails") or ())
+    blocked.update(prior_discovery.get("blocked_emails") or ())
+    blocked.update(_clean_email(em) for em in (site_info.get("excluded_emails") or ()) if _clean_email(em))
+    blocked.update(_clean_email(em) for em in (web_info.get("excluded_emails") or ()) if _clean_email(em))
+    for excl_list in (site_info.get("excluded_people") or (), web_info.get("excluded_people") or ()):
+        for excl in excl_list:
+            if isinstance(excl, dict) and (em := _clean_email(excl.get("email"))):
+                blocked.add(em)
+
+    claims = {}
+    free_hc_reported_bands = []
+    free_hc_listing_bands = []
+    free_hc_by_source = defaultdict(list)
+    for fc in free_hc_info.get("claims") or ():
+        if not isinstance(fc, dict) or fc.get("status") != "ok":
+            continue
+        f_src = fc.get("source") or "free_headcount"
+        if count := _parse_int_count(fc.get("count")):
+            free_hc_by_source[f_src].append(count)
+        elif fc.get("min") is not None and fc.get("max") is not None:
+            lo = _parse_int_count(fc.get("min"))
+            hi = _parse_int_count(fc.get("max"))
+            if lo and hi and lo <= hi:
+                if f_src == "open_role_floor":
+                    free_hc_listing_bands.append((lo, hi))
+                else:
+                    free_hc_reported_bands.append((lo, hi))
+
+    claim_sources = [
+        (site_info.get("headcount_source") or "site_text",
+         site_info.get("headcount_claims") or [site_info.get("employee_count")]),
+        ("wikidata", [wikidata_info.get("employee_count")]),
+        ("company_description", info.get("company_description", ())),
+        ("job_description", info.get("job_description", ())),
+        *((f_src, vals) for f_src, vals in free_hc_by_source.items()),
+        *((l_src, vals) for l_src, vals in (info.get("llm_headcount_claims") or {}).items()),
+    ]
+    for source, values in claim_sources:
+        if counts := sorted({n for value in values if (n := _parse_int_count(value))}):
+            claims[source] = counts
+    distinct = {n for counts in claims.values() for n in counts}
+    employee_count, headcount_source = None, None
+    listing_bands = sorted(set(map(tuple, info.get("listing_bands", ()))) | set(free_hc_listing_bands))
+    site_bands = sorted(set(map(tuple, site_info.get("size_bands") or ())))
+    reported_bands = sorted(
+        set(map(tuple, wikidata_info.get("size_bands") or ()))
+        | set(free_hc_reported_bands)
+        | set(map(tuple, info.get("llm_size_bands") or ()))
+    )
+
+    llm_site_info = None
+    if llm_extractor is not None and getattr(llm_extractor, "enabled", False):
+        site_sample = site_info.get("site_text_sample") or ""
+        has_prelim_email = _has_free_target_email(
+            domain, info, site_info, wikidata_info,
+            _provisional_target_role(info, site_info, wikidata_info, free_hc_info),
+        )
+        need_site_llm = bool(site_sample) and (
+            (not has_prelim_email and not web_info.get("people"))
+            or (not distinct and not site_bands and not listing_bands and not reported_bands)
+        )
+        if need_site_llm:
+            try:
+                llm_site_info = extract_with_llm(
+                    site_sample,
+                    kind="site",
+                    domain=domain,
+                    company_name=info.get("company_name", ""),
+                    source_url=info.get("company_website"),
+                    client=llm_extractor,
+                )
+            except Exception as exc:
+                errors.append(f"llm_site:{type(exc).__name__}")
+            if isinstance(llm_site_info, dict):
+                for excl in llm_site_info.get("excluded_people") or ():
+                    if isinstance(excl, dict) and (em := _clean_email(excl.get("email"))):
+                        blocked.add(em)
+                llm_counts = sorted({
+                    n for v in (llm_site_info.get("headcount_claims") or ()) if (n := _parse_int_count(v))
+                })
+                if llm_counts:
+                    claims["llm_site"] = llm_counts
+                    distinct.update(llm_counts)
+                for b in llm_site_info.get("size_bands") or ():
+                    if isinstance(b, (list, tuple)) and len(b) == 2:
+                        lo, hi = _parse_int_count(b[0]), _parse_int_count(b[1])
+                        if lo and hi and lo <= hi:
+                            reported_bands.append((lo, hi))
+                reported_bands = sorted(set(reported_bands))
+                for person in llm_site_info.get("people") or ():
+                    if isinstance(person, dict):
+                        if role_category(person.get("title")) in {"hr", "recruiter"}:
+                            if em := _clean_email(person.get("email")):
+                                blocked.add(em)
+                            continue
+                        candidates.append(person)
+                        if person.get("email") and person.get("source_url"):
+                            merged_email_sources.setdefault(person["email"], person["source_url"])
+
+    prior_source = old.get("headcount_source")
+    prior = _parse_int_count(old.get("employee_count"))
+    if (prior and prior_source in {"wikidata", "snov", "apollo", "jsonld", "sec_edgar", "companies_house", "nordic_registry", "wikipedia"}
+            and set(claims) <= {"site_text", "company_description", "job_description", "llm_site", "llm_jd"}):
+        if distinct or listing_bands or site_bands or reported_bands:
+            claims["cached"] = [prior]
+        distinct.add(prior)
+        if distinct == {prior}:
+            headcount_source = prior_source
+    bounds = {}
+    if len(distinct) == 1:
+        employee_count, headcount_source = next(iter(distinct)), headcount_source or next(iter(claims))
+    elif distinct and (max(distinct) < 30 or min(distinct) >= 30):
+        # Different snapshots can still agree on routing. Surface the spread.
+        headcount_source = "reported_range"
+        bounds = {"employee_min": min(distinct), "employee_max": max(distinct)}
+    elif distinct:
+        headcount_source = "conflict"
+    if all_bands := [*site_bands, *listing_bands, *reported_bands]:
+        lo, hi = max(b[0] for b in all_bands), min(b[1] for b in all_bands)
+        if lo > hi or any(not lo <= n <= hi for n in distinct):
+            bounds = {}
+            employee_count, headcount_source = None, "conflict"
+        elif not headcount_source:
+            bounds = {"employee_min": lo, "employee_max": hi}
+            headcount_source = (
+                "site_range" if site_bands else ("reported_range" if reported_bands else "listing_range")
+            )
+    size_bucket, target_role, is_fuzzy = company_size({
+        "employee_count": employee_count, "headcount_source": headcount_source, **bounds,
+    })
 
     departments = info.get("search_departments", sorted(info["departments"]))
     manager_names = info.get("manager_names", ())
     reporting_titles = info.get("reporting_titles", ())
 
     now = now or datetime.now(timezone.utc)
-    prior_discovery = old.get("discovery") if isinstance(old.get("discovery"), dict) else {}
     prior_paid_at = prior_discovery.get("paid_attempted_at")
     prior_paid_depts = set(prior_discovery.get("paid_departments") or ())
     prior_paid_managers = set(prior_discovery.get("paid_manager_names") or ())
@@ -2805,7 +3884,7 @@ def enrich_company(
         bool(set(departments) - prior_paid_depts)
         or (apollo_ready and bool(set(manager_names) - prior_paid_managers))
     )
-    paid_allowed = (not paid_cooldown_active) or new_paid_work
+    paid_allowed = headcount_source != "conflict" and (not paid_cooldown_active or new_paid_work)
     search_depts = (
         [d for d in departments if d not in prior_paid_depts]
         if paid_cooldown_active and new_paid_work
@@ -2822,10 +3901,33 @@ def enrich_company(
     # verdicts so we never pay twice to verify the same address — and apply them
     # even when Hunter is disabled, --skip-paid is set, or domain MX is not True.
     checks = dict(prior_discovery.get("checks") or {})
-    site_people = _apply_email_checks(site_info.get("people") or [], checks)
-    candidates = _apply_email_checks(candidates, checks)
-    job_managers = _apply_email_checks(info.get("job_managers", ()), checks)
+
+    def eligible(people):
+        return _apply_email_checks([p for p in people if _clean_email(p.get("email")) not in blocked], checks)
+
+    for web_person in web_info.get("people") or ():
+        if isinstance(web_person, dict):
+            if role_category(web_person.get("title")) in {"hr", "recruiter"}:
+                if em := _clean_email(web_person.get("email")):
+                    blocked.add(em)
+                continue
+            candidates.append(web_person)
+            if web_person.get("email") and web_person.get("source_url"):
+                merged_email_sources.setdefault(web_person["email"], web_person["source_url"])
+
+    site_people = eligible(site_info.get("people") or [])
+    all_emails = list(dict.fromkeys([*(site_info.get("emails") or ()), *(web_info.get("emails") or ())]))
+    candidates.extend(published_name_matches(
+        domain,
+        [*site_people, *candidates],
+        all_emails,
+        manager_names,
+        allow_founder_first_name=(target_role == "founder"),
+    ))
+    candidates = eligible(candidates)
+    job_managers = eligible(info.get("job_managers", ()))
     site_info["people"] = site_people
+    site_info["email_sources"] = merged_email_sources
 
     email_host_mx_cache = {domain: mx_valid}
     if hunter and not hunter.disabled:
@@ -2886,11 +3988,16 @@ def enrich_company(
             emp, ap_li, ap_cands = apollo.enrich(
                 domain, target_role, departments=search_depts, manager_names=search_managers,
                 reporting_titles=reporting_titles,
-                lookup_company=employee_count is None or headcount_source == "site_text",
+                lookup_company=target_role == "unknown", bounds=bounds,
             )
-            if _parse_int_count(emp):
-                employee_count = _parse_int_count(emp)
-                headcount_source = "apollo"
+            if count := _parse_int_count(emp):
+                claims["apollo"] = [count]
+                if bounds and not bounds["employee_min"] <= count <= bounds["employee_max"]:
+                    employee_count, headcount_source = None, "conflict"
+                    hunter_snov_allowed = False
+                else:
+                    employee_count, headcount_source = count, "apollo"
+                bounds = {}
             ap_role = classify_size(employee_count)[1]
             ok, d_used, m_used = _provider_attempt_details(apollo, ap_role, search_depts, search_managers)
             if ok:
@@ -2903,7 +4010,9 @@ def enrich_company(
         except Exception as exc:
             errors.append(f"apollo:{type(exc).__name__}")
 
-    size_bucket, target_role, is_fuzzy = classify_size(employee_count)
+    size_bucket, target_role, is_fuzzy = company_size({
+        "employee_count": employee_count, "headcount_source": headcount_source, **bounds,
+    })
     if hunter_snov_allowed and not _has_direct() and hunter and not hunter.disabled:
         try:
             candidates.extend(hunter.enrich(domain, target_role, departments=search_depts))
@@ -2918,11 +4027,15 @@ def enrich_company(
     if hunter_snov_allowed and not _has_direct() and snov and not snov.disabled:
         try:
             snov_emp, snov_cands = snov.enrich(
-                domain, target_role, departments=search_depts, reporting_titles=reporting_titles,
+                domain, target_role, departments=search_depts, reporting_titles=reporting_titles, bounds=bounds,
             )
-            if snov_emp and headcount_source in (None, "site_text"):
-                employee_count = int(snov_emp)
-                headcount_source = "snov"
+            if target_role == "unknown" and (count := _parse_int_count(snov_emp)):
+                claims["snov"] = [count]
+                if bounds and not bounds["employee_min"] <= count <= bounds["employee_max"]:
+                    employee_count, headcount_source = None, "conflict"
+                else:
+                    employee_count, headcount_source = count, "snov"
+                bounds = {}
                 size_bucket, target_role, is_fuzzy = classify_size(employee_count)
             ok, d_used, m_used = _provider_attempt_details(snov, target_role, search_depts, ())
             if ok:
@@ -2935,10 +4048,8 @@ def enrich_company(
 
     # On refresh, reuse defensible evidence for existing departments alongside
     # newer discoveries. A negative verification overrides every cached copy.
-    for old_person in company_candidates(old):
-        if old_person.get("provider") != "jd_founder":
-            candidates.append(old_person)
-    candidates = _apply_email_checks(candidates, checks)
+    candidates.extend(company_candidates(old))
+    candidates = eligible(candidates)
     site_info["people"] = _apply_email_checks(site_people, checks)
 
     picked = select_company_contact(
@@ -2971,6 +4082,21 @@ def enrich_company(
         "last_error": "; ".join(errors) or None,
         "discovery": {
             "version": 3,
+            "site_search_version": prior_discovery.get("site_search_version") if skip_site_crawl else 1,
+            "headcount_claims": claims,
+            "email_sources": {
+                person["email"]: url
+                for person in [*site_info.get("people", []), *candidates]
+                if person.get("email") and (url := merged_email_sources.get(person["email"])
+                    or person.get("source_url"))
+            },
+            "blocked_emails": sorted(blocked),
+            "listing_bands": listing_bands, "site_bands": site_bands,
+            "reported_bands": reported_bands, **bounds,
+            "free_headcount_statuses": dict(free_hc_info.get("source_statuses") or {}),
+            "web_discovery_statuses": dict(web_info.get("statuses") or {}),
+            "cms_hints": list(site_info.get("cms_hints") or ()),
+            "spa_payload_types": list(site_info.get("spa_payload_types") or ()),
             "checks": checks,
             "departments": sorted(info["departments"]),
             "manager_names": list(manager_names),
@@ -3015,11 +4141,14 @@ def group_jobs_by_domain(jobs, today=None):
                 "jobs_30d": 0,
                 "departments": set(),
                 "company_description": set(), "job_description": set(), "openings": [],
+                "listing_bands": set(), "job_titles": set(),
             },
         )
         pub = str(j.get("published_at") or "")[:10]
         if not pub or pub >= cutoff_30d:
             g["jobs_30d"] += 1
+        if j.get("title"):
+            g["job_titles"].add(j["title"].strip().casefold())
         if j.get("department"):
             g["departments"].add(str(j["department"]).strip())
     return groups, skipped_no_domain
@@ -3047,18 +4176,6 @@ def _normalize_existing(existing):
     return {r["domain"]: r for r in existing if r.get("domain")}
 
 
-def _job_headcount(raw):
-    # Department size, reports and project team sizes aren't company headcounts.
-    company_claim = re.search(
-        r"\b(?:we (?:are|employ|have)|our (?:company|organi[sz]ation) (?:has|employs)|"
-        r"company size:|number of employees:)\s+"
-        r"(?:a\s+)?(?:(?:company|global team|team|workforce) of\s+)?"
-        r"(?:over |more than )?[\d,]+(?:\s*[-–]\s*[\d,]+)?\+?\s+(?:employees|people worldwide|team members)\b",
-        raw or "", re.I,
-    )
-    return extract_headcount_from_text(company_claim[0]) if company_claim else None
-
-
 def _prepare_domain(info, existing):
     """Plan provider work only for the positions that still need a contact."""
     info["existing"] = existing or {}
@@ -3079,6 +4196,7 @@ def _prepare_domain(info, existing):
         if work_email(c.get("email"), info["existing"].get("domain")) and c.get("email_status") in {"verified", "mx_valid"}:
             covered.update(d for d in pending if department_match(c.get("title"), [d]))
     info.update(
+        blocked_emails=info["openings"][0][1].get("blocked_emails", set()) if info["openings"] else set(),
         job_managers=managers, all_jobs_have_manager=all_covered,
         search_departments=[d for d, _ in pending.most_common() if d not in covered],
         manager_names=list(names), reporting_titles=[t for t, _ in titles.most_common()],
@@ -3100,9 +4218,10 @@ def _finalize_job_row(job, jd, company):
     decision = select_job_contact(job, jd, company)
     stamp = company.get("updated_at")
     decision["company_updated_at"] = isoparse(stamp).isoformat() if stamp else None
+    decision["department"] = job.get("department")
     decision["listing_id"] = job.get("id")
     jd["outreach"] = decision
-    return {k: v for k, v in jd.items() if k not in {"candidates", "restricted", "manager_names", "reporting_titles"}}
+    return {k: v for k, v in jd.items() if k not in {"candidates", "restricted", "manager_names", "reporting_titles", "blocked_emails"}}
 
 
 def _run_enrichment_core(
@@ -3115,11 +4234,18 @@ def _run_enrichment_core(
     dry_run=True,
     skip_site_crawl=False,
     skip_wikidata=False,
+    skip_free_headcount=False,
+    skip_web_discovery=False,
+    skip_llm=False,
+    llm_extractor=None,
+    llm_max_calls=50,
     only_missing_headcount=False,
     only_missing_contacts=False,
     csv_out="",
     job_csv_out="",
     email_csv_out="",
+    priority_csv_out="",
+    priority_gaps_csv_out="",
     summary_out="",
     max_workers=DEFAULT_MAX_WORKERS,
     runtime_budget_sec=DEFAULT_RUN_BUDGET_SEC,
@@ -3138,10 +4264,38 @@ def _run_enrichment_core(
         if runtime_budget_sec and runtime_budget_sec > 0
         else None
     )
-    jobs = _dedupe_job_rows(jobs)
+    jobs = [{**j, "department": job_department(j)} for j in _dedupe_job_rows(jobs)]
     groups, skipped_no_domain = group_jobs_by_domain(jobs, today=today)
     descs_map = _normalize_raw_descs(raw_descs)
-    existing_map = _normalize_existing(existing)
+    existing_map = dict(_normalize_existing(existing))
+    invalidated = set()
+    # Old text counts and JSON-LD/Snov ranges may be fabricated midpoints.
+    # Invalidate even for deferred jobs. Manual overrides remain authoritative.
+    for domain, row in existing_map.items():
+        if (not row.get("manual_override") and row.get("headcount_source") in
+                {"site_text", "company_description", "job_description", "jsonld", "snov", "wikidata"}
+                and "headcount_claims" not in (row.get("discovery") or {})):
+            invalidated.add(domain)
+            existing_map[domain] = {**row, "employee_count": None, "headcount_source": None,
+                                    "enriched_at": None}
+
+    # A provider claiming a tiny staff for a board with more distinct roles
+    # than employees needs corroboration. Never treat vacancy counts as staff.
+    for domain, info in groups.items():
+        row = existing_map.get(domain, {})
+        count = _parse_int_count(row.get("employee_count"))
+        if (not row.get("manual_override") and row.get("headcount_source") == "apollo"
+                and count and count < 30 and len(info["job_titles"]) > count):
+            invalidated.add(domain)
+            existing_map[domain] = {**row, "employee_count": None, "headcount_source": None,
+                                    "enriched_at": None}
+
+    if llm_extractor is None and not skip_llm:
+        try:
+            llm_extractor = build_extractor(max_calls=llm_max_calls)
+        except Exception:
+            llm_extractor = None
+    active_llm = llm_extractor if (not skip_llm and llm_extractor is not None and getattr(llm_extractor, "enabled", False)) else None
 
     # Step 1: JD-first free extraction for all live jobs.
     jd_rows = []
@@ -3149,6 +4303,62 @@ def _run_enrichment_core(
         raw = descs_map.get((j.get("source_table"), j.get("job_id")), "")
         dom = company_domain(j.get("company_website")) or None
         extracted = extract_jd_contacts(raw, comp_domain=dom or "")
+        raw_text = _html_to_text_and_links(raw)[0]
+        if active_llm is not None and dom and raw_text and (not extracted or not extracted.get("contact_email")):
+            if re.search(r"@|\b(?:report(?:s|ing)?\s+to|hiring\s+manager|founder|co[\s\-]?founder|contact|reach\s+out|employees?|team\s+of|rekryterande|rekrytoiva)\b", raw_text, re.I):
+                try:
+                    llm_jd = extract_with_llm(
+                        raw,
+                        kind="jd",
+                        domain=dom,
+                        company_name=j.get("company_name") or "",
+                        job_title=j.get("title") or "",
+                        source_url=j.get("job_url"),
+                        client=active_llm,
+                    )
+                except Exception:
+                    llm_jd = None
+                if isinstance(llm_jd, dict):
+                    if not j.get("department") and llm_jd.get("department_hint"):
+                        j["department"] = llm_jd["department_hint"]
+                    if llm_jd.get("headcount_claims"):
+                        groups[dom].setdefault("llm_headcount_claims", defaultdict(list))["llm_jd"].extend(
+                            llm_jd["headcount_claims"]
+                        )
+                    if llm_jd.get("size_bands"):
+                        groups[dom]["listing_bands"].update(
+                            (int(b[0]), int(b[1])) for b in llm_jd["size_bands"]
+                            if isinstance(b, (list, tuple)) and len(b) == 2
+                        )
+                    llm_cands = list(llm_jd.get("people") or ())
+                    llm_excl = list(llm_jd.get("excluded_people") or ())
+                    if llm_cands or llm_excl:
+                        base_ext = dict(extracted or {
+                            "contact_name": None, "contact_email": None, "contact_linkedin_url": None,
+                            "hiring_clue": None, "emails": [], "linkedin_urls": [], "candidates": [],
+                            "manager_names": [], "reporting_titles": [], "restricted": False,
+                        })
+                        existing_cands = list(base_ext.get("candidates") or ())
+                        existing_emails = {_clean_email(c.get("email")) for c in existing_cands if c.get("email")}
+                        for cand in llm_cands:
+                            if role_category(cand.get("title")) in {"hr", "recruiter"}:
+                                llm_excl.append(cand)
+                                continue
+                            em = _clean_email(cand.get("email"))
+                            if em and em in existing_emails:
+                                continue
+                            existing_cands.append(cand)
+                            if em:
+                                existing_emails.add(em)
+                                base_ext["emails"] = list(dict.fromkeys([*(base_ext.get("emails") or ()), em]))
+                        excl_emails = {
+                            em for ep in llm_excl if isinstance(ep, dict) and (em := _clean_email(ep.get("email")))
+                        }
+                        if excl_emails:
+                            base_ext["blocked_emails"] = set(base_ext.get("blocked_emails") or ()) | excl_emails
+                        base_ext["candidates"] = existing_cands
+                        extracted = base_ext
+
         comp_desc = str(j.get("company_description") or "")
         if "<" in comp_desc and ">" in comp_desc:
             comp_desc = _html_to_text_and_links(comp_desc)[0]
@@ -3168,13 +4378,20 @@ def _run_enrichment_core(
 
         if dom:
             groups[dom]["openings"].append((j, jd_rows[-1]))
-            if count := extract_headcount_from_text(j.get("company_description")):
-                groups[dom]["company_description"].add(count)
-            if count := _job_headcount(raw):
-                groups[dom]["job_description"].add(count)
+            groups[dom]["company_description"].update(_headcounts(comp_desc))
+            groups[dom]["job_description"].update(_headcounts(raw_text))
+            groups[dom]["listing_bands"].update(_size_bands(raw_text))
+            groups[dom]["listing_bands"].update(_size_bands(comp_desc))
 
+    for info in groups.values():
+        link_listing_contacts(info["openings"])
     jd_by_domain = founders_by_domain(jd_rows)
     for dom, info in groups.items():
+        # Share current founder evidence even when domain discovery is cached.
+        if jd_by_domain.get(dom):
+            founders = {person["email"]: person for person in jd_by_domain[dom]}
+            for _, jd in info["openings"]:
+                jd.setdefault("candidates", []).extend(founders.values())
         _prepare_domain(info, existing_map.get(dom))
 
     apollo_enabled = bool(apollo and not getattr(apollo, "disabled", False))
@@ -3192,6 +4409,7 @@ def _run_enrichment_core(
             info=info,
             paid_enabled=paid_enabled,
             apollo_enabled=apollo_enabled,
+            refresh_site_search=not skip_site_crawl and not paid_enabled,
         )
     ]
     skipped_fresh = len(groups) - len(todo)
@@ -3202,6 +4420,28 @@ def _run_enrichment_core(
     free_results = {}
     budget_stopped = False
     deferred_domains = 0
+    sec_tickers_cache = {}
+    sec_cache_lock = threading.Lock()
+    web_state = {"blocked_providers": set()}
+    web_cache = {}
+    web_lock = threading.Lock()
+
+    def _call_free(dom, info):
+        return _fetch_free_signals(
+            dom,
+            info,
+            skip_site_crawl,
+            skip_wikidata,
+            skip_free_headcount=skip_free_headcount,
+            skip_web_discovery=skip_web_discovery,
+            sec_tickers_cache=sec_tickers_cache,
+            sec_cache_lock=sec_cache_lock,
+            web_state=web_state,
+            web_cache=web_cache,
+            web_lock=web_lock,
+            run_deadline=run_deadline,
+        )
+
     if todo:
         if workers == 1 or len(todo) == 1:
             for idx, (dom, info) in enumerate(todo):
@@ -3210,15 +4450,11 @@ def _run_enrichment_core(
                     deferred_domains = len(todo) - idx
                     print(f"::warning::Soft runtime budget reached; deferring {deferred_domains} remaining domains")
                     break
-                free_results[dom] = _fetch_free_signals(
-                    dom, info, skip_site_crawl=skip_site_crawl, skip_wikidata=skip_wikidata
-                )
+                free_results[dom] = _call_free(dom, info)
         else:
             pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(todo)))
             future_map = {
-                pool.submit(
-                    _fetch_free_signals, dom, info, skip_site_crawl, skip_wikidata
-                ): dom
+                pool.submit(_call_free, dom, info): dom
                 for dom, info in todo
             }
             try:
@@ -3283,6 +4519,7 @@ def _run_enrichment_core(
             precomputed_errors=free_errors,
             refresh_days=refresh_days,
             now=now,
+            llm_extractor=active_llm,
         )
         if not dry_run and db is not None:
             try:
@@ -3303,17 +4540,19 @@ def _run_enrichment_core(
             companies[dom] = row
             results.append(row)
 
-    # A cache hit skips external discovery, never the per-opening decision.
+    # Recompute cached jobs, but leave saved decisions intact when a required
+    # headcount refresh was deferred by the domain or runtime limit.
     remaining_payloads = []
     for job, jd in zip(jobs, jd_rows):
         company = companies.get(jd["domain"], {})
         payload = _finalize_job_row(job, jd, company)
         jd.pop("candidates", None)
+        jd.pop("blocked_emails", None)
         jd.pop("restricted", None)
         jd.pop("manager_names", None)
         jd.pop("reporting_titles", None)
         key = (jd["source_table"], jd["job_id"])
-        if key not in saved_job_keys and jd["domain"] not in failed_domains:
+        if key not in saved_job_keys and jd["domain"] not in failed_domains and jd["domain"] not in invalidated:
             remaining_payloads.append(payload)
 
     if not dry_run and db is not None:
@@ -3328,16 +4567,29 @@ def _run_enrichment_core(
         {**companies[dom], "jobs_30d": info["jobs_30d"]}
         for dom, info in groups.items() if dom in companies
     ]
-    job_rows = [job_export(job, jd, companies.get(jd["domain"], {})) for job, jd in zip(jobs, jd_rows)]
+    job_rows = []
+    primary_rows = []
+    for job, jd in zip(jobs, jd_rows):
+        row = job_export(job, jd, companies.get(jd["domain"], {}))
+        primary_rows.append(row)
+        job_rows.append(row)
+        for index, contact in enumerate(row.pop("additional_contacts", []), 2):
+            job_rows.append({**row, **contact, "contact_index": index})
     annotate_queue(job_rows)
     recipients = list(recipient_rows(job_rows))
-    matched_jobs = sum(bool(r["primary_email"]) for r in job_rows)
+    matched_jobs = sum(bool(r["primary_email"]) for r in primary_rows)
+    priority_rows = build_priority_queue(job_rows)
+    gap_rows = build_company_dept_gaps(job_rows)
     if csv_out:
         write_csv(active, csv_out)
     if job_csv_out:
         write_csv(job_rows, job_csv_out, JOB_FIELDS)
     if email_csv_out:
         write_csv(recipients, email_csv_out, EMAIL_FIELDS)
+    if priority_csv_out:
+        write_priority_csv(priority_rows, priority_csv_out)
+    if priority_gaps_csv_out:
+        write_priority_gaps_csv(gap_rows, priority_gaps_csv_out)
 
     direct_types = {"founder_or_exec", "hiring_manager_jd", "recruiting_hr", "direct_named"}
     summary = {
@@ -3350,13 +4602,15 @@ def _run_enrichment_core(
         "jd_contacts_found": sum(bool(r["emails"] or r["linkedin_urls"] or r["hiring_clue"]) for r in jd_rows),
         "jobs_with_target_email": matched_jobs,
         "distinct_target_emails": len(recipients),
-        "matched_by_role": dict(Counter(r["target_role"] for r in job_rows if r["primary_email"])),
-        "job_statuses": dict(Counter(r["match_status"] for r in job_rows)),
-        "job_queues": dict(Counter(r["queue"] for r in job_rows)),
+        "matched_by_role": dict(Counter(r["target_role"] for r in primary_rows if r["primary_email"])),
+        "job_statuses": dict(Counter(r["match_status"] for r in primary_rows)),
+        "job_queues": dict(Counter(r["queue"] for r in primary_rows)),
         "verified_unrestricted_emails": sum(r["queue"] == "verified" for r in recipients),
         "restricted_emails": sum(r["restricted"] for r in recipients),
-        "restricted_jobs": sum(r["restricted"] for r in job_rows),
+        "restricted_jobs": sum(r["restricted"] for r in primary_rows),
         "review_leads": sum(bool(r["review_email"]) for r in job_rows),
+        "distinct_review_emails": len({r["review_email"] for r in job_rows if r["review_email"]}),
+        "jobs_with_multiple_contacts": sum(bool(jd["outreach"].get("additional_contacts")) for jd in jd_rows),
         "target_email_checks": dict(Counter(r["primary_email_verified"] for r in recipients)),
         "companies_exported": len(active),
         "jobs_needing_research": len(jobs) - matched_jobs,
@@ -3370,6 +4624,20 @@ def _run_enrichment_core(
         "mail_providers": dict(mail_providers),
         "wikidata_hits": wikidata_hits,
         "spa_detected": spa_detected,
+        "spa_cms_hits": sum(1 for r in results if (r.get("discovery") or {}).get("spa_payload_types")),
+        "free_headcount_hits": sum(
+            1 for r in results
+            if any(v == "ok" for v in ((r.get("discovery") or {}).get("free_headcount_statuses") or {}).values())
+        ),
+        "web_discovery_hits": sum(
+            1 for r in results
+            if any(v == "ok" for v in ((r.get("discovery") or {}).get("web_discovery_statuses") or {}).values())
+        ),
+        "llm_extract_calls": (
+            getattr(getattr(active_llm, "budget", None), "calls_made", 0)
+            if active_llm is not None else 0
+        ),
+        "priority": priority_summary_metrics(priority_rows, gap_rows),
         "hunter_verifications": sum(len((r.get("discovery") or {}).get("checks", {})) for r in results),
         "confidence": dict(Counter(r["confidence"] for r in results)),
         "email_types": dict(Counter(r["primary_email_type"] for r in results)),
@@ -3407,12 +4675,19 @@ def enrich_from_snapshot(
     limit=0,
     skip_site_crawl=False,
     skip_wikidata=False,
+    skip_free_headcount=None,
+    skip_web_discovery=None,
+    skip_llm=None,
+    llm_extractor=None,
+    llm_max_calls=50,
     only_missing_headcount=False,
     only_missing_contacts=False,
     dry_run=True,
     csv_out="",
     job_csv_out="",
     email_csv_out="",
+    priority_csv_out="",
+    priority_gaps_csv_out="",
     summary_out="",
     max_workers=DEFAULT_MAX_WORKERS,
     runtime_budget_sec=DEFAULT_RUN_BUDGET_SEC,
@@ -3439,6 +4714,7 @@ def enrich_from_snapshot(
         hunter = hunter or HunterProvider(os.getenv("HUNTER_API_KEY"), tracker)
         snov = snov or SnovProvider(os.getenv("SNOV_CLIENT_ID"), os.getenv("SNOV_CLIENT_SECRET"), tracker)
 
+    offline_default = bool(skip_site_crawl and skip_wikidata)
     return _run_enrichment_core(
         filtered_jobs,
         raw_descs,
@@ -3448,11 +4724,18 @@ def enrich_from_snapshot(
         dry_run=dry_run,
         skip_site_crawl=skip_site_crawl,
         skip_wikidata=skip_wikidata,
+        skip_free_headcount=offline_default if skip_free_headcount is None else skip_free_headcount,
+        skip_web_discovery=offline_default if skip_web_discovery is None else skip_web_discovery,
+        skip_llm=(offline_default and llm_extractor is None) if skip_llm is None else skip_llm,
+        llm_extractor=llm_extractor,
+        llm_max_calls=llm_max_calls,
         only_missing_headcount=only_missing_headcount,
         only_missing_contacts=only_missing_contacts,
         csv_out=csv_out,
         job_csv_out=job_csv_out,
         email_csv_out=email_csv_out,
+        priority_csv_out=priority_csv_out,
+        priority_gaps_csv_out=priority_gaps_csv_out,
         summary_out=summary_out,
         max_workers=max_workers,
         runtime_budget_sec=runtime_budget_sec,
@@ -3482,6 +4765,7 @@ def run_pipeline(args, db=None):
         # Fail before spending credits on a database still using the v2 schema.
         try:
             db.table("company_contacts").select("discovery").range(0, 0).execute()
+            db.table("v_job_outreach_contacts").select("contact_index,mapped_department,headcount_source,employee_min,employee_max").range(0, 0).execute()
             db.rpc("save_job_contacts", {"p_rows": []}).execute()
         except Exception:
             raise RuntimeError(
@@ -3493,10 +4777,10 @@ def run_pipeline(args, db=None):
     existing = load_existing_company_contacts(db)
     raw_descs = load_raw_descriptions(db, jobs)
 
-    tracker = CreditTracker(db=db, dry_run=args.dry_run)
-    tracker.load()
-    apollo = hunter = snov = None
-    if not args.dry_run and not getattr(args, "skip_paid", False):
+    tracker = apollo = hunter = snov = None
+    if not args.dry_run and getattr(args, "skip_paid", True) is False:
+        tracker = CreditTracker(db=db, dry_run=False)
+        tracker.load()
         apollo = ApolloProvider(os.getenv("APOLLO_API_KEY"), tracker)
         hunter = HunterProvider(os.getenv("HUNTER_API_KEY"), tracker)
         snov = SnovProvider(os.getenv("SNOV_CLIENT_ID"), os.getenv("SNOV_CLIENT_SECRET"), tracker)
@@ -3510,11 +4794,17 @@ def run_pipeline(args, db=None):
         dry_run=args.dry_run,
         skip_site_crawl=args.skip_site_crawl,
         skip_wikidata=getattr(args, "skip_wikidata", False),
+        skip_free_headcount=getattr(args, "skip_free_headcount", False),
+        skip_web_discovery=getattr(args, "skip_web_discovery", False),
+        skip_llm=getattr(args, "skip_llm", False),
+        llm_max_calls=getattr(args, "llm_max_calls", 50),
         only_missing_headcount=getattr(args, "only_missing_headcount", False),
         only_missing_contacts=getattr(args, "only_missing_contacts", False),
         csv_out=args.csv_out,
         job_csv_out=args.job_csv_out,
         email_csv_out=args.email_csv_out,
+        priority_csv_out=getattr(args, "priority_csv_out", ""),
+        priority_gaps_csv_out=getattr(args, "priority_gaps_csv_out", ""),
         summary_out=getattr(args, "summary_out", ""),
         max_workers=getattr(args, "max_workers", DEFAULT_MAX_WORKERS),
         db=db,
@@ -3538,7 +4828,13 @@ def parse_args(argv=None):
     p.add_argument("--dry-run", action="store_true", help="Do not write anything to Supabase")
     p.add_argument("--skip-site-crawl", action="store_true", help="Skip crawling company websites")
     p.add_argument("--skip-wikidata", action="store_true", help="Skip free Wikidata company enrichment")
-    p.add_argument("--skip-paid", action="store_true", help="Skip Apollo, Hunter, and Snov calls (free signals only)")
+    p.add_argument("--skip-free-headcount", action="store_true", help="Skip free public headcount lookups")
+    p.add_argument("--skip-web-discovery", action="store_true", help="Skip free GitHub/public-web contact discovery")
+    p.add_argument("--skip-llm", action="store_true", help="Skip optional grounded Groq extraction fallback")
+    p.add_argument("--llm-max-calls", type=int, default=50, help="Per-run cap for optional Groq fallback calls")
+    paid = p.add_mutually_exclusive_group()
+    paid.add_argument("--skip-paid", action="store_true", default=True, help="Free signals only (default)")
+    paid.add_argument("--use-paid", dest="skip_paid", action="store_false", help="Enable capped provider calls")
     p.add_argument(
         "--only-missing-headcount",
         action="store_true",
@@ -3552,6 +4848,8 @@ def parse_args(argv=None):
     p.add_argument("--csv-out", default="", help="Company cache for live domains, including overrides")
     p.add_argument("--job-csv-out", default="", help="All live openings and evidence, one row per job")
     p.add_argument("--email-csv-out", default="", help="Matched work emails, one row per address")
+    p.add_argument("--priority-csv-out", default="", help="Local-only deduplicated priority outreach CSV")
+    p.add_argument("--priority-gaps-csv-out", default="", help="Local-only uncontacted company/department gaps CSV")
     p.add_argument("--summary-out", default="", help="Write JSON run summary to path")
     p.add_argument("--smoke-test", action="store_true", help="Validate configured API keys without spending credits")
     return p.parse_args(argv)

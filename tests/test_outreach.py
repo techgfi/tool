@@ -161,9 +161,9 @@ class SizeEvidenceTests(unittest.TestCase):
                      "More than 25 employees", "Company size: 20 to 40"):
             with self.subTest(text=text):
                 self.assertIsNone(ce.extract_headcount_from_text(text))
-        self.assertEqual(ce.extract_headcount_from_text("Company size: 10–20"), 15)
+        self.assertIsNone(ce.extract_headcount_from_text("Company size: 10–20"))
         self.assertEqual(ce.extract_headcount_from_text("Company size: 1001"), 1001)
-        self.assertEqual(ce.extract_headcount_from_text("500+ employees worldwide"), 500)
+        self.assertIsNone(ce.extract_headcount_from_text("500+ employees worldwide"))
         site = ce.parse_jsonld_and_meta(
             '<script type="application/ld+json">{"@type": "Organization",'
             '"numberOfEmployees":{"minValue": 11, "maxValue": 50}}</script>')
@@ -267,7 +267,7 @@ class ProviderTests(unittest.TestCase):
         ]
         start = "https://api.snov.io/v2/domain-search/prospects/search-emails/start/"
         session.get.side_effect = [
-            response({"status": "completed", "data": {"size": "1-10"}}),
+            response({"status": "completed", "data": {"employees": 8}}),
             response({"status": "completed", "data": [
                 {"first_name": "Not", "last_name": "Us", "position": "Recruiter",
                  "search_emails_start": start + "bad"},
@@ -459,6 +459,165 @@ class CacheAndCostTests(unittest.TestCase):
         )
 
 
+class LiveEvidenceTests(unittest.TestCase):
+    def test_distinct_engineering_disciplines(self):
+        from contact_matching import department_match, job_department
+        civil = job_department({"title": "Senior Structural Engineer", "department": "Sales"})
+        self.assertTrue(department_match("Head of Civil Engineering", [civil]))
+        self.assertFalse(department_match("Head of Electrical Engineering", [civil]))
+        self.assertFalse(department_match("Head of Software Engineering", [civil]))
+        self.assertTrue(department_match("HSE Manager", [job_department({"title": "EHS Officer"})]))
+
+    def test_full_address_published_separately_stays_in_review(self):
+        from unittest.mock import patch
+        site = {"employee_count": 8, "headcount_source": "jsonld",
+                "people": [{"name": "Alba Ruiz", "title": "Co-Founder", "provider": "jsonld"}],
+                "emails": ["alba.ruiz@northgrid.io", "unrelated@northgrid.io"]}
+        with patch.object(ce, "_fetch_free_signals", return_value=(True, None, site, {}, [])):
+            _, rows, summary = ce.enrich_from_snapshot([listing()], now=NOW)
+        decision = rows[0]["outreach"]
+        self.assertIsNone(decision["primary_email"])
+        self.assertEqual(decision["review_email"], "alba.ruiz@northgrid.io")
+        self.assertEqual(summary["distinct_review_emails"], 1)
+
+    def test_phone_and_sentence_punctuation_do_not_drop_the_manager(self):
+        raw = {
+            ("jobs", 1): "Lisätietoja tehtävästä antaa osastopäällikkö Maija Mäki, p. 050 123 4567, maija.maki@northgrid.io. Jos kiinnostuit, hae.",
+            ("jobs", 2): "Lars Dahl, rekryterande chef\nTel. 010-505 08 78\nlars.dahl@northgrid.io",
+            ("jobs", 3): "People Operations Manager Alice West\n+46 10 505 68 46\nalice.west@northgrid.io",
+        }
+        _, rows, _ = snapshot([listing(i) for i in range(1, 4)], raw)
+        lead, manager, hr = [r["outreach"] for r in rows]
+        self.assertEqual(lead["review_email"], "maija.maki@northgrid.io")
+        self.assertEqual(lead["primary_name"], "Maija Mäki")
+        self.assertIsNone(lead["primary_email"])
+        self.assertEqual(manager["primary_email"], "lars.dahl@northgrid.io")
+        self.assertEqual(hr["match_status"], "missing_contact")
+
+    def test_reuse_published_address_only_for_explicit_supervisor(self):
+        raw = {
+            ("jobs", 1): "For questions: Marta West, Section Manager, marta.west@northgrid.io",
+            ("jobs", 2): "You will report directly to Marta West.",
+        }
+        jobs = [listing(i) for i in range(1, 4)]
+        _, rows, _ = snapshot(jobs, raw)
+        self.assertEqual([r["outreach"]["primary_email"] for r in rows], [None, "marta.west@northgrid.io", None])
+        raw["jobs", 3] = "Recruiter: Marta West, marta.west@northgrid.io"
+        _, rows, _ = snapshot(jobs, raw)
+        self.assertTrue(all(not r["outreach"]["primary_email"] and not r["outreach"]["review_email"] for r in rows))
+
+    def test_bands_route_without_inventing_exact_employee_counts(self):
+        from unittest.mock import patch
+        import zoho_sync as zs
+        import outreach_exports as oe
+        for text, role, display in [
+            ("Company size: 1–10", "founder", "1–10"),
+            ("Company size: 11–50", "unknown", "11–50"),
+            ("We employ 500+ employees", "hiring_manager", "500+"),
+            ("With 18,000 experts worldwide, we build bridges. We are 19,000 colleagues present in 40 countries.",
+             "hiring_manager", "18000–19000"),
+        ]:
+            with self.subTest(text=text), patch.object(ce, "check_mx_details", return_value=(True, None, [])):
+                job = listing(company_description=text)
+                raw = {("jobs", 1): "Hiring Manager: Jay Long, jay@northgrid.io\nFounder: Abby Wong, abby@northgrid.io"}
+                companies, rows, _ = snapshot([job], raw, company=cached(None))
+                company = companies[0]
+                self.assertIsNone(company["employee_count"])
+                self.assertEqual(company["target_role"], role)
+                exported = oe.job_export(job, rows[0], company)
+                prepared = zs._prepare_job_rows([exported], NOW.isoformat())[0]
+                self.assertEqual(prepared["employee_count"], display)
+                self.assertEqual(prepared["queue"], "Needs research" if role == "unknown" else "Check mailbox")
+
+    def test_suspicious_provider_count_requires_corroboration(self):
+        from unittest.mock import patch
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])):
+            companies, rows, _ = snapshot([listing(), listing(2, title="Product Director")],
+                                          company=cached(1))
+        self.assertIsNone(companies[0]["employee_count"])
+        self.assertEqual(rows[0]["outreach"]["match_status"], "missing_headcount")
+
+
+class MultiContactTests(unittest.TestCase):
+    def test_plural_cofounders_on_cache_hit_export_once_per_job_and_email(self):
+        import csv
+        import tempfile
+        from pathlib import Path
+        import zoho_sync as zs
+
+        company = cached(12, primary_title="Founder", primary_name="Lara West",
+                         primary_email="lara@northgrid.io", primary_email_verified="verified")
+        raw = {("jobs", 1): "Co-founders: Lara West, lara@northgrid.io and Alan Wong, alan@northgrid.io",
+               ("jobs", 2): "No recruitment agencies."}
+        with tempfile.TemporaryDirectory() as folder:
+            jobs, emails = Path(folder) / "jobs.csv", Path(folder) / "emails.csv"
+            _, _, stats = snapshot([listing(), listing(2)], raw, company=company,
+                                   job_csv_out=jobs, email_csv_out=emails)
+            with jobs.open() as f:
+                rows = list(csv.DictReader(f))
+            with emails.open() as f:
+                recipients = list(csv.DictReader(f))
+        self.assertEqual(stats["jobs_with_target_email"], 2)
+        self.assertEqual(stats["jobs_needing_research"], 0)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual({r["primary_email"] for r in recipients}, {"lara@northgrid.io", "alan@northgrid.io"})
+        self.assertTrue(all(r["job_count"] == "2" and r["queue"] == "restricted" for r in recipients))
+        prepared = zs._prepare_job_rows(rows, NOW.isoformat())
+        self.assertEqual({r["job_key"] for r in prepared}, {"jobs/1", "jobs/1/2", "jobs/2", "jobs/2/2"})
+
+    def test_title_overrides_broad_department_without_promoting_team_leads(self):
+        company = cached(2000, alt_contacts=[
+            {"title": title, "email": name + "@northgrid.io", "email_status": "verified"}
+            for name, title in [("ana", "Head of Engineering"), ("kai", "Engineering Manager"),
+                                ("max", "Sales Director"), ("sam", "Head of People"),
+                                ("sue", "Technical Recruiter"), ("tim", "Data Engineering Manager")]
+        ])
+        jobs = [listing(i, title=title, department="Engineering & Sales") for i, title in enumerate(
+            ["Backend Developer", "Account Executive", "Data Scientist"])]
+        _, rows, stats = snapshot(jobs, company=company)
+        self.assertEqual(stats["jobs_with_target_email"], 0)
+        for row, department, expected in zip(rows, ["Engineering", "Sales", "Data"],
+                                             [{"ana", "kai"}, {"max"}, {"tim"}]):
+            first = row["outreach"]
+            self.assertEqual(first["department"], department)
+            self.assertEqual({person["review_email"].split("@")[0]
+                              for person in [first, *first["additional_contacts"]]}, expected)
+
+    def test_multiple_managers_stay_on_their_own_job_and_hr_is_blocked(self):
+        raw = {("jobs", 1): "Hiring Manager: Lara West, lara@northgrid.io\n"
+                            "Hiring Manager: Alan Wong, alan@northgrid.io\n"
+                            "Hiring Manager: HR Business Partner Eve Grey, eve@northgrid.io\n"
+                            "Hiring Manager: Jon Page, jon@northgrid.io\n"
+                            "Recruiter: Jon Page, jon@northgrid.io"}
+        _, rows, stats = snapshot([listing(), listing(2)], raw)
+        first = rows[0]["outreach"]
+        self.assertEqual({p["primary_email"] for p in [first, *first["additional_contacts"]]},
+                         {"lara@northgrid.io", "alan@northgrid.io"})
+        self.assertFalse(rows[1]["outreach"]["primary_email"])
+        self.assertEqual(stats["jobs_with_target_email"], 1)
+
+    def test_recheck_legacy_estimate_and_preserve_conflict(self):
+        from unittest.mock import patch
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])):
+            companies, rows, _ = snapshot(
+                [listing(company_description="We employ 18 employees."), listing(2)],
+                {("jobs", 2): "We have 400 employees. Hiring Manager: Alan Wong, alan@northgrid.io"},
+                company=cached(15, headcount_source="site_text"))
+        self.assertEqual(companies[0]["discovery"]["headcount_claims"],
+                         {"company_description": [18], "job_description": [400]})
+        self.assertIsNone(companies[0]["employee_count"])
+        self.assertTrue(all(r["outreach"]["match_status"] == "missing_headcount" for r in rows))
+
+    def test_no_guesses_or_paid_calls_by_default(self):
+        for text in ["Our platform serves 800 employees", "Join a team of 10 engineers",
+                     "Company size: 1–10", "We have 35+ employees", "Team size: 8",
+                     "We have 18 employees in our sales team", "We employ 25 people. We employ 60 people."]:
+            self.assertIsNone(ce.extract_headcount_from_text(text), text)
+        self.assertEqual(ce.extract_headcount_from_text("We have 1,250 employees worldwide."), 1250)
+        self.assertTrue(ce.parse_args([]).skip_paid)
+        self.assertFalse(ce.parse_args(["--use-paid"]).skip_paid)
+
+
 class ExportTests(unittest.TestCase):
     def test_all_jobs_export_even_on_cache_hits_but_one_contact_per_email(self):
         import csv
@@ -573,7 +732,7 @@ class ZohoJobSyncTests(unittest.TestCase):
             },
         ]
         db = MagicMock()
-        db.table.return_value.select.return_value.order.return_value.order.return_value.range.return_value.execute.return_value.data = rows
+        db.table.return_value.select.return_value.order.return_value.order.return_value.order.return_value.range.return_value.execute.return_value.data = rows
 
         client = MagicMock(token_refreshes=1)
         client.list_worksheets.return_value = ["Contacts"]
@@ -1049,7 +1208,7 @@ class ContractAndHardeningTests(unittest.TestCase):
 
         # 4. Empty view refuses mass-close and neutralizes Job Key on normal close.
         db_empty = MagicMock()
-        db_empty.table.return_value.select.return_value.order.return_value.order.return_value.range.return_value.execute.return_value.data = []
+        db_empty.table.return_value.select.return_value.order.return_value.order.return_value.order.return_value.range.return_value.execute.return_value.data = []
         client_empty = MagicMock(token_refreshes=1)
         client_empty.list_worksheets.return_value = ["Contacts", "job outreach"]
         client_empty.fetch_headers.return_value = [label for label, _ in zs.JOB_SHEET_COLUMNS]
@@ -1064,7 +1223,7 @@ class ContractAndHardeningTests(unittest.TestCase):
 
         # Non-empty view closes formula-like Job Key safely.
         db_one = MagicMock()
-        db_one.table.return_value.select.return_value.order.return_value.order.return_value.range.return_value.execute.return_value.data = [
+        db_one.table.return_value.select.return_value.order.return_value.order.return_value.order.return_value.range.return_value.execute.return_value.data = [
             {"source_table": "jobs", "job_id": 2, "domain": DOMAIN, "employee_count": 50,
              "target_role": "hiring_manager", "match_status": "missing_contact"}
         ]

@@ -23,7 +23,7 @@ on:
       skip_paid:
         description: "Skip Apollo, Hunter, and Snov calls (free signals only)"
         type: boolean
-        default: false
+        default: true
       sync_zoho:
         description: "Run Zoho Sheet sync preview on dry_run (always runs live when creds exist)"
         type: boolean
@@ -38,6 +38,18 @@ on:
         default: false
       only_missing_contacts:
         description: "Only process domains missing email and LinkedIn"
+        type: boolean
+        default: false
+      skip_free_headcount:
+        description: "Skip free public headcount registry/Wikipedia lookups"
+        type: boolean
+        default: false
+      skip_web_discovery:
+        description: "Skip free GitHub/public-web contact discovery"
+        type: boolean
+        default: false
+      skip_llm:
+        description: "Skip optional grounded Groq extraction fallback"
         type: boolean
         default: false
       zoho_verify:
@@ -74,10 +86,13 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
-          APOLLO_API_KEY: ${{ secrets.APOLLO_API_KEY }}
-          HUNTER_API_KEY: ${{ secrets.HUNTER_API_KEY }}
-          SNOV_CLIENT_ID: ${{ secrets.SNOV_CLIENT_ID }}
-          SNOV_CLIENT_SECRET: ${{ secrets.SNOV_CLIENT_SECRET }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          API_KEY1: ${{ secrets.API_KEY1 }}
+          API_KEY2: ${{ secrets.API_KEY2 }}
+          APOLLO_API_KEY: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.APOLLO_API_KEY || '' }}
+          HUNTER_API_KEY: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.HUNTER_API_KEY || '' }}
+          SNOV_CLIENT_ID: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.SNOV_CLIENT_ID || '' }}
+          SNOV_CLIENT_SECRET: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.SNOV_CLIENT_SECRET || '' }}
           APOLLO_MONTHLY_LIMIT: ${{ vars.APOLLO_MONTHLY_LIMIT || '75' }}
           HUNTER_MONTHLY_LIMIT: ${{ vars.HUNTER_MONTHLY_LIMIT || '50' }}
           SNOV_MONTHLY_LIMIT: ${{ vars.SNOV_MONTHLY_LIMIT || '50' }}
@@ -87,7 +102,10 @@ jobs:
           REFRESH_DAYS: ${{ inputs.refresh_days || '90' }}
           ONLY_MISSING_HEADCOUNT: ${{ inputs.only_missing_headcount || 'false' }}
           ONLY_MISSING_CONTACTS: ${{ inputs.only_missing_contacts || 'false' }}
-          SKIP_PAID: ${{ inputs.skip_paid || 'false' }}
+          SKIP_FREE_HEADCOUNT: ${{ inputs.skip_free_headcount || 'false' }}
+          SKIP_WEB_DISCOVERY: ${{ inputs.skip_web_discovery || 'false' }}
+          SKIP_LLM: ${{ inputs.skip_llm || 'false' }}
+          SKIP_PAID: ${{ inputs.skip_paid }}
           SMOKE_TEST: ${{ inputs.smoke_test || 'false' }}
         run: |
           mkdir -p artifacts
@@ -114,8 +132,19 @@ jobs:
             if [ "$ONLY_MISSING_CONTACTS" = "true" ]; then
               args+=(--only-missing-contacts)
             fi
+            if [ "$SKIP_FREE_HEADCOUNT" = "true" ]; then
+              args+=(--skip-free-headcount)
+            fi
+            if [ "$SKIP_WEB_DISCOVERY" = "true" ]; then
+              args+=(--skip-web-discovery)
+            fi
+            if [ "$SKIP_LLM" = "true" ]; then
+              args+=(--skip-llm)
+            fi
             if [ "$SKIP_PAID" = "true" ]; then
               args+=(--skip-paid)
+            elif [ "$SKIP_PAID" = "false" ]; then
+              args+=(--use-paid)
             fi
             python contact_enrichment.py "${args[@]}"
           fi
@@ -226,6 +255,8 @@ jobs:
                       f"| Jobs with target email | {md_cell(data.get('jobs_with_target_email', 0))} |",
                       f"| Distinct target emails | {md_cell(data.get('distinct_target_emails', 0))} |",
                       f"| Verified unrestricted emails | {md_cell(data.get('verified_unrestricted_emails', 0))} |",
+                      f"| Jobs with multiple contacts | {md_cell(data.get('jobs_with_multiple_contacts', 0))} |",
+                      f"| Distinct review emails | {md_cell(data.get('distinct_review_emails', 0))} |",
                       f"| Review leads | {md_cell(data.get('review_leads', 0))} |",
                       f"| Restricted jobs / emails | {md_cell(data.get('restricted_jobs', 0))} / {md_cell(data.get('restricted_emails', 0))} |",
                       f"| Jobs needing research | {md_cell(data.get('jobs_needing_research', 0))} |",
@@ -233,10 +264,21 @@ jobs:
                       f"| JD contacts found | {md_cell(data.get('jd_contacts_found', 0))} |",
                       f"| JD direct emails | {md_cell(data.get('jd_direct_emails', 0))} |",
                       f"| Wikidata hits | {md_cell(data.get('wikidata_hits', 0))} |",
+                      f"| SPA detected / structured payload hits | {md_cell(data.get('spa_detected', 0))} / {md_cell(data.get('spa_cms_hits', 0))} |",
+                      f"| Free headcount / public-web hits | {md_cell(data.get('free_headcount_hits', 0))} / {md_cell(data.get('web_discovery_hits', 0))} |",
+                      f"| Optional LLM calls | {md_cell(data.get('llm_extract_calls', 0))} |",
                       f"| Hunter checks (cached) | {md_cell(data.get('hunter_verifications', 0))} |",
                       f"| Missing descriptions | {md_cell(data.get('missing_descriptions', 0))} |",
                       f"| Upsert errors (company / job) | {md_cell(data.get('company_write_failures', 0))} / {md_cell(data.get('job_batch_failures', 0))} |",
                   ]
+                  priority = data.get("priority")
+                  if isinstance(priority, dict) and priority:
+                      gs = priority.get("gap_summary") if isinstance(priority.get("gap_summary"), dict) else {}
+                      lines.append(
+                          f"| Priority queue | actionable: {md_cell(priority.get('actionable_count', 0))}, "
+                          f"gaps: {md_cell(gs.get('total_gaps', 0))}, "
+                          f"conflicts: {md_cell(gs.get('headcount_conflict', 0))} |"
+                      )
                   for label, key in (
                       ("Matched by role", "matched_by_role"),
                       ("Job statuses", "job_statuses"),
