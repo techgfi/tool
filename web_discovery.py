@@ -1978,6 +1978,8 @@ def discover_web_search(
         company_name, norm_domain, target_role=target_role,
         departments=departments, reporting_titles=reporting_titles, max_queries=max_q,
     )
+    if apis and target_role == "unknown" and max_q >= 3:
+        queries = [*queries[:2], f'site:{norm_domain} ("we employ" OR "employees" OR "team members")']
     if apis and len(queries) >= 2:
         dept = next((_clean_department_phrase(d) for d in departments if d and d not in {"HR", "Recruiting"}), "")
         title = "founder" if target_role == "founder" else (dept or "hiring manager")
@@ -2011,7 +2013,7 @@ def discover_web_search(
     source_urls: set[str] = set()
     company_linkedin: str | None = None
     last_status = "no_results"
-    brand_tokens = _company_tokens(company_name, norm_domain)
+    _company_tokens(company_name, norm_domain)
 
     for idx, query in enumerate(queries):
         if deadline is not None and time.monotonic() >= deadline:
@@ -2392,6 +2394,10 @@ def discover_press_release_hints(
                 source_urls.append(final_url)
                 last_status = "ok"
             continue
+        if (_is_same_or_subdomain(_host_without_www(urlparse(final_url).hostname or ""), norm_domain)
+                and re.search(r"/(?:about|company|who-we-are|team)", urlparse(final_url).path, re.I)):
+            text = BeautifulSoup(body, "html.parser").get_text(" ", strip=True)
+            out.setdefault("company_pages", []).append((final_url, text[:16000]))
         parsed = extract_press_release_contacts(
             body, final_url, company_name=company_name, domain=norm_domain, departments=departments
         )
@@ -2537,6 +2543,7 @@ def discover_web_contacts(
             statuses["github"] = "skipped"
 
         search_urls_for_press: list[str] = []
+        company_pages = []
         if enable_search and max_queries > 0:
             ws = discover_web_search(
                 norm_domain,
@@ -2591,6 +2598,7 @@ def discover_web_contacts(
                 deadline=deadline,
                 state=run_state, env=env,
             )
+            company_pages = pr.get("company_pages") or []
             statuses.update(pr.get("render_statuses", {}))
             statuses["press"] = pr["status"]
             all_people.extend(pr["people"])
@@ -2635,6 +2643,7 @@ def discover_web_contacts(
     clean_email_sources = {em: url for em, url in email_sources.items() if em in clean_emails and url}
 
     return {
+        **({"company_pages": company_pages} if company_pages else {}),
         "people": clean_people,
         "excluded_people": _dedupe_people(excluded_deduped),
         "emails": clean_emails,

@@ -68,7 +68,7 @@ from contact_matching import (
 from enrichment_usage import Usage
 from getprospect import GetProspect, backfill
 from free_headcount import lookup_free_headcount
-from llm_extract import build_extractor, extract_with_llm
+from llm_extract import PROMPT_VERSION, build_extractor, extract_with_llm
 from outreach_exports import CSV_FIELDS as CSV_FIELDS
 from outreach_exports import EMAIL_FIELDS, JOB_FIELDS, annotate_queue, job_export, recipient_rows, write_csv
 from outreach_priority import (
@@ -3739,6 +3739,13 @@ def _fetch_free_signals(
                         state=local_state,
                         cache=local_cache,
                     )
+                    if prov_role == "unknown":
+                        for url, page in web_res.pop("company_pages", []):
+                            for count in _headcounts(page):
+                                site_info["text_counts"] = [*(site_info.get("text_counts") or []), count]
+                                _record_headcount_evidence(site_info.setdefault("headcount_evidence", {}),
+                                                           "site_text", count=count, url=url)
+                            site_info["size_bands"] = [*(site_info.get("size_bands") or []), *_size_bands(page)]
                     site_info["web_discovery"] = web_res
                 except Exception as exc:
                     errors.append(f"web:{type(exc).__name__}")
@@ -4311,7 +4318,7 @@ def _enrich_finalize(ctx, apollo, hunter, snov):
     reported_bands = ctx["reported_bands"]
     bounds = dict(ctx["bounds"])
     size_bucket, target_role, is_fuzzy = ctx["size_bucket"], ctx["target_role"], ctx["is_fuzzy"]
-    all_depts = ctx["all_depts"]
+    ctx["all_depts"]
     departments = ctx["departments"]
     manager_names = ctx["manager_names"]
     reporting_titles = ctx["reporting_titles"]
@@ -4717,6 +4724,7 @@ def _run_enrichment_core(
     db=None,
     getprospect=None,
     rediscover=False,
+    llm_only=False,
     usage=None,
     tracker=None,
     apollo=None,
@@ -4770,6 +4778,18 @@ def _run_enrichment_core(
     # Step 1: JD-first free extraction for all live jobs. Defer LLM calls until
     # after Step 2 so llm_site on missing-headcount domains is never starved.
     jd_rows = []
+    cached_jds = []
+    llm_cache = defaultdict(dict)
+    llm_changed = set()
+    def signature(kind, dom, raw, title="", url=""):
+        text = json.dumps([PROMPT_VERSION, kind, dom, raw, title, url], ensure_ascii=False)
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def remember(dom, key, result):
+        if isinstance(result, dict) and result.get("status") in ("ok", "cached"):
+            llm_cache[dom][key] = result
+            llm_changed.add(dom)
+
     ambiguous_jd_items = []
     contactless_jd_items = []
     for j in jobs:
@@ -4796,7 +4816,12 @@ def _run_enrichment_core(
         }
         jd_rows.append(jd_row)
 
-        if active_llm is not None and dom and raw_text:
+        fingerprint = signature("jd", dom, raw, j.get("title"), j.get("job_url"))
+        prior_llm = ((existing_map.get(dom) or {}).get("discovery") or {}).get("llm_cache") or {}
+        if dom and raw_text and not jd_row["restricted"] and fingerprint in prior_llm:
+            llm_cache[dom][fingerprint] = prior_llm[fingerprint]
+            cached_jds.append((dom, j, jd_row, prior_llm[fingerprint]))
+        elif active_llm is not None and dom and raw_text and not jd_row["restricted"]:
             cands = jd_row.get("candidates") or ()
             amb_em = next(
                 (
@@ -4861,7 +4886,7 @@ def _run_enrichment_core(
             -len(pair[1]["openings"]), pair[0]))
         for _, info in todo:
             info["rediscover"] = True
-    if getprospect:
+    if getprospect or llm_only:
         todo = []  # Dedicated backfill uses the existing live company cache.
     skipped_fresh = len(groups) - len(todo)
     if limit and limit > 0:
@@ -4948,8 +4973,10 @@ def _run_enrichment_core(
     ready_todo = [(dom, info) for dom, info in todo if dom in free_results]
     llm_site_cache = {}
     llm_jd_touched = set()
-    if active_llm is not None:
+    if active_llm is not None or cached_jds:
         def _llm_budget_left():
+            if active_llm is None:
+                return False
             b = getattr(active_llm, "budget", None)
             return b.can_call() if (b is not None and hasattr(b, "can_call")) else True
 
@@ -5022,6 +5049,9 @@ def _run_enrichment_core(
             if changed:
                 llm_jd_touched.add(dom)
 
+        for cached in cached_jds:
+            _merge_llm_jd(*cached)
+
         ready_by_vol = sorted(ready_todo, key=lambda pair: (-pair[1]["jobs_30d"], pair[0]))
         llm_site_done = set()
 
@@ -5035,6 +5065,11 @@ def _run_enrichment_core(
             if not sample:
                 return
             llm_site_done.add(dom)
+            key = signature("site", dom, sample, url=info.get("company_website"))
+            prior = (info["existing"].get("discovery") or {}).get("llm_cache") or {}
+            if key in prior:
+                llm_site_cache[dom] = llm_cache[dom][key] = prior[key]
+                return
             try:
                 res = extract_with_llm(
                     sample, kind="site", domain=dom,
@@ -5045,6 +5080,7 @@ def _run_enrichment_core(
             except Exception:
                 res = None
             if isinstance(res, dict):
+                remember(dom, key, res)
                 llm_site_cache[dom] = res
 
         # (a) llm_site for unresolved headcount domains first.
@@ -5076,6 +5112,7 @@ def _run_enrichment_core(
                 )
             except Exception:
                 res = None
+            remember(dom, signature("jd", dom, raw, j.get("title"), j.get("job_url")), res)
             _merge_llm_jd(dom, j, jd_row, res)
 
         # (c) llm_site for remaining missing-contact domains.
@@ -5112,6 +5149,7 @@ def _run_enrichment_core(
                         )
                     except Exception:
                         res = None
+                    remember(dom, signature("jd", dom, raw, j.get("title"), j.get("job_url")), res)
                     _merge_llm_jd(dom, j, jd_row, res)
                 if round_idx + 1 < len(items):
                     next_order.append(dom)
@@ -5185,8 +5223,11 @@ def _run_enrichment_core(
         if timed_out and not budget_stopped:
             budget_stopped = True
             deferred_domains = len(todo) - len(results) - len(failed_domains)
-            print(f"::warning::Soft runtime budget reached; flushing remaining verified checks")
+            print("::warning::Soft runtime budget reached; flushing remaining verified checks")
         row = _enrich_finalize(ctx, None, None, None) if timed_out else _enrich_finalize(ctx, apollo, hunter, snov)
+        previous_cache = (info["existing"].get("discovery") or {}).get("llm_cache") or {}
+        if previous_cache or llm_cache.get(dom):
+            row["discovery"]["llm_cache"] = {**previous_cache, **llm_cache[dom]}
         if rediscover:
             row["discovery"]["rediscovered_at"] = now.isoformat()
         if not dry_run and db is not None:
@@ -5208,6 +5249,17 @@ def _run_enrichment_core(
             companies[dom] = row
             results.append(row)
 
+    if db is not None and not dry_run:
+        for dom in llm_changed - {r["domain"] for r in results} - failed_domains - invalidated:
+            old = companies.get(dom)
+            if not old or old.get("manual_override"):
+                continue
+            disc = dict(old.get("discovery") or {})
+            disc["llm_cache"] = {**(disc.get("llm_cache") or {}), **llm_cache[dom]}
+            try:
+                companies[dom] = _save_company(db, {"domain": dom, "discovery": disc, "updated_at": now.isoformat()}, old)
+            except Exception:
+                failed_domains.add(dom)
     changed = set()
     if getprospect and db is not None and not dry_run:
         changed = backfill(
@@ -5233,6 +5285,8 @@ def _run_enrichment_core(
         jd.pop("restricted", None)
         jd.pop("manager_names", None)
         jd.pop("reporting_titles", None)
+        if llm_only and jd["domain"] not in llm_changed:
+            continue
         if getprospect and jd["domain"] not in changed:
             continue
         if key not in saved_job_keys and jd["domain"] not in failed_domains and jd["domain"] not in invalidated:
@@ -5416,6 +5470,7 @@ def _run_enrichment_core(
             1 for r in results
             if any(v == "ok" for v in ((r.get("discovery") or {}).get("web_discovery_statuses") or {}).values())
         ),
+        "reused_jds": len(cached_jds),
         "llm_extract_calls": (
             getattr(getattr(active_llm, "budget", None), "calls_made", 0)
             if active_llm is not None else 0
@@ -5568,6 +5623,8 @@ def run_pipeline(args, db=None):
                 "Outreach database preflight failed. Verify service-role access and sql/contact_enrichment.sql."
             ) from None
 
+    if sum(bool(getattr(args, flag, False)) for flag in ("getprospect_backfill", "rediscover", "llm_only")) > 1:
+        raise ValueError("Choose one of backfill, rediscovery or LLM-only")
     usage = None if args.dry_run else Usage(db)
     getprospect = None
     if getattr(args, "getprospect_backfill", False):
@@ -5576,7 +5633,7 @@ def run_pipeline(args, db=None):
         key = os.getenv("GETPROSPECT_API_KEY", "").strip()
         if not key:
             raise ValueError("GetProspect backfill requires GETPROSPECT_API_KEY")
-        getprospect = GetProspect(key, usage=usage)
+        getprospect = GetProspect(key, usage=usage, env=os.environ)
 
     now = datetime.now(timezone.utc)
     jobs = load_live_jobs(db, days=args.days, today=now.date())
@@ -5584,7 +5641,7 @@ def run_pipeline(args, db=None):
     raw_descs = load_raw_descriptions(db, jobs)
 
     tracker = apollo = hunter = snov = None
-    if not getprospect and not args.dry_run and getattr(args, "skip_paid", True) is False:
+    if not getprospect and not getattr(args, "llm_only", False) and not args.dry_run and getattr(args, "skip_paid", True) is False:
         tracker = CreditTracker(db=db, dry_run=False)
         tracker.load()
         apollo = ApolloProvider(
@@ -5619,6 +5676,7 @@ def run_pipeline(args, db=None):
         getprospect=getprospect,
         usage=usage,
         rediscover=getattr(args, "rediscover", False),
+        llm_only=getattr(args, "llm_only", False),
         runtime_budget_sec=30 * 60,
         db=db,
         tracker=tracker,
@@ -5637,6 +5695,7 @@ def parse_args(argv=None):
     p.add_argument("--days", type=int, default=0, help="Lookback window in days (0 = all live jobs)")
     p.add_argument("--refresh-days", type=int, default=DEFAULT_REFRESH_DAYS)
     p.add_argument("--limit", type=int, default=0, help="Max domains to process (0 = no cap)")
+    p.add_argument("--llm-only", action="store_true", help="Resume grounded JD extraction from the live cache")
     p.add_argument("--rediscover", action="store_true", help="Refresh domains without a primary provider")
     p.add_argument("--getprospect-backfill", action="store_true", help="Use GetProspect on the full live backlog")
     p.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS, help="Parallel free-check workers (1-12)")

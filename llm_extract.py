@@ -15,6 +15,9 @@ import re
 import threading
 import time
 import unicodedata
+from types import SimpleNamespace
+
+import requests
 from collections import defaultdict
 from typing import Any, Mapping, MutableMapping
 
@@ -1268,6 +1271,27 @@ def verify_extraction(
     return result
 
 
+class _GoogleClient:
+    """Google's OpenAI-compatible endpoint, isolated from Groq credentials."""
+
+    def __init__(self, key, timeout):
+        self.key = key
+        self.timeout = timeout
+        self.chat = SimpleNamespace(completions=self)
+
+    def create(self, **kwargs):
+        r = requests.post(
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            json=kwargs, headers={"Authorization": "Bearer " + self.key},
+            allow_redirects=False, timeout=self.timeout,
+        )
+        if r.status_code != 200:
+            error = requests.HTTPError(response=r)
+            error.status_code = r.status_code
+            raise error
+        return json.loads(r.text, object_hook=lambda fields: SimpleNamespace(**fields))
+
+
 class _RequestPacer:
     """Space request starts across models and shared extractor views."""
 
@@ -1276,12 +1300,12 @@ class _RequestPacer:
         self.next_start = 0.0
         self.lock = threading.Lock()
 
-    def wait(self):
+    def wait(self, estimated_tokens=0):
         with self.lock:
             delay = self.next_start - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
-            self.next_start = time.monotonic() + self.interval
+            self.next_start = time.monotonic() + max(self.interval, 60 * estimated_tokens / 8000)
 
 
 def _resolve_models(models: Any, env: Mapping[str, str]) -> tuple[str, ...]:
@@ -1368,6 +1392,8 @@ class GroqExtractor:
             with self._lock:
                 snapshot = list(self.clients)
             for client in snapshot:
+                if isinstance(client, _GoogleClient) != model.startswith("gemini-"):
+                    continue
                 pair = (id(client), model)
                 with self._lock:
                     if client not in self.clients:
@@ -1395,7 +1421,9 @@ class GroqExtractor:
                     elif model.startswith("openai/gpt-oss-"):
                         kwargs["reasoning_effort"] = "low"
                     if self._pacer:
-                        self._pacer.wait()
+                        # Approximate input tokens by UTF-8 size and reserve the output cap.
+                        estimate = len((_SYSTEM_PROMPT + prompt).encode()) // 3 + self.max_tokens
+                        self._pacer.wait(estimate)
                     response = client.chat.completions.create(**kwargs)
                     choices = getattr(response, "choices", None) or ()
                     if not choices:
@@ -1577,6 +1605,12 @@ def build_extractor(
             from groq import Groq
 
             resolved_clients = [Groq(api_key=key, timeout=timeout, max_retries=0)]
+            pacer = _RequestPacer(interval=7.0)
+        google_key = (effective_env.get("GEMINI_API_KEY") or "").strip()
+        if google_key:
+            resolved_clients.append(_GoogleClient(google_key, timeout))
+            model = effective_env.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+            resolved_models = tuple(resolved_models) + (model,)
             pacer = _RequestPacer(interval=7.0)
 
     return GroqExtractor(

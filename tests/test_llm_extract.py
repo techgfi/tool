@@ -85,7 +85,8 @@ class DisabledAndEnvTests(unittest.TestCase):
         sleep.assert_not_called()
         ext._complete("second")
         ext._complete("over budget")
-        sleep.assert_called_once_with(7.0)
+        sleep.assert_called_once()
+        self.assertGreaterEqual(sleep.call_args.args[0], 7.0)
 
     @patch("groq.Groq")
     def test_only_uses_api_key1(self, mock_groq):

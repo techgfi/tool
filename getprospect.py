@@ -13,7 +13,10 @@ from outreach_exports import annotate_queue, job_export
 
 
 class GetProspect:
-    def __init__(self, key, session=requests, usage=None):
+    def __init__(self, key, session=requests, usage=None, env=None):
+        self.env = env or {}
+        self.stopped = set()
+        self.source = "getprospect"
         self.usage = usage
         self.key = key.strip()
         self.session = session
@@ -22,6 +25,80 @@ class GetProspect:
         self.stats = Counter()
 
     def lookup(self, action, payload, deadline):
+        self.source = "getprospect"
+        result = self._primary(action, payload, deadline)
+        if not self.usage or (result and result[1] in ("valid", "invalid")):
+            return result
+        if action == "verify" and result and result[1] != "accept_all":
+            return result
+        for provider in (("enrow", "datagma", "minelead") if action == "find" else ("enrow",)):
+            key = self.env.get(provider.upper() + "_API_KEY")
+            if not key or provider in self.stopped or (deadline and time.monotonic() + 120 >= deadline):
+                continue
+            if not self.usage.reserve(provider, 4 if provider == "enrow" and action == "find" else 1):
+                self.stopped.add(provider)
+                continue
+            self.stats[provider + "_" + action + "_attempts"] += 1
+            try:
+                if provider == "enrow":
+                    found = self._enrow(action, payload, key)
+                else:
+                    email = self._candidate(provider, payload, key)
+                    if not email or not work_email(email, payload["domain"]) or email.partition("@")[2] != payload["domain"]:
+                        continue
+                    # Candidate quality fields differ. Always require a separate verdict.
+                    found = self._primary("verify", {"email": email}, deadline)
+                if found and (found[1] == "valid" or action == "verify" and found[1] == "invalid"):
+                    self.source = provider
+                    return found
+            except (requests.RequestException, ValueError, KeyError, AttributeError, TypeError, IndexError):
+                self.stopped.add(provider)
+                self.stats[provider + "_failed"] += 1
+                return None
+        return result
+
+    @staticmethod
+    def _json(response):
+        if response.status_code not in (200, 201, 202):
+            raise ValueError("provider unavailable")
+        return response.json()
+
+    def _candidate(self, provider, payload, key):
+        name, domain = payload["full_name"], payload["domain"]
+        if provider == "datagma":
+            url = "https://gateway.datagma.net/api/ingress/v6/findEmail"
+            params = {"apiId": key, "company": domain, "fullName": name,
+                      "findEmailV2Step": 3, "findEmailV2Country": "General"}
+        else:
+            url = "https://api.minelead.io/v1/find/"
+            first, last = name.split(maxsplit=1)
+            params = {"key": key, "domain": domain, "firstname": first, "lastname": last}
+        body = self._json(self.session.get(url, params=params, timeout=30, allow_redirects=False))
+        data = body.get("data") or body
+        return _clean_email(data.get("email") or data.get("professionalEmail"))
+
+    def _enrow(self, action, payload, key):
+        url = f"https://api.enrow.io/email/{action}/single"
+        data = payload if action == "verify" else {
+            "fullname": payload["full_name"], "company_domain": payload["domain"]}
+        opts = {"headers": {"x-api-key": key}, "timeout": 10, "allow_redirects": False}
+        body = self._json(self.session.post(url, json=data, **opts))
+        search_id = body.get("id") or body.get("search_id")
+        for delay in (1, 2, 4, 8, 0):
+            row = body.get("result") or body.get("data") or body
+            verdict = row.get("qualification")
+            email = _clean_email(row.get("email"))
+            if email and verdict in ("valid", "invalid"):
+                if action == "find" or email == payload["email"]:
+                    return email, verdict
+                return None
+            if not search_id or not delay:
+                break
+            time.sleep(delay)
+            body = self._json(self.session.get(url, params={"id": search_id}, **opts))
+        return None
+
+    def _primary(self, action, payload, deadline):
         if not self.key or not self.remaining[action]:
             return None
         delay = max(0, self.next_find - time.monotonic()) if action == "find" else 0
@@ -106,7 +183,7 @@ def backfill(client, groups, companies, excluded, save, deadline):
 
     def process(domain, action, payload, person=None):
         company = companies.get(domain) or {}
-        if domain in excluded or company.get("manual_override") or company.get("headcount_source") == "conflict":
+        if client.stats.get("save_failed") or domain in excluded or company.get("manual_override") or company.get("headcount_source") == "conflict":
             return
         discovery = dict(company.get("discovery") or {})
         checks = dict(discovery.get("checks") or {})
@@ -136,9 +213,9 @@ def backfill(client, groups, companies, excluded, save, deadline):
                 if status != "valid" or email.partition("@")[2] != domain:
                     return
                 patch["alt_contacts"] = [*(company.get("alt_contacts") or []), {
-                    **person, "email": email, "email_status": "verified", "provider": "getprospect",
+                    **person, "email": email, "email_status": "verified", "provider": client.source,
                 }]
-            checks[email] = status
+            checks[email] = "verified" if status == "valid" else status
             discovery["checks"] = checks
             discovery["getprospect_checks"] = sorted(set(discovery.get("getprospect_checks") or []) | {email})
             if company.get("primary_email") == email:
@@ -153,6 +230,8 @@ def backfill(client, groups, companies, excluded, save, deadline):
         changed.add(domain)
         if saved.get("discovery") == discovery:
             client.stats[action + "_" + status] += 1
+            if status == "valid":
+                client.stats[client.source + "_valid"] += 1
         else:
             client.stats["concurrent_update"] += 1
             excluded.add(domain)

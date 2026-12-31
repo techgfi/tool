@@ -20,6 +20,11 @@ on:
         description: "Validate configured API keys only (no enrichment or writes)"
         type: boolean
         default: false
+      stage:
+        description: "Run normal enrichment, resume grounded job extraction or refresh Zoho only"
+        type: choice
+        options: [normal, llm, zoho]
+        default: normal
       rediscover:
         description: "Refresh domains with no primary provider, largest uncovered lists first"
         type: boolean
@@ -94,11 +99,12 @@ jobs:
         run: python -m pip install -r requirements-enrichment.txt
 
       - name: Run contact enrichment
-        if: inputs.zoho_verify != true
+        if: inputs.zoho_verify != true && inputs.stage != 'zoho'
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
           TINYFISH_API_KEY: ${{ secrets.TINYFISH_API_KEY }}
+          STAGE: ${{ inputs.stage }}
           REDISCOVER: ${{ inputs.rediscover || 'false' }}
           EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
           BRIGHT_DATA_API_KEY: ${{ secrets.BRIGHT_DATA_API_KEY }}
@@ -109,6 +115,9 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           API_KEY1: ${{ secrets.API_KEY1 }}
           GETPROSPECT_API_KEY: ${{ (inputs.smoke_test || (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run)) && secrets.GETPROSPECT_API_KEY || '' }}
+          ENROW_API_KEY: ${{ (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run) && secrets.ENROW_API_KEY || '' }}
+          DATAGMA_API_KEY: ${{ (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run) && secrets.DATAGMA_API_KEY || '' }}
+          MINELEAD_API_KEY: ${{ (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run) && secrets.MINELEAD_API_KEY || '' }}
           GETPROSPECT_BACKFILL: ${{ inputs.getprospect_backfill || 'false' }}
           APOLLO_API_KEY: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.APOLLO_API_KEY || '' }}
           HUNTER_API_KEY: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.HUNTER_API_KEY || '' }}
@@ -172,6 +181,9 @@ jobs:
             elif [ "$SKIP_PAID" = "false" ]; then
               args+=(--use-paid)
             fi
+            if [ "$STAGE" = "llm" ]; then
+              args+=(--llm-only)
+            fi
             if [ "$REDISCOVER" = "true" ]; then
               args+=(--rediscover)
             fi
@@ -186,6 +198,8 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
+          STAGE: ${{ inputs.stage }}
+          ZOHO_OUTREACH_VIEWS: "true"
           ZOHO_CLIENT_ID: ${{ secrets.ZOHO_CLIENT_ID }}
           ZOHO_CLIENT_SECRET: ${{ secrets.ZOHO_CLIENT_SECRET }}
           ZOHO_REFRESH_TOKEN: ${{ secrets.ZOHO_REFRESH_TOKEN }}
@@ -203,7 +217,7 @@ jobs:
             python zoho_sync.py --mode jobs --verify --summary-out artifacts/zoho_summary.json
             exit 0
           fi
-          if [ ! -f artifacts/summary.json ]; then
+          if [ "$STAGE" != "zoho" ] && [ ! -f artifacts/summary.json ]; then
             echo "No artifacts/summary.json produced; skipping Zoho Sheet sync."
             exit 0
           fi
@@ -428,6 +442,8 @@ jobs:
                           f"| Priority tab | {md_cell(z.get('priority_worksheet_name', ''))} |",
                           f"| Priority add / update / unchanged / synced | {md_cell(z.get('priority_rows_added', 0))} / {md_cell(z.get('priority_rows_updated', 0))} / {md_cell(z.get('priority_rows_unchanged', 0))} / {md_cell(z.get('priority_rows_synced', 0))} |",
                       ]
+                      for metric, value in (z.get("outreach") or {}).items():
+                          lines.append(f"| {md_cell(metric)} | {md_cell(value)} |")
                       if z.get("priority_error"):
                           lines.append(f"| Priority tab error | {md_cell(z.get('priority_error'))} |")
 
