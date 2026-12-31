@@ -164,8 +164,9 @@ def extract_company_data(row):
 
 
 def classify_job_department(row):
-    if security_role(row.get("title")):
-        return "IT & Systems", "keyword", "title", None
+    if security_role(row.get("title"), row.get("department")):
+        source = "title" if security_role(row.get("title")) else "department"
+        return "IT & Systems", "keyword", source, None
     dept = _clean_val(row.get("department"))
     if dept is not None and str(dept).strip().lower() not in GENERIC_DEPARTMENTS:
         category, method, score = classify_department(dept)

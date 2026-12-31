@@ -122,11 +122,13 @@ def _discover_via_cxs(
     discovered = []
     offset = 0
     total_seen = 0
+    truncated = False
     for page_idx in range(MAX_PAGES):
         data = _cxs_request("POST", list_url, {"limit": CXS_LIMIT, "offset": offset, "searchText": SEARCH_KEYWORD})
         if data is None or not isinstance(data.get("jobPostings"), list):
             if offset == 0:
                 return "unavailable", []
+            truncated = True
             print(f"::warning::[Workday CXS] Truncated for {target['company']} at offset {offset}")
             break
         postings = data["jobPostings"]
@@ -164,7 +166,10 @@ def _discover_via_cxs(
         if isinstance(total, int) and offset >= total:
             break
         if page_idx == MAX_PAGES - 1 and (not isinstance(total, int) or offset < total):
+            truncated = True
             print(f"::warning::[Workday CXS] Reached MAX_PAGES ({MAX_PAGES}) for {target['company']} at offset {offset}/{total}")
+    if truncated:
+        return "partial", discovered
     return ("ok" if total_seen else "empty"), discovered
 
 
@@ -403,11 +408,11 @@ def run():
             pw_targets.append((target, started_at))
         else:
             finished_at = datetime.now(timezone.utc).isoformat()
-            counts[status] += 1
+            counts["failed" if status == "partial" else status] += 1
             counts["cxs"] += 1
             observations[target["company_sustain_id"]] = {
                 "url": target["url"],
-                "status": "success" if status == "ok" else "empty",
+                "status": "success" if status == "ok" else ("empty" if status == "empty" else "failed"),
                 "started_at": started_at,
                 "finished_at": finished_at,
             }

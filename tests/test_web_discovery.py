@@ -478,7 +478,40 @@ class QueryAndSearchTests(unittest.TestCase):
 
             for _ in range(2):
                 self._search_apis(fetch, max_queries=2, state={"search_budget": budget})
-            self.assertEqual(calls, ["https://api.search.tinyfish.ai/"] + ["https://api.tavily.com/search"] * 3)
+            self.assertEqual(calls, ["https://api.search.tinyfish.ai/"] + ["https://api.tavily.com/search"] * 4)
+
+    def test_search_api_failures_return_none_and_fall_back_without_advancing_queries_run(self):
+        for code in (429, 401, 500):
+            calls = []
+            budget = wd.SearchBudget()
+
+            def fetch_fallback(url, _code=code, **kwargs):
+                calls.append(url)
+                if "tinyfish" in url:
+                    return _resp(_code, "error")
+                return _resp(200, json.dumps({"results": [
+                    {"url": "https://assystem.com/team", "title": "Assystem",
+                     "content": "Claire Martin, Director of Electrical Engineering. claire.martin@assystem.com"}
+                ]}))
+
+            res = self._search_apis(fetch_fallback, max_queries=1, state={"search_budget": budget})
+            self.assertEqual(calls, ["https://api.search.tinyfish.ai/", "https://api.tavily.com/search"])
+            self.assertEqual(res["emails"], ["claire.martin@assystem.com"])
+            self.assertEqual(res["api_statuses"]["tavily"], "ok")
+            self.assertEqual(len(res["queries_run"]), 1)
+
+            # When every provider (API + legacy DDG) fails, queries_run must stay empty.
+            def fetch_all_fail(url, _code=code, **kwargs):
+                return _resp(_code, "error")
+
+            all_failed = self._search_apis(fetch_all_fail, max_queries=1, state={"search_budget": wd.SearchBudget()})
+            self.assertEqual(all_failed["queries_run"], [])
+            status, parsed = wd.SearchBudget().search(
+                "tinysearch", "tiny", "test", deadline=None, sleep_fn=None,
+                fetch_fn=fetch_all_fail, is_safe_url=lambda _u: True,
+            )
+            self.assertNotEqual(status, "ok")
+            self.assertIsNone(parsed)
 
     def test_brave_used_only_when_key_present(self):
         calls = []
@@ -773,6 +806,59 @@ class PressReleaseSitemapAndContractTests(unittest.TestCase):
             p["provider"] not in {"jd_consensus", "jd_direct", "jd_founder"}
             for p in out["people"]
         ))
+
+    def test_company_pages_excludes_team_and_captures_rendered_about_markdown(self):
+        def fetch(url, **kwargs):
+            if url == "https://northgrid.io/team":
+                return _resp(200, "<html><body><p>Previously at a team of 500 employees.</p></body></html>",
+                             headers={"content-type": "text/html"}, url=url)
+            if url == "https://northgrid.io/about/careers":
+                return _resp(200, "<html><body><p>We have 999 employees.</p></body></html>",
+                             headers={"content-type": "text/html"}, url=url)
+            if url == "https://northgrid.io/about":
+                return _resp(200, "<html><body><div>Loading</div></body></html>",
+                             headers={"content-type": "text/html"}, url=url)
+            if url == "https://northgrid.io/about-us/":
+                return _resp(200, "<html><body><div></div></body></html>",
+                             headers={"content-type": "text/html"}, url=url)
+            if "tinyfish" in url:
+                target = kwargs["json"]["urls"][0]
+                return _resp(200, json.dumps({"results": [
+                    {"url": target, "text": "We employ 24 employees building microgrids."}
+                ]}), headers={"content-type": "application/json"}, url=url)
+            if "firecrawl" in url:
+                target = kwargs["json"]["url"]
+                return _resp(200, json.dumps({"data": {
+                    "metadata": {"url": target}, "markdown": "We are 31 employees worldwide."
+                }}), headers={"content-type": "application/json"}, url=url)
+            return _resp(404, "", url=url)
+
+        pr = wd.discover_press_release_hints(
+            [
+                "https://northgrid.io/team",
+                "https://northgrid.io/about/careers",
+                "https://northgrid.io/about",
+                "https://northgrid.io/about-us/",
+            ],
+            company_name="Northgrid", domain="northgrid.io",
+            fetch_fn=fetch, is_safe_url=lambda _u: True,
+            state={"search_budget": wd.SearchBudget()},
+            env={"TINYFISH_API_KEY": "t"}, max_pages=4,
+        )
+        pages = pr.get("company_pages") or []
+        self.assertFalse(any("/team" in u or "/about/careers" in u for u, _ in pages))
+        self.assertTrue(any(u == "https://northgrid.io/about" and "24 employees" in t for u, t in pages))
+        self.assertTrue(any(u == "https://northgrid.io/about-us/" and "24 employees" in t for u, t in pages))
+
+        # Firecrawl markdown on /company is also appended when tinyfetch is absent.
+        pr_fc = wd.discover_press_release_hints(
+            ["https://northgrid.io/about"],
+            company_name="Northgrid", domain="northgrid.io",
+            fetch_fn=fetch, is_safe_url=lambda _u: True,
+            state={"search_budget": wd.SearchBudget()},
+            env={"FIRECRAWL_API_KEY": "f"}, max_pages=1,
+        )
+        self.assertTrue(any("31 employees" in t for u, t in pr_fc.get("company_pages") or [] if u == "https://northgrid.io/about"))
 
 
 if __name__ == "__main__":

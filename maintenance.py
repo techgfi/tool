@@ -7,7 +7,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from job_quality import experience_patch, listing_status, requisition, security_role
-from publishing import TARGET, description_issue, execute
+from publishing import TARGET, canonical_job_url, description_issue, execute
 from scraper_utils import create_supabase_from_env, vehicle_finance_title
 
 REVIEWS = "publication_reviews"
@@ -62,7 +62,7 @@ def clean_legacy(text):
 def repair(row, raw):
     patch = experience_patch(row, raw)
     if (
-        security_role(row.get("title"))
+        security_role(row.get("title"), row.get("department"))
         and row.get("department") == "Operations & Supply Chain"
     ):
         patch["department"] = "IT & Systems"
@@ -107,7 +107,10 @@ def run(db, apply=False, repairs=False, check_links=True):
                 ids = [
                     r["job_id"]
                     for r in page
-                    if r["source_table"] == table and r["min_ex"] is None
+                    if r["source_table"] == table
+                    and r.get("min_ex") is None
+                    and r.get("max_ex") is None
+                    and not r.get("experience_range")
                 ]
                 if ids:
                     for source in execute(
@@ -151,14 +154,16 @@ def run(db, apply=False, repairs=False, check_links=True):
                 if status == "closed":
                     stats["closure_signals"] += 1
                     continue
+            dup_key = key or ("url", canonical_job_url(url))
             if row["source_table"] == "jobs_sustain" and vehicle_finance_title(
                 row["title"]
             ):
                 action = "irrelevant"
-            elif url in originals and key:
+            elif dup_key in originals and key:
                 action = "duplicate"
             else:
-                originals.add(url)
+                if key or dup_key[1]:
+                    originals.add(dup_key)
                 if not repairs or row["id"] in repaired:
                     continue
                 patch = repair(row, raw.get((row["source_table"], row["job_id"])))

@@ -616,3 +616,88 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
             browser.new_context.return_value.new_page.return_value = page
             with self.assertRaisesRegex(RuntimeError, "1 Darwinbox upserts failed"):
                 sustain.run()
+
+    async def test_sustain_darwinbox_defaults_missing_published_date_and_records_scrapes(self):
+        from datetime import datetime, timezone
+
+        sustain = _load_sustain_darwinbox()
+        url = "https://acme.darwinbox.in/ms/candidatev2/main/careers/jobDetails/1"
+        desc_loc = MagicMock()
+        desc_loc.count = AsyncMock(return_value=1)
+        desc_loc.inner_text = AsyncMock(return_value="Lead solar engineering and ESG reporting. " * 4)
+        empty_loc = MagicMock()
+        empty_loc.count = AsyncMock(return_value=0)
+        empty_loc.first = empty_loc
+
+        def fake_locator(sel):
+            if sel in (".jd-container", ".job-summary", ".jd", ".job-description"):
+                loc = MagicMock()
+                loc.first = desc_loc
+                return loc
+            return empty_loc
+
+        page = MagicMock(url=url)
+        page.goto = AsyncMock(return_value=MagicMock(status=200))
+        page.wait_for_selector = AsyncMock()
+        page.locator.side_effect = fake_locator
+        page.close = AsyncMock()
+        browser = MagicMock()
+        browser.new_context = AsyncMock(return_value=MagicMock(
+            route=AsyncMock(),
+            new_page=AsyncMock(return_value=page),
+            close=AsyncMock(),
+        ))
+        browser.close = AsyncMock()
+        added = []
+
+        class FakeBatch:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def add(self, row):
+                added.append(row)
+
+            async def finish(self):
+                return len(added), 0
+
+        job = {
+            "company_sustain_id": 5,
+            "title": "Solar Lead",
+            "url": url,
+            "department": "",
+            "location": "",
+            "job_type": "",
+            "posted": None,
+        }
+        with (
+            patch.object(sustain, "async_playwright") as pw,
+            patch.object(sustain, "SustainabilityBatch", FakeBatch),
+        ):
+            pw.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=browser)
+            saved, failed = await sustain._fetch_details(MagicMock(), [job])
+        self.assertEqual((saved, failed), (1, 0))
+        self.assertEqual(added[0]["published_date"], datetime.now(timezone.utc).date().isoformat())
+
+        board_url = "https://acme.darwinbox.in/allJobs"
+        boards = [{"id": 5, "company_name": "Acme", "jobs_page_url": board_url, "ats_detected": "darwinbox"}]
+        sync_page = MagicMock(url=board_url)
+        sync_page.goto.return_value.status = 200
+        sync_page.locator.return_value.count.return_value = 0
+        sync_page.wait_for_function.side_effect = TimeoutError()
+        sync_browser = MagicMock()
+        sync_browser.new_context.return_value.new_page.return_value = sync_page
+        with (
+            patch.object(sustain, "create_supabase_from_env"),
+            patch.object(sustain, "fetch_all_rows", return_value=boards),
+            patch.object(sustain, "load_existing_urls", return_value=set()),
+            patch.object(sustain, "sync_playwright") as sync_pw,
+            patch.object(sustain, "PlaywrightTimeoutError", TimeoutError),
+            patch.object(sustain, "inspect_page_issue", return_value=("empty", "Careers")),
+            patch.object(sustain, "record_sustain_scrapes", return_value=(1, 0)) as telemetry,
+            redirect_stdout(io.StringIO()),
+        ):
+            sync_pw.return_value.__enter__.return_value.chromium.launch.return_value = sync_browser
+            sustain.run()
+        telemetry.assert_called_once()
+        obs = telemetry.call_args.args[1]
+        self.assertEqual([(o["url"], o["status"]) for o in obs], [(board_url, "empty")])

@@ -143,7 +143,7 @@ def evaluate_as_jobs_page(page, url: str):
     content_score = score_page_text(txt)
     links = extract_candidate_links(page, url)
     jobish_links = [u for (u, t) in links if looks_like_job_url(u, t)]
-    ats_links = [u for (u, _) in links if contains_ats(u)]
+    ats_links = [u for (u, _) in links if contains_ats(u) and match_ats(u)[0]]
 
     confidence = 0.0
     reason = "low"

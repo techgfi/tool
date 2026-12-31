@@ -203,6 +203,9 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
           GETPROSPECT_API_KEY: ${{ secrets.GETPROSPECT_API_KEY }}
+          ENROW_API_KEY: ${{ secrets.ENROW_API_KEY }}
+          DATAGMA_API_KEY: ${{ secrets.DATAGMA_API_KEY }}
+          MINELEAD_API_KEY: ${{ secrets.MINELEAD_API_KEY }}
         run: |
           if [ -n "$GETPROSPECT_API_KEY" ]; then
             python contact_enrichment.py --use-paid --getprospect-backfill --summary-out artifacts/backfill.json
@@ -214,12 +217,17 @@ jobs:
           backfill = json.loads(Path("artifacts/backfill.json").read_text())
           for field in ("priority", "getprospect", "verified_unrestricted_emails", "review_email_checks",
                         "job_queues", "job_queues_expanded", "target_email_checks", "distinct_target_emails",
-                        "jobs_with_target_email", "jobs_needing_research", "distinct_review_emails"):
-              current[field] = backfill[field]
+                        "jobs_with_target_email", "jobs_needing_research", "distinct_review_emails",
+                        "matched_by_role", "email_verified"):
+              if field in backfill:
+                  current[field] = backfill[field]
           for field in ("job_rows_changed", "upsert_errors", "company_write_failures", "job_batch_failures"):
-              current[field] += backfill[field]
-          current["reserved_api_attempts"].update(backfill["reserved_api_attempts"])
-          current["usage_errors"].extend(backfill["usage_errors"])
+              current[field] = current.get(field, 0) + backfill.get(field, 0)
+          res = dict(current.get("reserved_api_attempts") or {})
+          for k, v in (backfill.get("reserved_api_attempts") or {}).items():
+              res[k] = res.get(k, 0) + v
+          current["reserved_api_attempts"] = res
+          current["usage_errors"] = [*(current.get("usage_errors") or ()), *(backfill.get("usage_errors") or ())]
           summary.write_text(json.dumps(current))
           PYMERGE
           fi

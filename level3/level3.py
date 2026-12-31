@@ -125,7 +125,7 @@ ATS_CONFIG: Dict[str, Dict[str, object]] = {
     },
     "Workable": {
         "domains": ("workable.com",),
-        "regex": r"apply\.workable\.com/([^/?#]+)",
+        "regex": r"(?:apply|jobs)\.workable\.com/([^/?#]+)",
         "template": "https://apply.workable.com/{0}/",
     },
     "Workday": {
@@ -138,9 +138,9 @@ ATS_CONFIG: Dict[str, Dict[str, object]] = {
         ),
     },
     "Darwinbox": {
-        "domains": ("darwinbox.in",),
-        "regex": r"https?://([^./?#]+)\.darwinbox\.in",
-        "template": "https://{0}.darwinbox.in/ms/candidatev2/main/careers/allJobs",
+        "domains": ("darwinbox.in", "darwinbox.com"),
+        "regex": r"https?://([^./?#]+)\.darwinbox\.(in|com)",
+        "template": "https://{0}.darwinbox.{1}/ms/candidatev2/main/careers/allJobs",
     },
     "Greenhouse": {
         "domains": ("greenhouse.io",),
@@ -264,7 +264,7 @@ def reconstruct_url(text: str, ats: str) -> Optional[str]:
             return None
         return f"https://recruitcrm.io/{slug}"
 
-    if ats in ("Zoho Recruit", "SuccessFactors", "Oracle Cloud"):
+    if ats in ("Zoho Recruit", "SuccessFactors", "Oracle Cloud", "Darwinbox"):
         slug_group = int(cfg.get("slug_group", 1))
         if match.group(slug_group).lower() in RESERVED_SLUGS:
             return None

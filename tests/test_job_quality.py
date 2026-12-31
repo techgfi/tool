@@ -15,7 +15,7 @@ from job_quality import (
     requisition,
     security_role,
 )
-from maintenance import clean_legacy, closure_action, run
+from maintenance import clean_legacy, closure_action, repair, run
 from publishing import dedup_keys
 from scraper_utils import is_sustainability_title
 from zoho_detail import parse_detail
@@ -59,8 +59,26 @@ class QualityTests(unittest.TestCase):
                 "We have 20 years of experience.\nJob Description\n5+ years experience",
                 (5, None),
             ),
+            (
+                "<p>3-5 years of experience in solar engineering.</p><p>MBA preferred.</p>",
+                (3, 5),
+            ),
+            (
+                "<ul><li>4-7 years of relevant experience</li><li>LEED certification preferred</li></ul>",
+                (4, 7),
+            ),
+            ("<p>We require 4-6 years of experience in BESS.</p>", (4, 6)),
+            ("<p>Our ideal candidate has 5+ years of experience.</p>", (5, None)),
+            (
+                "<p>5+ years experience in sales. Prior EV experience is a plus.</p>",
+                (5, None),
+            ),
             ("Our company has 30 years of experience", (None, None)),
+            ("Our team brings 15 years of experience", (None, None)),
+            ("We bring 10 years of combined experience", (None, None)),
+            ("We've 12 years of experience", (None, None)),
             ("5 years of experience preferred", (None, None)),
+            ("5+ years experience in B.Tech preferred", (None, None)),
             (
                 "8 years of experience and 2 years of experience managing staff",
                 (None, None),
@@ -75,17 +93,50 @@ class QualityTests(unittest.TestCase):
             self.assertEqual(experience_patch(row, "5 years experience"), {})
 
     def test_title_relevance(self):
-        self.assertFalse(
-            is_sustainability_title("Customer Service - Car Finance - New Car - PV")
-        )
-        self.assertTrue(is_sustainability_title("Solar PV Finance Analyst"))
-        self.assertTrue(is_sustainability_title("PV Design Engineer"))
+        for title in (
+            "Customer Service - Car Finance - New Car - PV",
+            "Area Manager - Auto Finance - PV",
+            "Collections Manager - PV",
+            "Branch Manager - PV Loans",
+            "Regional Manager - PV",
+            "Credit Manager - PV",
+            "Relationship Manager - PV",
+            "Sales Manager - PV",
+            "Commercial Vehicle Finance Officer",
+            "CV Finance Manager",
+        ):
+            with self.subTest(reject=title):
+                self.assertFalse(is_sustainability_title(title))
+        for title in (
+            "Solar PV Finance Analyst",
+            "PV Design Engineer",
+            "Regional Sales Manager - Rooftop PV",
+            "Commercial Vehicle EV Charging Lead",
+            "ESG Analyst - Auto Finance",
+            "Green Finance - Commercial Vehicle",
+        ):
+            with self.subTest(keep=title):
+                self.assertTrue(is_sustainability_title(title))
         self.assertTrue(
             security_role(
                 "Senior Security Analyst – Security Operations & Incident Response"
             )
         )
-        self.assertFalse(security_role("Warehouse Operations Manager"))
+        self.assertTrue(security_role("Senior Security Analyst", "Security Operations"))
+        self.assertTrue(security_role("Security Operations Analyst", "Operations"))
+        self.assertFalse(security_role("Warehouse Operations Manager", "Operations"))
+        self.assertEqual(
+            repair(
+                {
+                    "title": "Security Operations Analyst",
+                    "department": "Operations & Supply Chain",
+                    "min_ex": 2,
+                    "generated_description": "",
+                },
+                None,
+            ),
+            {"department": "IT & Systems"},
+        )
 
     def test_tenant_scoped_identifiers(self):
         self.assertTrue(
@@ -249,3 +300,99 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(stats["confirmed_listed"], 1)
         self.assertEqual(stats["already_present"], 1)
         self.assertEqual(stats["inserted"], 2)
+
+    def test_maintenance_dedupes_slug_and_utm_variants_and_filters_all_blank_experience(self):
+        seen_id_filters = []
+        slug_url = "https://example.zohorecruit.in/jobs/Careers/1234567890123/Renamed-Role?utm_source=x"
+
+        def handler(request):
+            if request.url.path.endswith("jobs_uploadable_wp"):
+                if request.url.params["id"] == "gt.0":
+                    return httpx.Response(
+                        200,
+                        json=[
+                            {
+                                "id": 1,
+                                "source_table": "jobs",
+                                "job_id": 10,
+                                "is_synced": True,
+                                "expiry_date": None,
+                                "job_url": URL,
+                                "title": "Engineer",
+                                "department": "Engineering",
+                                "generated_description": "",
+                                "min_ex": None,
+                                "max_ex": None,
+                                "experience_range": None,
+                            },
+                            {
+                                "id": 2,
+                                "source_table": "jobs",
+                                "job_id": 11,
+                                "is_synced": True,
+                                "expiry_date": None,
+                                "job_url": slug_url,
+                                "title": "Renamed Role",
+                                "department": "Engineering",
+                                "generated_description": "",
+                                "min_ex": None,
+                                "max_ex": 4,
+                                "experience_range": None,
+                            },
+                            {
+                                "id": 3,
+                                "source_table": "jobs",
+                                "job_id": 12,
+                                "is_synced": True,
+                                "expiry_date": None,
+                                "job_url": "https://example.com/non-ats/12",
+                                "title": "Analyst",
+                                "department": "Finance",
+                                "generated_description": "",
+                                "min_ex": None,
+                                "max_ex": None,
+                                "experience_range": "3-5 yrs",
+                            },
+                        ],
+                    )
+                return httpx.Response(200, json=[])
+            if request.url.path.endswith("/jobs"):
+                seen_id_filters.append(request.url.params["id"])
+                return httpx.Response(200, json=[])
+            return httpx.Response(200, json=[])
+
+        db = SyncPostgrestClient(
+            "https://example.invalid",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        stats = run(db, apply=False, repairs=True, check_links=False)
+        self.assertEqual(stats["duplicate"], 1)
+        self.assertEqual(seen_id_filters, ["in.(10)"])
+
+    def test_recover_missing_dates_skips_closed_rows_without_starving_healthy_row(self):
+        from level4.zoho_git import recover_missing_dates
+
+        urls = [
+            f"https://example.zohorecruit.in/jobs/Careers/{1234567890100 + i}/Role"
+            for i in range(11)
+        ]
+        updates = []
+
+        def handler(request):
+            if request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json=[{"id": i + 1, "job_url": u} for i, u in enumerate(urls)],
+                )
+            updates.append((request.url.params["id"], json.loads(request.content)))
+            return httpx.Response(200, json=[{"id": 11}])
+
+        db = SyncPostgrestClient(
+            "https://example.invalid",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        responses = [CLOSED] * 10 + [OPEN.replace("2026-12-24", "2026-12-10")]
+        with patch("level4.zoho_git._http_get_html", side_effect=responses) as fetch:
+            recover_missing_dates(db, [{"job_url": u} for u in urls])
+            self.assertEqual(fetch.call_count, 11)
+        self.assertEqual(updates, [("eq.11", {"published_date": "2026-12-10"})])

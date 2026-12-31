@@ -688,6 +688,33 @@ class CmsProbingTests(unittest.TestCase):
         r_302.close.assert_called_once()
         r_200.close.assert_called_once()
 
+    def test_nextjs_app_skips_wp_json_probe_unless_wordpress_hinted(self):
+        calls: list[str] = []
+        se.probe_spa_cms(
+            "https://acme.io",
+            domain="acme.io",
+            cms_hints=["nextjs_app"],
+            fetch_json=lambda u: calls.append(u) or None,
+        )
+        self.assertEqual(calls, [])
+
+        hybrid_calls: list[str] = []
+        se.probe_spa_cms(
+            "https://acme.io",
+            domain="acme.io",
+            cms_hints=["nextjs_app", "wordpress"],
+            fetch_json=lambda u: hybrid_calls.append(u) or None,
+        )
+        self.assertTrue(any("/wp-json/wp/v2/pages" in u for u in hybrid_calls))
+
+        unhinted_calls: list[str] = []
+        se.probe_spa_cms(
+            "https://acme.io",
+            domain="acme.io",
+            fetch_json=lambda u: unhinted_calls.append(u) or None,
+        )
+        self.assertTrue(any("/wp-json/wp/v2/pages" in u for u in unhinted_calls))
+
 
 if __name__ == "__main__":
     unittest.main()

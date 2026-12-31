@@ -671,6 +671,76 @@ class SafetyAndIntegrationContractTests(unittest.TestCase):
         self.assertIn("Authorization", seen_headers[0])
         self.assertNotIn("Authorization", seen_headers[1])
 
+    def test_respect_country_filters_gates_explicit_sources_and_sec_negative_cache(self):
+        fetch_fn, calls = _make_router({})
+        ext_res = fh.lookup_free_headcount(
+            "acme.in",
+            "Acme India",
+            countries=("IN",),
+            fetch_fn=fetch_fn,
+            is_safe_url=lambda u: True,
+            sources=("open_role_floor", "companies_house", "nordic_registry", "wikipedia"),
+            respect_country_filters=True,
+        )
+        self.assertEqual(ext_res["source_statuses"]["companies_house"], "skipped")
+        self.assertEqual(ext_res["source_statuses"]["nordic_registry"], "skipped")
+        self.assertFalse(any("allabolag" in c["url"] or "proff" in c["url"] or "bolagsfakta" in c["url"] for c in calls))
+        self.assertFalse(any("company-information.service.gov.uk" in c["url"] for c in calls))
+
+        calls.clear()
+        sec_res = fh.lookup_free_headcount(
+            "acme.de",
+            "Acme GmbH",
+            countries=("DE",),
+            fetch_fn=fetch_fn,
+            is_safe_url=lambda u: True,
+            sources=("sec_edgar",),
+            respect_country_filters=True,
+            sec_tickers_cache={},
+        )
+        self.assertEqual(sec_res["source_statuses"]["sec_edgar"], "skipped")
+        self.assertEqual(calls, [])
+
+        # Deadline skip must NOT poison sec_tickers_cache.
+        skip_cache = {}
+        fh.lookup_free_headcount(
+            "acme.com",
+            "Acme US",
+            countries=("US",),
+            fetch_fn=fetch_fn,
+            is_safe_url=lambda u: True,
+            sources=("sec_edgar",),
+            respect_country_filters=True,
+            sec_tickers_cache=skip_cache,
+            deadline=time.monotonic() - 1,
+        )
+        self.assertNotIn("error", skip_cache)
+
+        # HTTP 403/429 failure caches negative sentinel so 5 US domains only fetch tickers once.
+        sec_calls = []
+
+        def _sec_fail(url, *, headers=None, timeout=None, max_bytes=None):
+            sec_calls.append(url)
+            return (403, "forbidden", {}, url)
+
+        fail_cache = {}
+        statuses = []
+        for idx in range(5):
+            r = fh.lookup_free_headcount(
+                f"us{idx}.com",
+                f"US Corp {idx}",
+                countries=("US",),
+                fetch_fn=_sec_fail,
+                is_safe_url=lambda u: True,
+                sources=("sec_edgar",),
+                respect_country_filters=True,
+                sec_tickers_cache=fail_cache,
+            )
+            statuses.append(r["source_statuses"]["sec_edgar"])
+        self.assertEqual(statuses, ["blocked"] * 5)
+        self.assertEqual(len(sec_calls), 1)
+        self.assertIn("error", fail_cache)
+
 
 if __name__ == "__main__":
     unittest.main()

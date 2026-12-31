@@ -237,10 +237,14 @@ def requisition(url):
 
 def vehicle_finance_title(title):
     return bool(re.search(
-        r"\b(?:car finance|(?:new|used) car|passenger vehicle|auto loans?|vehicle finance|pv finance)\b",
+        r"\b(?:car finance|(?:new|used) car|passenger vehicle|auto (?:loans?|finance)|"
+        r"vehicle finance|pv (?:finance|loans?)|commercial vehicle|cv finance)\b"
+        r"|\b(?:collections|branch|regional|area|credit|relationship|sales)\b.*\bpv\b",
         title or "", re.I
-    ) and not re.search(r"\b(?:solar|photovoltaic|electric vehicles?|EV|ESG|green finance)\b",
-                       title or "", re.I))
+    ) and not re.search(
+        r"\b(?:solar|photovoltaic|rooftop|bess|renewable\w*|clean[\s-]?energy|electric vehicles?|EV|ESG|green finance)\b",
+        title or "", re.I
+    ))
 
 
 def is_sustainability_title(title: str) -> bool:
@@ -717,6 +721,20 @@ async def confirm_rendered_closure(
         except Exception:
             return
     raise PageGone(url)
+
+
+def zoho_board_state(soup) -> str:
+    """Return 'rendered', 'challenge', or 'shell' for a parsed Zoho board document."""
+    if soup is None:
+        return "shell"
+    if soup.select_one("tr.jobDetailRow, div.cw-filter-joblist"):
+        return "rendered"
+    title = clean_text(soup.title.get_text(" ", strip=True)) if soup.title else ""
+    headings = [clean_text(h.get_text(" ", strip=True)) for h in soup.select("h1, h2")]
+    if classify_page_issue("", title, headings) == "challenge":
+        return "challenge"
+    body_text = clean_text((soup.body or soup).get_text(" ", strip=True))
+    return "rendered" if _EMPTY_BOARD_RE.search(body_text) else "shell"
 
 
 def inspect_page_issue(page, *, board: bool = False) -> tuple[str, str]:

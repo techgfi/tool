@@ -37,13 +37,22 @@ def _raw_job(**overrides):
 
 
 class _FakeQuery:
-    def __init__(self, rows=None, error=None):
+    def __init__(self, rows=None, error=None, in_calls=None):
         self._rows = list(rows or [])
         self._error = error
+        self._in_calls = in_calls
         self._start = 0
         self._end = len(self._rows)
 
     def select(self, _fields):
+        return self
+
+    def in_(self, field, values):
+        vals = list(values)
+        if self._in_calls is not None:
+            self._in_calls.append((field, vals))
+        allowed = set(vals)
+        self._rows = [r for r in self._rows if r.get(field) in allowed]
         return self
 
     def order(self, _field):
@@ -63,12 +72,13 @@ class _FakeQuery:
 class _FakeDB:
     def __init__(self, tables):
         self._tables = tables
+        self.in_calls = []
 
     def table(self, name):
         entry = self._tables[name]
         if isinstance(entry, Exception):
-            return _FakeQuery(error=entry)
-        return _FakeQuery(rows=entry)
+            return _FakeQuery(error=entry, in_calls=self.in_calls)
+        return _FakeQuery(rows=entry, in_calls=self.in_calls)
 
 
 class ZohoProvenanceTests(unittest.TestCase):
@@ -809,6 +819,39 @@ class ZohoProvenanceTests(unittest.TestCase):
                 zs._PRIORITY_DATE_COLUMNS,
             )
         )
+
+    def test_fetch_company_context_scopes_to_live_domains_and_profile_rows_check_scope(self):
+        db = _FakeDB({
+            "company_contacts": [
+                {"domain": "acme.com", "discovery": {"checks": {"a@acme.com": "verified"}}},
+                {"domain": "stale.com", "discovery": {"checks": {"s@stale.com": "verified"}}},
+            ]
+        })
+        discoveries, _ = zs.fetch_company_context(db, domains={"ACME.COM"})
+        self.assertEqual(set(discoveries), {"acme.com"})
+        self.assertEqual(db.in_calls, [("domain", ["acme.com"])])
+        self.assertEqual(zs.fetch_company_context(db, domains=set()), ({}, {}))
+
+        # _profile_rows rejects wrong-country leaders and admits small-company founders at 30-100.
+        rows = [
+            _raw_job(
+                domain="acme.com", location="Stockholm, Sweden",
+                mapped_department="Electrical Engineering", employee_count=60,
+                target_role="hiring_manager", match_status="missing_contact",
+            ),
+        ]
+        disc = {
+            "acme.com": {
+                "profiles": [
+                    {"name": "Hans Berg", "title": "Head of Electrical Engineering, Germany",
+                     "linkedin_url": "https://www.linkedin.com/in/hans-berg", "provider": "site_crawl"},
+                    {"name": "Maja Ek", "title": "Founder",
+                     "linkedin_url": "https://www.linkedin.com/in/maja-ek", "provider": "site_crawl"},
+                ]
+            }
+        }
+        profs = list(zs._profile_rows(rows, disc))
+        self.assertEqual([p["primary_name"] for p in profs], ["Maja Ek"])
 
     def test_priority_people_fail_soft_and_workflow_summary(self):
         env = {

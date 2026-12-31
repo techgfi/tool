@@ -88,6 +88,39 @@ class DisabledAndEnvTests(unittest.TestCase):
         sleep.assert_called_once()
         self.assertGreaterEqual(sleep.call_args.args[0], 7.0)
 
+    @patch("llm_extract.time.sleep")
+    @patch("llm_extract.time.monotonic", return_value=100.0)
+    @patch("llm_extract._GoogleClient.create", return_value=_mock_reply("{}"))
+    @patch("groq.Groq")
+    def test_google_client_uses_isolated_pacer(self, groq, google_create, clock, sleep):
+        groq_client = _make_client(_mock_reply("{}"))
+        groq.return_value = groq_client
+        ext = build_extractor(
+            env={"API_KEY1": "g1", "GEMINI_API_KEY": "gm1"},
+            models=("openai/gpt-oss-20b",),
+            max_calls=4,
+        )
+        self.assertIsNotNone(ext._pacer)
+        self.assertIsNotNone(ext._google_pacer)
+        self.assertIsNot(ext._pacer, ext._google_pacer)
+
+        # Fail Groq with 429 after its first paced request so fallback hits Google immediately.
+        groq_client.chat.completions.create.side_effect = _status_error(429)
+        ext._complete("prompt one")
+        sleep.assert_not_called()
+        google_create.assert_called_once()
+
+        # Calling extract_with_llm with overrides preserves both distinct pacers.
+        with patch.object(ext._google_pacer, "wait") as g_wait, patch.object(ext._pacer, "wait") as groq_wait:
+            extract_with_llm("Short text.", client=ext, cache={})
+            g_wait.assert_called_once()
+            groq_wait.assert_not_called()
+
+        # Second Google call does sleep on Google's own pacer.
+        ext._complete("prompt three")
+        sleep.assert_called_once()
+        self.assertGreaterEqual(sleep.call_args.args[0], 7.0)
+
     @patch("groq.Groq")
     def test_only_uses_api_key1(self, mock_groq):
         mock_groq.side_effect = [MagicMock(), MagicMock(), MagicMock()]

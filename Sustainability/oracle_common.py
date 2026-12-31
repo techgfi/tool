@@ -270,6 +270,7 @@ def scrape_company(
     offset = 0
     api_errors = 0
     detail_errors = 0
+    truncated = False
 
     for page_idx in range(MAX_PAGES):
         list_url = (
@@ -288,11 +289,13 @@ def scrape_company(
                 print(f"::warning::Oracle API failed for {company_name} at offset 0")
                 _mark("failed", api_err=api_errors)
                 return []
+            truncated = True
             print(f"::warning::Oracle API truncated for {company_name} at offset {offset}")
             break
         items = data.get("items") or []
         if not items:
             if offset > 0:
+                truncated = True
                 print(f"::warning::Oracle API truncated for {company_name} at offset {offset}")
             break
         top = items[0]
@@ -302,6 +305,7 @@ def scrape_company(
         total_count = top.get("TotalJobsCount")
         if not req_list:
             if offset > 0 and isinstance(total_count, int) and offset < total_count:
+                truncated = True
                 print(f"::warning::Oracle API empty page for {company_name} at offset {offset}/{total_count}")
             break
 
@@ -355,12 +359,13 @@ def scrape_company(
         if isinstance(total_count, int) and total_count > 0 and offset >= total_count:
             break
         if page_idx == MAX_PAGES - 1 and (not isinstance(total_count, int) or offset < total_count):
+            truncated = True
             print(f"::warning::[Oracle] Reached MAX_PAGES ({MAX_PAGES}) for {company_name} at offset {offset}/{total_count}")
         time.sleep(DELAY_SEC)
 
     print(f"  -> Phase 1: {len(discovered)} India sustainability jobs (total_seen={len(seen_page_ids)}).")
     if not discovered:
-        _mark("ok" if seen_page_ids else "empty", api_err=api_errors)
+        _mark("partial" if truncated else ("ok" if seen_page_ids else "empty"), api_err=api_errors)
         return []
 
     def fetch_detail(job: dict) -> dict | None:
@@ -403,6 +408,8 @@ def scrape_company(
                 print(f"::warning::[Oracle] Detail worker failed for {company_name}: {exc}")
     if discovered and not records and detail_errors == len(discovered):
         _mark("failed", api_err=api_errors, detail_err=detail_errors)
+    elif truncated:
+        _mark("partial", api_err=api_errors, detail_err=detail_errors)
     else:
         _mark("ok", api_err=api_errors, detail_err=detail_errors)
     return records

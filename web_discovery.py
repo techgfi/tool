@@ -80,7 +80,7 @@ _LEGAL_SUFFIX_TOKENS = {
     "gmbh", "ag", "se", "sa", "sas", "sarl", "ab", "as", "oy", "oyj", "bv", "nv",
     "plc", "pvt", "pty", "co", "company", "group", "holding", "holdings",
     "technologies", "technology", "tech", "labs", "solutions", "services",
-    "systems", "group", "international", "global", "the",
+    "systems", "international", "global", "the",
 }
 
 _SOCIAL_AND_PLATFORM_HOSTS = {
@@ -1920,7 +1920,7 @@ class SearchBudget:
                             final = page["metadata"]["url"]
                             content = page.get("markdown")
                         if _url_origin(final) != _url_origin(query) or not isinstance(content, str):
-                            return "no_results", []
+                            return "no_results", None
                         return "ok", content[:60000]
                     items = data["organic" if provider == "brightdata" else "results"]
                     if provider == "brightdata":
@@ -1931,10 +1931,10 @@ class SearchBudget:
                         return "ok", _parse_search_items(items, "content" if provider == "tavily" else "snippet")
                 except (ValueError, KeyError, TypeError, IndexError, AttributeError):
                     if provider in {"tinyfetch", "firecrawl"}:
-                        return "no_results", []
+                        return "no_results", None
                 status = "invalid_response"
             self.stopped[provider] = status
-            return status, []
+            return status, None
 
 
 def discover_web_search(
@@ -2035,9 +2035,8 @@ def discover_web_search(
                     provider, keys[provider], query, deadline=deadline, sleep_fn=sleep_fn,
                     session=session, fetch_fn=fetch_fn, is_safe_url=is_safe_url, safe_hosts=safe_hosts,
                 )
-                if parsed is not None:
-                    out["queries_run"].append(query)
                 if st == "ok":
+                    out["queries_run"].append(query)
                     req_cache[cache_key] = parsed
             if parsed or st != "ok":
                 api_statuses[provider] = st
@@ -2062,7 +2061,6 @@ def discover_web_search(
             if cache_key in req_cache:
                 st, body = req_cache[cache_key]
             else:
-                out["queries_run"].append(query)
                 if provider == "brave":
                     st, _code, _hdrs, body, _final = _http_request(
                         BRAVE_SEARCH_URL,
@@ -2090,6 +2088,7 @@ def discover_web_search(
                     )
                 if st == "ok":
                     req_cache[cache_key] = (st, body)
+                    out["queries_run"].append(query)
 
             if st in {"blocked", "rate_limited", "captcha"}:
                 blocked_providers.add(provider)
@@ -2395,8 +2394,11 @@ def discover_press_release_hints(
                 source_urls.append(final_url)
                 last_status = "ok"
             continue
-        if (_is_same_or_subdomain(_host_without_www(urlparse(final_url).hostname or ""), norm_domain)
-                and re.search(r"/(?:about|company|who-we-are|team)", urlparse(final_url).path, re.I)):
+        is_company_page = (
+            _is_same_or_subdomain(_host_without_www(urlparse(final_url).hostname or ""), norm_domain)
+            and bool(re.search(r"^/(?:about(?:-us)?|company|who-we-are)/?$", urlparse(final_url).path, re.I))
+        )
+        if is_company_page:
             text = BeautifulSoup(body, "html.parser").get_text(" ", strip=True)
             out.setdefault("company_pages", []).append((final_url, text[:16000]))
         parsed = extract_press_release_contacts(
@@ -2419,6 +2421,8 @@ def discover_press_release_hints(
                 out.setdefault("render_statuses", {})[name] = label
                 if label != "ok" or not content:
                     break
+                if is_company_page:
+                    out.setdefault("company_pages", []).append((final_url, content[:16000]))
                 parsed = extract_press_release_contacts(
                     content, final_url, company_name=company_name, domain=norm_domain, departments=departments)
                 if parsed["people"] or parsed["emails"] or parsed["excluded_people"]:

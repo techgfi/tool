@@ -28,6 +28,7 @@ from contact_matching import (
     work_email,
 )
 from outreach_exports import _is_truthy, safe_http_url, spreadsheet_value
+from responsibility import scope_match
 
 TIER_ORDER = (
     "P1_startup_verified_founder",
@@ -939,6 +940,57 @@ def rollup_people(rows: Iterable[dict[str, Any]], *, max_samples: int = _MAX_SAM
         for src_url in _extract_source_urls(row):
             state["source_urls"].add(src_url)
 
+    # Merge LinkedIn-only name+domain entries into a unique matching email+domain entry.
+    email_keys_by_name_domain: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for key, state in groups.items():
+        if key.startswith("email:") and state["contact_name"] and state["domain"]:
+            email_keys_by_name_domain[(state["contact_name"].lower(), state["domain"])].append(key)
+    for key in list(groups):
+        if not key.startswith("name:"):
+            continue
+        state = groups[key]
+        if not state["contact_name"] or not state["domain"]:
+            continue
+        matches = email_keys_by_name_domain.get((state["contact_name"].lower(), state["domain"]), [])
+        if len(matches) != 1:
+            continue
+        target = groups[matches[0]]
+        target["contact_title"] = _best_title(target["contact_title"], state["contact_title"])
+        if not target["role_kind"] and state["role_kind"]:
+            target["role_kind"] = state["role_kind"]
+        if not target["linkedin_url"] and state["linkedin_url"]:
+            target["linkedin_url"] = state["linkedin_url"]
+        if not target["company_linkedin_url"] and state["company_linkedin_url"]:
+            target["company_linkedin_url"] = state["company_linkedin_url"]
+        target["restricted"] |= state["restricted"]
+        target["recruiter_flag"] |= state["recruiter_flag"]
+        if _CONFIDENCE_RANK[state["best_confidence"]] > _CONFIDENCE_RANK[target["best_confidence"]]:
+            target["best_confidence"] = state["best_confidence"]
+        if _MATCH_STATUS_RANK[state["match_status"]] > _MATCH_STATUS_RANK[target["match_status"]]:
+            target["match_status"] = state["match_status"]
+        if state["headcount_conflict"]:
+            _merge_size_state(
+                target, "unknown", "unknown", "unknown", None,
+                state["employee_min"], state["employee_max"], "conflict",
+            )
+        else:
+            _merge_size_state(
+                target, state["size_bucket"], state["raw_size_bucket"], state["target_role"],
+                state["employee_count"], state["employee_min"], state["employee_max"],
+                state["headcount_source"],
+            )
+        for dept_k, dept_v in state["departments_map"].items():
+            target["departments_map"].setdefault(dept_k, dept_v)
+        for lkey, lval in state["listings"].items():
+            prev_listing = target["listings"].get(lkey)
+            if prev_listing is None or lval[0] > prev_listing[0]:
+                target["listings"][lkey] = lval
+        target["source_providers"].update(state["source_providers"])
+        target["source_urls"].update(state["source_urls"])
+        if state["newest_published_at"] > target["newest_published_at"]:
+            target["newest_published_at"] = state["newest_published_at"]
+        del groups[key]
+
     results: list[dict[str, Any]] = []
     for state in groups.values():
         if state["invalid_flag"]:
@@ -1154,13 +1206,16 @@ def build_company_dept_gaps(
 
         if email and domain and work_email(email, domain) and not is_boilerplate_email(email) and not is_generic_email(email):
             if status != "invalid" and match_status in {"matched", "verify_email", "job_lead", "department_lead"}:
+                if match_status == "department_lead" and scope_match(contact_title, row.get("location")) is None:
+                    continue
                 state["actionable_emails"].add(email)
                 if match_status == "matched" and status == "verified":
                     state["verified_emails"].add(email)
                 elif email_kind == "review" or status == "unverified" or match_status != "matched":
                     state["review_emails"].add(email)
         elif not email and domain and linkedin_url and contact_name:
-            state["linkedin_candidates"].append((linkedin_url.lower(), contact_title))
+            if scope_match(contact_title, row.get("location")) is not None:
+                state["linkedin_candidates"].append((linkedin_url.lower(), contact_title))
 
     out: list[dict[str, Any]] = []
     for state in buckets.values():

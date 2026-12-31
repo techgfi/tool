@@ -1353,9 +1353,11 @@ class GroqExtractor:
         enabled: bool | None = None,
         _lock: threading.Lock | None = None,
         _pacer: _RequestPacer | None = None,
+        _google_pacer: _RequestPacer | None = None,
         _cooldown: dict[tuple[int, str], float] | None = None,
     ):
         self._pacer = _pacer
+        self._google_pacer = _google_pacer
         self.clients = list(clients) if clients is not None else []
         self.models = tuple(models) if models else DEFAULT_MODELS
         self.cooldown: dict[tuple[int, str], float] = _cooldown if _cooldown is not None else {}
@@ -1420,10 +1422,11 @@ class GroqExtractor:
                         kwargs["reasoning_effort"] = "none"
                     elif model.startswith("openai/gpt-oss-"):
                         kwargs["reasoning_effort"] = "low"
-                    if self._pacer:
+                    pacer = self._google_pacer if isinstance(client, _GoogleClient) else self._pacer
+                    if pacer:
                         # Approximate input tokens by UTF-8 size and reserve the output cap.
                         estimate = len((_SYSTEM_PROMPT + prompt).encode()) // 3 + self.max_tokens
-                        self._pacer.wait(estimate)
+                        pacer.wait(estimate)
                     response = client.chat.completions.create(**kwargs)
                     choices = getattr(response, "choices", None) or ()
                     if not choices:
@@ -1594,6 +1597,7 @@ def build_extractor(
             resolved_budget = LLMBudget(max_calls)
 
     pacer = None
+    google_pacer = None
     resolved_clients: list[Any] = []
     if clients is not None:
         resolved_clients = [c for c in clients if c is not None]
@@ -1611,11 +1615,12 @@ def build_extractor(
             resolved_clients.append(_GoogleClient(google_key, timeout))
             model = effective_env.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
             resolved_models = tuple(resolved_models) + (model,)
-            pacer = _RequestPacer(interval=7.0)
+            google_pacer = _RequestPacer(interval=7.0)
 
     return GroqExtractor(
         clients=resolved_clients,
         _pacer=pacer,
+        _google_pacer=google_pacer,
         models=resolved_models,
         budget=resolved_budget,
         cache=cache,
@@ -1660,6 +1665,7 @@ def extract_with_llm(
                 enabled=client.enabled,
                 _lock=client._lock,
                 _pacer=client._pacer,
+                _google_pacer=client._google_pacer,
                 _cooldown=client.cooldown,
             )
             extractor.clients = client.clients

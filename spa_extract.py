@@ -184,11 +184,11 @@ _ALLOWED_TITLE_ORG_WORDS = frozenset({
     "us", "usa", "france", "sweden", "norway", "finland", "denmark", "nordics",
     "dach", "benelux", "middle", "china", "japan", "australia", "canada",
     "singapore", "the", "and", "of", "for", "development", "innovation",
-    "transformation", "solutions", "analytics", "insights", "payments", "billing",
-    "risk", "credit", "underwriting", "clinical", "medical", "regulatory",
+    "transformation", "solutions", "insights", "payments", "billing",
+    "credit", "underwriting", "clinical", "medical", "regulatory",
     "affairs", "education", "training", "community", "events", "field", "site",
-    "plant", "fleet", "network", "hardware", "firmware", "architecture", "qa",
-    "testing", "automation", "analytics", "modeling", "modelling", "core",
+    "plant", "fleet", "network", "firmware", "architecture", "qa",
+    "testing", "automation", "modeling", "modelling", "core",
     "new", "market", "markets", "strategic", "special", "technical", "general",
     "staff", "chief", "executive", "senior", "managing", "deputy", "head",
     "director", "vp", "officer", "founder", "founding",
@@ -2435,7 +2435,7 @@ def probe_spa_cms(
             next_limit = 2 if ("wordpress" in hints_set and cap >= 3) else cap
             for route in _NEXT_ROUTES[:next_limit]:
                 plan.append(("next_data", f"{origin_url}/_next/data/{ext.build_id}/{route}.json"))
-        if "wordpress" in hints_set or not ext.build_id:
+        if "wordpress" in hints_set or (not ext.build_id and "nextjs_app" not in hints_set):
             plan.append(("wp_pages", f"{origin_url}/wp-json/wp/v2/pages?slug={_WP_SLUGS}&per_page=10&_fields=id,slug,link,title,content,excerpt"))
 
         for kind, target_url in plan:

@@ -560,3 +560,100 @@ class TransferTests(unittest.TestCase):
                     result,
                     ("Renewable Energy & Solar", "keyword", "title", None),
                 )
+
+    def test_security_role_department_and_pv_finance_guards(self):
+        with (
+            patch.dict(
+                sys.modules,
+                {"torch": MagicMock(), "sentence_transformers": MagicMock()},
+            ),
+            patch("supabase.create_client", return_value=MagicMock()),
+            patch("dotenv.load_dotenv"),
+        ):
+            l5 = importlib.import_module("level5.level5")
+            l5s = importlib.import_module("Sustainability.level5_sustain")
+            self.assertEqual(
+                l5.classify_job_department(
+                    {"department": "Security Operations", "title": "Senior Security Analyst"}
+                )[0],
+                "IT & Systems",
+            )
+            self.assertEqual(
+                l5.classify_job_department(
+                    {"department": "Operations", "title": "Security Operations Analyst"}
+                )[0],
+                "IT & Systems",
+            )
+            self.assertEqual(
+                l5.classify_job_department(
+                    {"department": "Operations", "title": "Warehouse Operations Manager"}
+                )[0],
+                "Operations & Supply Chain",
+            )
+            self.assertEqual(
+                l5s.classify_job_department(
+                    {"department": "PV Finance", "title": "Branch Manager"}
+                )[0],
+                "Unclassified",
+            )
+            self.assertEqual(
+                l5s.classify_job_department(
+                    {"department": "PV Finance", "title": "Solar PV Finance Analyst"}
+                )[0],
+                "Solar & Distributed Energy",
+            )
+            self.assertEqual(
+                l5s.classify_job_department(
+                    {"department": "PV", "title": "Collections Manager - PV"}
+                )[0],
+                "Unclassified",
+            )
+            self.assertEqual(
+                l5s.classify_job_department(
+                    {"department": "PV", "title": "PV Design Engineer"}
+                )[0],
+                "Solar & Distributed Energy",
+            )
+
+    def test_publish_per_tenant_circuit_breaker_preserves_healthy_host(self):
+        today = datetime.now(timezone.utc).date().isoformat()
+        bad_urls = [
+            f"https://hanging.zohorecruit.in/jobs/Careers/{1234567890100 + i}/Role"
+            for i in range(4)
+        ]
+        good_url = "https://healthy.zohorecruit.in/jobs/Careers/9876543210123/Role"
+        jobs = [
+            dict(id=i + 1, original_description=TEXT, published_date=today, job_url=u)
+            for i, u in enumerate(bad_urls + [good_url])
+        ]
+        checked = []
+
+        def fake_status(url):
+            checked.append(url)
+            return "unknown" if "hanging." in url else "listed"
+
+        def handler(request):
+            if request.method == "POST":
+                rows = json.loads(request.content)
+                return httpx.Response(201, json=rows)
+            if request.url.path.endswith("/jobs") and "id" not in request.url.params:
+                return httpx.Response(200, json=jobs)
+            return httpx.Response(200, json=[])
+
+        with patch("publishing.listing_status", side_effect=fake_status):
+            stats = publish(
+                client(handler),
+                "jobs",
+                "*",
+                Enrichment(),
+                lambda r: dict(
+                    job_id=r["id"],
+                    published_at=r["published_date"],
+                    job_url=r["job_url"],
+                    generated_description="ROLE\n- " + TEXT,
+                ),
+            )
+        self.assertEqual(checked.count(bad_urls[0]), 1)
+        self.assertEqual(sum("hanging." in u for u in checked), 2)
+        self.assertIn(good_url, checked)
+        self.assertEqual(stats["confirmed_listed"], 1)
