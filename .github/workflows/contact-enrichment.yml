@@ -26,7 +26,7 @@ on:
         options: [normal, llm, zoho]
         default: normal
       rediscover:
-        description: "Refresh domains with no primary provider, largest uncovered lists first"
+        description: "Refresh uncovered openings and domains with no primary provider"
         type: boolean
         default: false
       getprospect_backfill:
@@ -463,6 +463,8 @@ jobs:
                       f"| Rows synced / failed | {md_cell(z.get('rows_synced', 0))} / {md_cell(z.get('rows_failed', 0))} |",
                       f"| Batches succeeded / failed | {md_cell(z.get('batches_succeeded', 0))} / {md_cell(z.get('batches_failed', 0))} |",
                   ]
+                  for tier, count in sorted(z.get("outreach", {}).get("tiers", {}).items()):
+                      lines.append(f"| Priority People · {md_cell(tier)} | {md_cell(count)} |")
                   qc = z.get("queue_counts")
                   if isinstance(qc, dict) and qc:
                       lines.append(

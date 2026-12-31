@@ -1944,6 +1944,7 @@ def discover_web_search(
     target_role: str = "unknown",
     departments=(),
     reporting_titles=(),
+    planned_queries=(),
     session=None,
     fetch_fn=None,
     is_safe_url=None,
@@ -1974,13 +1975,13 @@ def discover_web_search(
     budget = (state if state is not None else {}).setdefault("search_budget", SearchBudget())
     api_statuses = {}
     max_q = max(0, min(int(max_queries or 0), 6))
-    queries = build_search_queries(
+    queries = list(planned_queries[:max_q]) or build_search_queries(
         company_name, norm_domain, target_role=target_role,
         departments=departments, reporting_titles=reporting_titles, max_queries=max_q,
     )
     if apis and target_role == "unknown" and max_q >= 3:
         queries = [*queries[:2], f'site:{norm_domain} ("we employ" OR "employees" OR "team members")']
-    if apis and len(queries) >= 2:
+    if apis and not planned_queries and len(queries) >= 2:
         dept = next((_clean_department_phrase(d) for d in departments if d and d not in {"HR", "Recruiting"}), "")
         title = "founder" if target_role == "founder" else (dept or "hiring manager")
         queries[1] = f'site:linkedin.com/in/ "{_sanitize_query_term(company_name) or norm_domain}" "{_sanitize_query_term(title)}"'
@@ -2457,6 +2458,7 @@ def discover_web_contacts(
     departments=(),
     manager_names=(),
     reporting_titles=(),
+    planned_queries=(),
     session=None,
     fetch_fn=None,
     is_safe_url=None,
@@ -2551,6 +2553,7 @@ def discover_web_contacts(
                 target_role=norm_role,
                 departments=departments,
                 reporting_titles=reporting_titles,
+                planned_queries=planned_queries,
                 session=session,
                 fetch_fn=fetch_fn,
                 is_safe_url=is_safe_url,

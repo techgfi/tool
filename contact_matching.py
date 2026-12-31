@@ -431,10 +431,27 @@ _NAME_SEQUENCE_RE = re.compile(
     r"[A-Z]\.|van|de|von|da|di|der|den|bin|al|la)){1,4}\b"
 )
 _REPORTING_TITLE_RE = re.compile(
-    r"(?i:(?:the\s+)?(?:head of|director of|manager of|VP of|VP|chief|associate director|"
-    r"director|partner|CTO|CEO|CFO|COO|[A-Z][\w/-]* manager))\b"
+    r"(?i:(?:(?:the|our)\s+)?(?:(?:regional|global|group|country|business unit|senior)\s+)?(?:head of|director of|manager of|VP of|VP|chief|associate director|"
+    r"director|partner|CTO|CEO|CFO|COO|(?:[A-Z][\w/-]* ){1,3}manager))\b"
     r"(?:[ ,]+(?:[A-Z][\w/-]*|and|of|&)){0,6}"
 )
+
+
+_FUNCTION_TITLE = re.compile(
+    r"\b(?:(?:regional|global|group|country|senior) )?"
+    r"(?:(?:head|director|manager|vp) of )?"
+    r"(?:(?:electrical|civil|mechanical|software|structural|power systems|process|project) )?"
+    r"(?:engineering|sales|marketing|operations|finance|sustainability|supply chain|legal|"
+    r"data|design|IT|procurement|construction|product|maintenance|production|quality)"
+    r"(?: (?:manager|director|team lead|head))?\b", re.I,
+)
+
+
+def listing_title(context, fallback):
+    for match in _FUNCTION_TITLE.finditer(context):
+        if role_category(match[0]) == "dept_head":
+            return match[0]
+    return fallback
 
 
 def _reporting_contacts(lines):
@@ -448,7 +465,7 @@ def _reporting_contacts(lines):
         if not detail and i + 1 < len(lines):
             detail = lines[i + 1]
         if title := _REPORTING_TITLE_RE.match(detail):
-            titles.append(title[0].removeprefix("the "))
+            titles.append(re.sub(r"^(?:the|our)\s+", "", title[0], flags=re.I))
         elif name := _NAME_SEQUENCE_RE.match(detail):
             if _looks_like_person_name(name[0]):
                 names[name[0].casefold()] = name[0]
@@ -635,7 +652,7 @@ def extract_jd_contacts(raw_description, comp_domain=""):
             elif _REPORTS_RE.search(context):
                 title, rank = "Reporting Manager", 5
             elif lead := _JOB_LEAD_RE.search(context):
-                label = lead[0]
+                label = listing_title(context, lead[0])
                 title, rank = f"{label} (job listing)", 3
             else:
                 title, rank = "Job contact", 2
@@ -799,6 +816,10 @@ def department_match(title, departments):
         if terms & wanted:
             return True
     return False
+
+
+def small_company_founder(title, company):
+    return role_category(title) == "founder" and 30 <= int(company.get("employee_count") or 0) <= 100
 
 
 def matches_target(title, role, departments=()):
@@ -1172,7 +1193,7 @@ def select_job_contact(job, jd, company):
             person = {**person, "evidence": evidence}
         elif source == "jd_direct" and title.endswith(" (job listing)"):
             kind = "job_lead"
-        elif department_match(title, [department]):
+        elif department_match(title, [department]) or small_company_founder(title, company):
             kind = "department_lead"
         else:
             continue

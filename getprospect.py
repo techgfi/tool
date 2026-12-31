@@ -7,8 +7,9 @@ import requests
 
 from contact_matching import (
     _clean_email, _looks_like_person_name, company_candidates, company_size,
-    matches_target, role_category, select_job_contact, work_email,
+    job_department, small_company_founder, matches_target, role_category, select_job_contact, work_email,
 )
+from responsibility import scope_match
 from outreach_exports import annotate_queue, job_export
 
 
@@ -179,17 +180,20 @@ def backfill(client, groups, companies, excluded, save, deadline):
             row = job_export(job, {**jd, "outreach": decision}, company)
             rows.append(row)
             rows.extend({**row, **extra} for extra in decision.get("additional_contacts", []))
-            if (jd.get("restricted") or decision["match_status"] != "missing_contact"
+            if (jd.get("restricted") or decision["match_status"] == "matched"
                     or company.get("mx_valid") is not True or role == "unknown"):
                 continue
             for p in company_candidates(company):
                 name, title = p.get("name"), p.get("title") or ""
                 if (not p.get("email") and _looks_like_person_name(name)
                         and role_category(title) not in {"recruiter", "hr"}
-                        and matches_target(title, role, [job.get("department") or ""])):
-                    names.append((domain, name, title))
+                        and scope_match(title, job.get("location")) is not None
+                        and (matches_target(title, role, [job_department(job)]) or small_company_founder(title, company))):
+                    exact = title.casefold() in {t.casefold() for t in jd.get("reporting_titles", ())}
+                    details = {k: p[k] for k in ("linkedin_url", "source_url", "evidence") if p.get(k)}
+                    names.append((1 if exact else 2, domain, name, title, details))
             if role == "hiring_manager":
-                names.extend((domain, name, "Hiring Manager") for name in jd.get("manager_names", [])
+                names.extend((0, domain, name, "Hiring Manager", {}) for name in jd.get("manager_names", [])
                              if _looks_like_person_name(name))
     annotate_queue(rows)
     blocked.update(r.get("primary_email") or r.get("review_email") for r in rows if r["queue"] == "restricted")
@@ -260,6 +264,6 @@ def backfill(client, groups, companies, excluded, save, deadline):
             if email and email not in blocked:
                 process(domain, "verify", {"email": email})
         if queue == "check_mailbox":
-            for domain, name, title in names:
-                process(domain, "find", {"full_name": name, "domain": domain}, {"name": name, "title": title})
+            for _, domain, name, title, details in sorted(names, key=lambda item: item[0]):
+                process(domain, "find", {"full_name": name, "domain": domain}, {"name": name, "title": title, **details})
     return changed

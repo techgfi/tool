@@ -81,6 +81,7 @@ from outreach_priority import (
 from publishing import company_domain
 from scraper_utils import fetch_all_rows as _fetch_all_rows, retry_call
 from spa_extract import extract_spa_data, probe_spa_cms
+from responsibility import search_plan
 from web_discovery import SearchBudget, discover_web_contacts
 
 USER_AGENT = "GFIContactEnrichment/1.0 (+https://growthforimpact.co)"
@@ -3724,6 +3725,10 @@ def _fetch_free_signals(
                     local_state = web_state
                     local_cache = web_cache if web_cache is not None else {}
                 try:
+                    existing = info.get("existing") or {}
+                    cursor = (existing.get("discovery") or {}).get("search_cursor", 0)
+                    plan = search_plan(info.get("company_name") or domain, info.get("openings", ()),
+                                       existing.get("employee_count"), cursor) if prov_role == "hiring_manager" else []
                     web_res = discover_web_contacts(
                         domain,
                         info.get("company_name", ""),
@@ -3733,7 +3738,7 @@ def _fetch_free_signals(
                         reporting_titles=info.get("reporting_titles", ()),
                         session=crawl_session,
                         is_safe_url=is_safe_public_url,
-                        max_queries=3,
+                        planned_queries=plan, max_queries=len(plan) or 3,
                         max_github_requests=6,
                         deadline=run_deadline,
                         state=local_state,
@@ -3746,6 +3751,8 @@ def _fetch_free_signals(
                                 _record_headcount_evidence(site_info.setdefault("headcount_evidence", {}),
                                                            "site_text", count=count, url=url)
                             site_info["size_bands"] = [*(site_info.get("size_bands") or []), *_size_bands(page)]
+                    if plan:
+                        info["search_cursor"] = cursor + len(set(web_res.get("queries_run") or []))
                     site_info["web_discovery"] = web_res
                 except Exception as exc:
                     errors.append(f"web:{type(exc).__name__}")
@@ -4520,6 +4527,7 @@ def _enrich_finalize(ctx, apollo, hunter, snov):
             "cms_hints": list(site_info.get("cms_hints") or prior_discovery.get("cms_hints") or ()),
             "spa_payload_types": list(site_info.get("spa_payload_types") or prior_discovery.get("spa_payload_types") or ()),
             "checks": checks,
+            "search_cursor": info.get("search_cursor", prior_discovery.get("search_cursor", 0)),
             "rediscovered_at": prior_discovery.get("rediscovered_at"),
             "getprospect_checks": prior_discovery.get("getprospect_checks", []),
             "getprospect_misses": prior_discovery.get("getprospect_misses", {}),
@@ -4641,6 +4649,8 @@ def _prepare_domain(info, existing):
     pending = Counter()
     all_covered = True
     for job, jd in info["openings"]:
+        if jd.get("restricted"):
+            continue
         direct = [c for c in jd.get("candidates", []) if role_category(c["title"]) == "hiring_manager"]
         managers.extend(direct)
         job_leads.extend(
@@ -4879,11 +4889,11 @@ def _run_enrichment_core(
     if rediscover:
         todo = [(dom, info) for dom, info in groups.items()
                 if not info["existing"].get("manual_override")
-                and not info["existing"].get("source_provider")
+                and (info["uncovered"] or not info["existing"].get("source_provider"))
                 and any(not jd.get("restricted") for _, jd in info["openings"])]
         todo.sort(key=lambda pair: (
             (pair[1]["existing"].get("discovery") or {}).get("rediscovered_at") or "",
-            -len(pair[1]["openings"]), pair[0]))
+            -pair[1]["uncovered"], pair[0]))
         for _, info in todo:
             info["rediscover"] = True
     if getprospect or llm_only:
@@ -5697,7 +5707,7 @@ def parse_args(argv=None):
     p.add_argument("--refresh-days", type=int, default=DEFAULT_REFRESH_DAYS)
     p.add_argument("--limit", type=int, default=0, help="Max domains to process (0 = no cap)")
     p.add_argument("--llm-only", action="store_true", help="Resume grounded JD extraction from the live cache")
-    p.add_argument("--rediscover", action="store_true", help="Refresh domains without a primary provider")
+    p.add_argument("--rediscover", action="store_true", help="Refresh uncovered openings and domains without a primary provider")
     p.add_argument("--getprospect-backfill", action="store_true", help="Use GetProspect on the full live backlog")
     p.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS, help="Parallel free-check workers (1-12)")
     p.add_argument("--dry-run", action="store_true", help="Do not write anything to Supabase")

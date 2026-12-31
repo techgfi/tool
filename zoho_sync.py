@@ -34,6 +34,7 @@ from outreach_priority import (
     build_company_dept_gaps,
     format_priority_zoho_rows,
 )
+from responsibility import best_fits
 from scraper_utils import create_supabase_from_env, retry_call
 
 ZOHO_DC_HOSTS = {
@@ -1595,10 +1596,57 @@ def _holds(records, today):
     return blocked, companies
 
 
+def _review_evidence(db, raw, email_statuses):
+    """Recover reporting lines and truncated role labels from the same live listing."""
+    from contact_enrichment import load_raw_descriptions
+    from contact_matching import _jd_lines, _reporting_contacts, listing_title
+
+    review = []
+    for row in raw:
+        email = row.get("review_email")
+        if email and not row.get("best_email"):
+            row["email_status"] = _overlay_review_email_status(row, "", email, email_statuses)
+            if row["email_status"] == "verified" and not _is_truthy(row.get("outreach_restricted")):
+                review.append(row)
+    descriptions = load_raw_descriptions(db, review)
+    reports = {}
+    for row in review:
+        ref = row["source_table"], row["job_id"]
+        if ref not in reports:
+            reports[ref] = _reporting_contacts(_jd_lines(descriptions.get(ref, ""))[0])[1]
+        row["reporting_titles"] = reports[ref]
+        if row.get("match_status") == "job_lead":
+            row["review_title"] = listing_title(row.get("match_evidence") or "", row.get("review_title"))
+
+
+def _rank_person(row, confirmed_job, fit):
+    job = confirmed_job
+    if job:
+        founder = job["target_role"] == "founder"
+        row.update(Tier="A · Verified founder" if founder else "A · Confirmed", Score=100,
+                   Reason="Verified founder at a small employer. Vacancy ownership unconfirmed." if founder
+                   else "Hiring responsibility documented for the linked opening.")
+    elif (fit and row["Email Status"] == "verified" and row["Restricted"] == "No"
+          and row["Domain"].lower() == fit[2]["domain"].lower()
+          and row["Contact Name"].strip().casefold() == fit[2]["review_name"].strip().casefold()):
+        score, reason, job = fit
+        row.update(Tier="B · Inferred decision-maker" if score >= 80 else "C · Inferred influencer",
+                   Score=score, Reason=spreadsheet_value(reason))
+    else:
+        row.update(Tier="Research", Score=0, Reason="Check role and listing evidence" if
+                   row["Email Status"] == "verified" else "Verify work email and role")
+        return
+    row["Sample Job Titles"] = spreadsheet_value(job["title"])
+    row["Sample Job URL"] = safe_http_url(job["job_url"])
+    row["Contact Title"] = spreadsheet_value(job.get("best_contact_title") or job.get("review_title"))
+    row["Match Status"] = job["match_status"]
+
+
 def _sync_workspace(client, sheets, raw, priority, records, batch_size, today):
     blocked, held = _holds(records, today)
     keep, tracker, verified = [], {}, {}
     confirmed = _confirmed_jobs(raw)
+    fits = best_fits(raw)
     fresh = 0
     for key, row in priority:
         email = str(row.get("Email") or "").lower()
@@ -1616,6 +1664,7 @@ def _sync_workspace(client, sheets, raw, priority, records, batch_size, today):
             fresh += 1
         if str(row.get("Domain") or "").lower() in held:
             continue
+        _rank_person(row, confirmed[email][0] if eligible else None, fits.get(email))
         keep.append((key, row))
         if eligible:
             jobs = confirmed[email]
@@ -1636,7 +1685,10 @@ def _sync_workspace(client, sheets, raw, priority, records, batch_size, today):
                   gap["unrestricted_jobs_count"], gap["gap_type"], gap["target_role"], gap["employees_display"],
                   gap["gap_score"], safe_http_url(urls[0]) if urls else "")
         gaps[key] = {k: spreadsheet_value(v) for k, v in zip(GAP_FIELDS, values)}
-    stats = {"first_verified": fresh, "eligible_verified": len(verified), "department_gaps": len(gaps),
+    keep.sort(key=lambda pair: (pair[1]["Tier"][0], -pair[1]["Score"], pair[1]["Rank"]))
+    for rank, (_, row) in enumerate(keep, 1):
+        row["Rank"] = rank
+    stats = {"tiers": dict(Counter(row["Tier"] for _, row in keep)), "first_verified": fresh, "eligible_verified": len(verified), "department_gaps": len(gaps),
              "held_companies": len(held), "suppressed_or_held": len(priority) - len(keep)}
     for tab, fields, rows in ((TRACKER, TRACK_FIELDS, tracker), (VERIFIED, VERIFIED_FIELDS, verified),
                               (GAPS, GAP_FIELDS, gaps)):
@@ -1713,6 +1765,7 @@ def _sync_priority_tab(client, sheets, priority_tab, priority_mapped, batch_size
                     "Priority Key": spreadsheet_value(raw_key),
                     "Rank": "",
                     "Score": 0.0,
+                    "Tier": "",
                     "Reason": "Stale — no longer in live queue",
                     "Open Jobs": 0,
                     "row_index": existing_rec["row_index"],
@@ -1727,6 +1780,13 @@ def _sync_priority_tab(client, sheets, priority_tab, priority_mapped, batch_size
                 send_fn(chunk)
                 synced += len(chunk)
 
+        if clear_empty:
+            stored = client.fetch_existing_records("Priority Key")
+            live = {_norm_compare(r.get("Priority Key") or k).lower(): r for k, r in stored.items()}
+            for key, row in priority_mapped:
+                if any(_norm_compare(live.get(key, {}).get(f), is_int=f == "Rank")
+                       != _norm_compare(row[f], is_int=f == "Rank") for f in ("Tier", "Rank", "Sample Job URL")):
+                    raise ZohoAPIError("Priority readback mismatch")
         return {
             "priority_rows_added": len(to_add),
             "priority_rows_updated": len(to_update),
@@ -1934,6 +1994,8 @@ def sync_jobs_to_zoho(
         "errors": [],
     }
 
+    if workspace:
+        _review_evidence(db, raw_rows, email_statuses)
     priority_input = [*raw_rows, *_profile_rows(raw_rows, discoveries)] if include_priority else []
     priority_mapped = _prepare_priority_rows(priority_input, email_statuses=email_statuses) if include_priority else []
     if include_priority:
