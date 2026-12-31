@@ -177,6 +177,19 @@ def extract_dedup_meta(row):
     }
 
 
+def standardize_dedup_meta(row):
+    raw_location = row.get("location")
+    if not is_india_location(
+        raw_location, llm_complete=enrichment.complete, cache=INDIA_LOCATION_CACHE
+    ):
+        return None
+    meta = extract_dedup_meta(row)
+    meta["location"] = standardize_location(
+        raw_location, llm_complete=enrichment.complete, cache=LOCATION_CACHE
+    )
+    return meta
+
+
 def build_row(row):
     raw_location = row.get("location")
     # Filter on raw location before standardization so non-India rows never spend Groq calls
@@ -232,6 +245,7 @@ def run_pipeline():
         enrichment,
         build_row,
         extract_meta=extract_dedup_meta,
+        standardize_meta=standardize_dedup_meta,
     )
 
 

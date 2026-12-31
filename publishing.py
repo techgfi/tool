@@ -470,7 +470,16 @@ def _check_listing(url, identity, check_budget, tenant_failures):
     return status, check_budget - elapsed
 
 
-def publish(db, source, selection, enrichment, build_row, batch_size=50, extract_meta=None):
+def publish(
+    db,
+    source,
+    selection,
+    enrichment,
+    build_row,
+    batch_size=50,
+    extract_meta=None,
+    standardize_meta=None,
+):
     today = datetime.now(timezone.utc).date()
     cutoff = (today - timedelta(days=90)).isoformat()
     # Each workflow owns retention for its own source.
@@ -545,6 +554,24 @@ def publish(db, source, selection, enrichment, build_row, batch_size=50, extract
             if status == "closed":
                 stats["closed"] += 1
                 continue
+            if standardize_meta is not None:
+                std_meta = standardize_meta(row)
+                if std_meta is None:
+                    stats["location_filtered"] += 1
+                    continue
+                if dedup_keys(std_meta) & (dedup_seen | batch_dedup):
+                    stats["duplicate"] += 1
+                    print(
+                        json.dumps(
+                            dict(
+                                source=source,
+                                job=row["id"],
+                                outcome="duplicate",
+                                match="meta_std",
+                            )
+                        )
+                    )
+                    continue
             if hasattr(enrichment, "department_meta"):
                 enrichment.department_meta = {}
             obj = build_row(row)

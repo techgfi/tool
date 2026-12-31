@@ -657,3 +657,137 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(sum("hanging." in u for u in checked), 2)
         self.assertIn(good_url, checked)
         self.assertEqual(stats["confirmed_listed"], 1)
+
+    def test_standardize_meta_skips_duplicate_and_filtered_before_description(self):
+        today = datetime.now(timezone.utc).date().isoformat()
+        existing = [
+            dict(
+                source_table="jobs",
+                job_id=100,
+                company_name="Acme Energy",
+                company_website="https://acme.example",
+                title="Solar Engineer",
+                location="Bangalore, Karnataka, India",
+                job_url="https://acme.example/jobs/100",
+            )
+        ]
+        jobs = [
+            dict(
+                id=101,
+                company_name="Acme Energy",
+                company_website="https://acme.example",
+                title="Solar Engineer",
+                location="Bengaluru Urban (Hybrid), 560001",
+                job_url="https://acme.example/jobs/101",
+                original_description=TEXT,
+                published_date=today,
+            ),
+            dict(
+                id=102,
+                company_name="Acme Energy",
+                company_website="https://acme.example",
+                title="Wind Analyst",
+                location="Berlin, Germany",
+                job_url="https://acme.example/jobs/102",
+                original_description=TEXT,
+                published_date=today,
+            ),
+        ]
+
+        def handler(request):
+            if request.url.path.endswith("/jobs_uploadable_wp") and "job_id" in request.url.params.get("select", ""):
+                return httpx.Response(200, json=existing if "source_table,job_id" in request.url.params.get("select", "") else [])
+            if request.url.path.endswith("/jobs") and "id" not in request.url.params:
+                return httpx.Response(200, json=jobs)
+            return httpx.Response(200, json=[])
+
+        desc_calls = []
+
+        def build_row(row):
+            desc_calls.append(row["id"])
+            return dict(
+                job_id=row["id"],
+                published_at=row["published_date"],
+                job_url=row["job_url"],
+                generated_description="ROLE\n- " + TEXT,
+            )
+
+        def std_meta(row):
+            if row["id"] == 102:
+                return None
+            return dict(
+                company_name=row["company_name"],
+                company_website=row["company_website"],
+                title=row["title"],
+                location="Bangalore, Karnataka, India",
+                job_url=row["job_url"],
+            )
+
+        stats = publish(
+            client(handler),
+            "jobs",
+            "*",
+            Enrichment(),
+            build_row,
+            extract_meta=lambda r: dict(
+                company_name=r["company_name"],
+                company_website=r["company_website"],
+                title=r["title"],
+                location=r["location"],
+                job_url=r["job_url"],
+            ),
+            standardize_meta=std_meta,
+        )
+        self.assertEqual(desc_calls, [])
+        self.assertEqual(stats["duplicate"], 1)
+        self.assertEqual(stats["location_filtered"], 1)
+
+    def test_level5_standardize_dedup_meta_caches_location(self):
+        with (
+            patch.dict(
+                sys.modules,
+                {"torch": MagicMock(), "sentence_transformers": MagicMock()},
+            ),
+            patch("supabase.create_client", return_value=MagicMock()),
+            patch("dotenv.load_dotenv"),
+        ):
+            l5 = importlib.import_module("level5.level5")
+            l5s = importlib.import_module("Sustainability.level5_sustain")
+            l5.LOCATION_CACHE.clear()
+            l5s.LOCATION_CACHE.clear()
+            l5s.INDIA_LOCATION_CACHE.clear()
+            row = {
+                "id": 1,
+                "title": "Solar Engineer",
+                "location": "Special Campus Plot 42",
+                "job_url": "https://acme.example/jobs/1",
+                "original_description": TEXT,
+                "published_date": datetime.now(timezone.utc).date().isoformat(),
+                "scrapes": {"ats_website": {"companies": {"name": "Acme", "homepage_url": "https://acme.example"}}},
+                "companies_sustain": {"company_name": "Acme", "company_url": "https://acme.example"},
+            }
+            with (
+                patch.object(l5.enrichment, "complete", return_value="Bangalore, Karnataka, India") as l5_complete,
+                patch.object(l5.enrichment, "description", return_value="ROLE\n- " + TEXT),
+            ):
+                meta = l5.standardize_dedup_meta(row)
+                obj = l5.build_row(row)
+                self.assertEqual(meta["location"], "Bangalore, Karnataka, India")
+                self.assertEqual(obj["location"], "Bangalore, Karnataka, India")
+                self.assertEqual(l5_complete.call_count, 1)
+
+            foreign_row = dict(row, location="Berlin, Germany")
+
+            def _fake_sustain_complete(prompt, system=None):
+                return "True" if system == "Return ONLY True or False." else "Bangalore, Karnataka, India"
+
+            with (
+                patch.object(l5s.enrichment, "complete", side_effect=_fake_sustain_complete) as l5s_complete,
+                patch.object(l5s.enrichment, "description", return_value="ROLE\n- " + TEXT),
+            ):
+                self.assertIsNone(l5s.standardize_dedup_meta(foreign_row))
+                meta_s = l5s.standardize_dedup_meta(row)
+                obj_s = l5s.build_row(row)
+                self.assertEqual(meta_s["location"], "Bangalore, Karnataka, India")
+                self.assertEqual(obj_s["location"], "Bangalore, Karnataka, India")
+                self.assertEqual(l5s_complete.call_count, 2)

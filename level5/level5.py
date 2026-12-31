@@ -196,6 +196,14 @@ def extract_dedup_meta(row):
     }
 
 
+def standardize_dedup_meta(row):
+    meta = extract_dedup_meta(row)
+    meta["location"] = standardize_location(
+        row.get("location"), llm_complete=enrichment.complete, cache=LOCATION_CACHE
+    )
+    return meta
+
+
 def build_row(row):
     generated_description = enrichment.description(row["original_description"])
     if not generated_description:
@@ -244,6 +252,7 @@ def run_pipeline():
         enrichment,
         build_row,
         extract_meta=extract_dedup_meta,
+        standardize_meta=standardize_dedup_meta,
     )
 
 
