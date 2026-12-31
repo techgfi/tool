@@ -1,4 +1,4 @@
-"""Public-web contact discovery (GitHub API, DDG/Brave search, press-release/sitemap hints).
+"""Public-web contact discovery (GitHub API, budgeted search, press-release/sitemap hints).
 
 Zero network or DB side effects on import. All external requests are strictly
 budgeted, SSRF-checked on every redirect hop, byte-capped, and respect
@@ -15,6 +15,7 @@ import os
 import re
 import socket
 import time
+import threading
 import unicodedata
 from html import unescape
 from urllib.parse import parse_qs, quote, quote_plus, urljoin, urlparse
@@ -433,11 +434,11 @@ def _url_origin(url: str) -> tuple[str, str, int]:
 def _strip_cross_origin_headers(headers: dict) -> dict:
     return {
         k: v for k, v in headers.items()
-        if str(k).lower() not in {"authorization", "x-subscription-token", "cookie"}
+        if str(k).lower() not in {"authorization", "x-subscription-token", "x-api-key", "cookie"}
     }
 
 
-def _http_get(
+def _http_request(
     url: str,
     *,
     session=None,
@@ -446,6 +447,7 @@ def _http_get(
     safe_hosts: dict | None = None,
     headers: dict | None = None,
     params: dict | None = None,
+    json_body: dict | None = None,
     timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
     max_bytes: int = MAX_HTML_BYTES,
     max_redirects: int = MAX_REDIRECTS,
@@ -478,10 +480,13 @@ def _http_get(
             resp = None
             try:
                 if fetch_fn is not None:
-                    resp = fetch_fn(current, headers=req_headers, params=req_params, timeout=eff_timeout)
+                    extra = {"json": json_body} if json_body is not None else {}
+                    resp = fetch_fn(current, headers=req_headers, params=req_params, timeout=eff_timeout, **extra)
                 else:
-                    resp = session.get(
+                    send = session.post if json_body is not None else session.get
+                    resp = send(
                         current,
+                        **({"json": json_body} if json_body is not None else {}),
                         headers=req_headers,
                         params=req_params,
                         timeout=eff_timeout,
@@ -502,7 +507,7 @@ def _http_get(
 
             if status_code in _REDIRECT_STATUS_CODES:
                 loc = next((v for k, v in resp_headers.items() if str(k).lower() == "location"), None)
-                if not loc or hop >= max_redirects:
+                if json_body is not None or not loc or hop >= max_redirects:
                     return "blocked", status_code, resp_headers, "", current
                 next_url = urljoin(current, str(loc))
                 old_origin = _url_origin(current)
@@ -1312,7 +1317,7 @@ def discover_github(
         if requests_made >= max_requests or "github" in blocked_providers:
             return "budget", 0, {}, "", url
         requests_made += 1
-        status, code, hdrs, body, final_url = _http_get(
+        status, code, hdrs, body, final_url = _http_request(
             url,
             session=session,
             fetch_fn=fetch_fn,
@@ -1764,6 +1769,10 @@ def parse_brave_results(payload_text: str, *, max_results: int = 10) -> list[dic
     except ValueError:
         return []
     items = ((data or {}).get("web") or {}).get("results") or []
+    return _parse_search_items(items, "description", max_results)
+
+
+def _parse_search_items(items, snippet_field, max_results=10):
     results: list[dict] = []
     seen_urls: set[str] = set()
     for item in items:
@@ -1773,8 +1782,9 @@ def parse_brave_results(payload_text: str, *, max_results: int = 10) -> list[dic
         if not url or url in seen_urls or not is_safe_public_url(url, resolve_dns=False):
             continue
         seen_urls.add(url)
-        parts = [str(item.get("description") or "").strip()]
-        for extra in item.get("extra_snippets") or []:
+        parts = [str(item.get(snippet_field) or "").strip()]
+        extras = item.get("extra_snippets") if snippet_field == "description" else None
+        for extra in extras if isinstance(extras, list) else ():
             if isinstance(extra, str) and extra.strip():
                 parts.append(extra.strip())
         snippet = re.sub(r"\s+", " ", " | ".join(p for p in parts if p))[:700]
@@ -1834,6 +1844,55 @@ def result_matches_company(result: dict, company_name: str, domain: str) -> bool
     return False
 
 
+class SearchBudget:
+    """One shared gate per API across all domain workers in a run."""
+
+    def __init__(self):
+        self.remaining = {"tinysearch": 150, "tavily": 30}
+        self.locks = {name: threading.Lock() for name in self.remaining}
+        self.stopped = {}
+        self.next_start = {}
+
+    def search(self, provider, key, query, *, deadline, sleep_fn, **http):
+        # Serialize per provider so a 429 also stops already queued workers.
+        with self.locks[provider]:
+            if provider in self.stopped:
+                return self.stopped[provider], None
+            if not self.remaining[provider]:
+                return "budget_exhausted", None
+            now = time.monotonic()
+            delay = max(0, self.next_start.get(provider, 0) - now)
+            if deadline is not None and now + delay >= deadline:
+                return "timeout", None
+            if delay and sleep_fn:
+                sleep_fn(delay)
+            tiny = provider == "tinysearch"
+            self.next_start[provider] = time.monotonic() + (2.1 if tiny else 1.1)
+            self.remaining[provider] -= 1
+            status, code, _, body, _ = _http_request(
+                "https://api.search.tinyfish.ai/" if tiny else "https://api.tavily.com/search",
+                headers={"X-API-Key": key} if tiny else {"Authorization": f"Bearer {key}"},
+                params={"query": query} if tiny else None,
+                json_body=None if tiny else {"query": query, "search_depth": "basic", "max_results": 10},
+                deadline=deadline, max_redirects=0, max_bytes=MAX_JSON_BYTES,
+                check_captcha_body=False, **http,
+            )
+            if code == 401:
+                status = "auth_failed"
+            elif code in (402, 432, 433):
+                status = "quota_exhausted"
+            if status == "ok":
+                try:
+                    items = json.loads(body)["results"]
+                    if isinstance(items, list):
+                        return "ok", _parse_search_items(items, "snippet" if tiny else "content")
+                except (ValueError, KeyError, TypeError):
+                    pass
+                status = "invalid_response"
+            self.stopped[provider] = status
+            return status, []
+
+
 def discover_web_search(
     domain: str,
     company_name: str = "",
@@ -1855,11 +1914,18 @@ def discover_web_search(
     state: dict | None = None,
     sleep_fn=time.sleep,
 ) -> dict:
-    """Run budgeted public web search queries via optional Brave API (if key set) or DDG HTML/Lite."""
+    """Share the domain query cap across configured search providers."""
     norm_domain = _host_without_www(domain)
     env_map = os.environ if env is None else env
     brave_key = brave_api_key if brave_api_key is not None else (env_map.get("BRAVE_SEARCH_API_KEY") or "").strip() or None
-    provider = "brave" if brave_key else "ddg"
+    keys = {name: (env_map.get(var) or "").strip() for name, var in (
+        ("tinysearch", "TINYFISH_API_KEY"), ("tavily", "TAVILY_API_KEY")
+    )}
+    apis = [name for name, key in keys.items() if key]
+    legacy = "brave" if brave_key else "ddg"
+    provider = apis[0] if apis else legacy
+    budget = (state if state is not None else {}).setdefault("search_budget", SearchBudget())
+    api_statuses = {}
     max_q = max(0, min(int(max_queries or 0), 6))
     queries = build_search_queries(
         company_name, norm_domain, target_role=target_role,
@@ -1881,7 +1947,7 @@ def discover_web_search(
         return out
 
     blocked_providers = state.setdefault("blocked_providers", set()) if state is not None else set()
-    if provider in blocked_providers:
+    if not apis and provider in blocked_providers:
         out["status"] = "blocked"
         return out
 
@@ -1900,68 +1966,99 @@ def discover_web_search(
         if deadline is not None and time.monotonic() >= deadline:
             last_status = "timeout"
             break
-        if provider in blocked_providers:
-            break
-        if idx > 0 and min_delay_sec > 0 and sleep_fn is not None:
-            cache_check_key = (provider, ddg_endpoint, query)
-            if cache_check_key not in req_cache:
-                sleep_fn(min_delay_sec)
-
-        cache_key = (provider, ddg_endpoint, query)
-        if cache_key in req_cache:
-            st, body = req_cache[cache_key]
-        else:
-            out["queries_run"].append(query)
-            if provider == "brave":
-                st, _code, _hdrs, body, _final = _http_get(
-                    BRAVE_SEARCH_URL,
-                    session=session,
-                    fetch_fn=fetch_fn,
-                    is_safe_url=is_safe_url,
-                    safe_hosts=safe_hosts,
-                    headers={"Accept": "application/json", "X-Subscription-Token": brave_key},
-                    params={"q": query, "count": 10},
-                    max_bytes=MAX_JSON_BYTES,
-                    deadline=deadline,
-                    check_captcha_body=False,
-                )
+        parsed = None
+        # Reserve the last query for a different index when no leads surfaced.
+        if idx and idx == len(queries) - 1 and len(apis) > 1 and not (people or emails):
+            apis.pop(0)
+        while apis:
+            provider = apis[0]
+            cache_key = (provider, query)
+            if cache_key in req_cache:
+                parsed = req_cache[cache_key]
+                st = "ok"
             else:
-                endpoint_url = DDG_LITE_URL if ddg_endpoint == "lite" else DDG_HTML_URL
-                st, _code, _hdrs, body, _final = _http_get(
-                    endpoint_url,
-                    session=session,
-                    fetch_fn=fetch_fn,
-                    is_safe_url=is_safe_url,
-                    safe_hosts=safe_hosts,
-                    params={"q": query},
-                    max_bytes=MAX_HTML_BYTES,
-                    deadline=deadline,
+                st, parsed = budget.search(
+                    provider, keys[provider], query, deadline=deadline, sleep_fn=sleep_fn,
+                    session=session, fetch_fn=fetch_fn, is_safe_url=is_safe_url, safe_hosts=safe_hosts,
                 )
-            if st == "ok":
-                req_cache[cache_key] = (st, body)
+                if parsed is not None:
+                    out["queries_run"].append(query)
+                if st == "ok":
+                    req_cache[cache_key] = parsed
+            if parsed or st != "ok":
+                api_statuses[provider] = st
+            else:
+                api_statuses.setdefault(provider, "no_results")
+            if st != "ok":
+                apis.pop(0)
+                last_status = st
+            if parsed is not None:
+                break
+        if parsed is None:
+            provider = legacy
+            if provider in blocked_providers:
+                last_status = "blocked"
+                break
+            if idx > 0 and min_delay_sec > 0 and sleep_fn is not None:
+                cache_check_key = (provider, ddg_endpoint, query)
+                if cache_check_key not in req_cache:
+                    sleep_fn(min_delay_sec)
 
-        if st in {"blocked", "rate_limited", "captcha"}:
-            blocked_providers.add(provider)
-            last_status = st
-            break
-        if st == "timeout" and (deadline is None or time.monotonic() < deadline):
-            if state is not None:
-                timeouts = state.setdefault("timeouts", {})
-                timeouts[provider] = timeouts.get(provider, 0) + 1
-                if timeouts[provider] >= 2:
-                    blocked_providers.add(provider)
-                    last_status = "timeout"
-                    break
-            last_status = st
-            continue
-        if st != "ok":
-            last_status = st
-            continue
-        if state is not None and "timeouts" in state:
-            state["timeouts"][provider] = 0
+            cache_key = (provider, ddg_endpoint, query)
+            if cache_key in req_cache:
+                st, body = req_cache[cache_key]
+            else:
+                out["queries_run"].append(query)
+                if provider == "brave":
+                    st, _code, _hdrs, body, _final = _http_request(
+                        BRAVE_SEARCH_URL,
+                        session=session,
+                        fetch_fn=fetch_fn,
+                        is_safe_url=is_safe_url,
+                        safe_hosts=safe_hosts,
+                        headers={"Accept": "application/json", "X-Subscription-Token": brave_key},
+                        params={"q": query, "count": 10},
+                        max_bytes=MAX_JSON_BYTES,
+                        deadline=deadline,
+                        check_captcha_body=False,
+                    )
+                else:
+                    endpoint_url = DDG_LITE_URL if ddg_endpoint == "lite" else DDG_HTML_URL
+                    st, _code, _hdrs, body, _final = _http_request(
+                        endpoint_url,
+                        session=session,
+                        fetch_fn=fetch_fn,
+                        is_safe_url=is_safe_url,
+                        safe_hosts=safe_hosts,
+                        params={"q": query},
+                        max_bytes=MAX_HTML_BYTES,
+                        deadline=deadline,
+                    )
+                if st == "ok":
+                    req_cache[cache_key] = (st, body)
 
-        parsed = parse_brave_results(body) if provider == "brave" else parse_ddg_results(body)
-        if parsed and last_status == "no_results":
+            if st in {"blocked", "rate_limited", "captcha"}:
+                blocked_providers.add(provider)
+                last_status = st
+                break
+            if st == "timeout" and (deadline is None or time.monotonic() < deadline):
+                if state is not None:
+                    timeouts = state.setdefault("timeouts", {})
+                    timeouts[provider] = timeouts.get(provider, 0) + 1
+                    if timeouts[provider] >= 2:
+                        blocked_providers.add(provider)
+                        last_status = "timeout"
+                        break
+                last_status = st
+                continue
+            if st != "ok":
+                last_status = st
+                continue
+            if state is not None and "timeouts" in state:
+                state["timeouts"][provider] = 0
+
+            parsed = parse_brave_results(body) if provider == "brave" else parse_ddg_results(body)
+        if parsed:
             last_status = "ok"
 
         for res in parsed:
@@ -2006,6 +2103,8 @@ def discover_web_search(
                 emails.add(em)
                 email_sources.setdefault(em, res_url)
 
+    out["provider"] = provider
+    out["api_statuses"] = api_statuses
     out["people"] = _rank_people(_dedupe_people(people), target_role, departments)
     out["excluded_people"] = _dedupe_people(excluded)
     out["emails"] = sorted(emails)
@@ -2214,7 +2313,7 @@ def discover_press_release_hints(
         if deadline is not None and time.monotonic() >= deadline:
             last_status = "timeout"
             break
-        st, _code, hdrs, body, final_url = _http_get(
+        st, _code, hdrs, body, final_url = _http_request(
             u,
             session=session,
             fetch_fn=fetch_fn,
@@ -2385,7 +2484,9 @@ def discover_web_contacts(
                 state=run_state,
                 sleep_fn=sleep_fn,
             )
-            statuses[ws["provider"]] = ws["status"]
+            statuses.update(ws.get("api_statuses", {}))
+            if ws["provider"] not in statuses:
+                statuses[ws["provider"]] = ws["status"]
             all_people.extend(ws["people"])
             all_excluded.extend(ws["excluded_people"])
             for em in ws["emails"]:

@@ -415,6 +415,71 @@ class QueryAndSearchTests(unittest.TestCase):
         self.assertTrue(all(p["role_kind"] != "dept_head" for p in res["people"]))
         self.assertTrue(any(p["role_kind"] == "dept_lead" for p in by_name["Priya Nair"]))
 
+    def _search_apis(self, fetch, **kwargs):
+        return wd.discover_web_search(
+            "assystem.com", "Assystem", target_role="hiring_manager",
+            departments=["Electrical Engineering"], fetch_fn=fetch,
+            is_safe_url=lambda _u: True, sleep_fn=None,
+            env={"TINYFISH_API_KEY": "tiny", "TAVILY_API_KEY": "tav"}, **kwargs,
+        )
+
+    def test_tinysearch_and_tavily_share_query_cap_and_filter_results(self):
+        calls = []
+
+        def fetch(url, **kwargs):
+            calls.append((url, kwargs))
+            if len(calls) <= 2:
+                return _resp(200, '{"results":[]}')
+            return _resp(200, json.dumps({"results": [
+                {"url": "https://assystem.com/team", "title": "Assystem",
+                 "content": "Claire Martin, Director of Electrical Engineering. claire.martin@assystem.com"},
+                {"url": "http://127.0.0.1/", "content": "wrong@assystem.com"},
+            ]}))
+
+        res = self._search_apis(fetch)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][1]["headers"]["X-API-Key"], "tiny")
+        self.assertEqual(calls[0][1]["params"]["query"], res["queries_run"][0])
+        self.assertEqual(calls[2][1]["headers"]["Authorization"], "Bearer tav")
+        self.assertEqual(calls[2][1]["json"]["search_depth"], "basic")
+        self.assertEqual(res["emails"], ["claire.martin@assystem.com"])
+        self.assertEqual(res["people"][0]["email_status"], "unverified")
+        self.assertEqual(res["api_statuses"], {"tinysearch": "no_results", "tavily": "ok"})
+
+    def test_tinysearch_cache_and_run_budget(self):
+        calls = []
+
+        def fetch(url, **kwargs):
+            calls.append(url)
+            return _resp(200, json.dumps({"results": [{"url": "https://assystem.com/team",
+                "title": "Assystem", "snippet": "Contact claire.martin@assystem.com"}]}))
+
+        cache, state = {}, {}
+        for _ in range(2):
+            res = self._search_apis(fetch, max_queries=1, cache=cache, state=state)
+            self.assertEqual(res["emails"], ["claire.martin@assystem.com"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(state["search_budget"].remaining["tinysearch"], 149)
+        state["search_budget"].remaining["tinysearch"] = 0
+        res = self._search_apis(fetch, max_queries=1, state=state)
+        self.assertEqual(res["provider"], "tavily")
+        self.assertEqual(res["api_statuses"]["tinysearch"], "budget_exhausted")
+
+    def test_api_breaker_shared_by_worker_snapshots(self):
+        for code in (302, 401, 429):
+            calls = []
+            budget = wd.SearchBudget()
+
+            def fetch(url, **kwargs):
+                calls.append(url)
+                if "tinyfish" in url:
+                    return _resp(code, "", {"Location": "https://elsewhere.example/"})
+                return _resp(200, '{"results":[]}')
+
+            for _ in range(2):
+                self._search_apis(fetch, max_queries=2, state={"search_budget": budget})
+            self.assertEqual(calls, ["https://api.search.tinyfish.ai/"] + ["https://api.tavily.com/search"] * 3)
+
     def test_brave_used_only_when_key_present(self):
         calls = []
         payload = json.dumps({
@@ -541,7 +606,7 @@ class PressReleaseSitemapAndContractTests(unittest.TestCase):
                 return _resp(302, "", headers={"Location": "http://127.0.0.1/secret"}, url=url)
             raise AssertionError(f"should not follow unsafe redirect to {url}")
 
-        st, _code, _hdrs, _body, _final = wd._http_get(
+        st, _code, _hdrs, _body, _final = wd._http_request(
             "https://northgrid.io/start",
             fetch_fn=fetch_redirect,
             is_safe_url=lambda u: "127.0.0.1" not in u,
@@ -560,7 +625,7 @@ class PressReleaseSitemapAndContractTests(unittest.TestCase):
                 return _resp(302, "", headers={"Location": "http://evil.example/plain"}, url=url)
             return _resp(200, "{}", headers={"content-type": "application/json"}, url=url)
 
-        st, _c, _h, _b, _f = wd._http_get(
+        st, _c, _h, _b, _f = wd._http_request(
             "https://api.github.com/orgs/northgrid",
             fetch_fn=fetch,
             is_safe_url=lambda _u: True,

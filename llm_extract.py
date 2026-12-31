@@ -159,7 +159,6 @@ _ASSISTANT_OR_FO_RE = re.compile(
     re.I,
 )
 _EMAIL_TOKEN_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}\b")
-_API_KEY_NUM_RE = re.compile(r"^API_KEY(\d+)$")
 
 _TIER_A_RE = re.compile(
     r"(?:mailto:|"
@@ -1269,23 +1268,20 @@ def verify_extraction(
     return result
 
 
-def _collect_api_keys(env: Mapping[str, str]) -> list[str]:
-    candidates: list[str] = []
-    primary = str(env.get("GROQ_API_KEY") or "").strip()
-    if primary:
-        candidates.append(primary)
-    numbered: list[tuple[int, str]] = []
-    for key, val in env.items():
-        m = _API_KEY_NUM_RE.match(key)
-        if m:
-            idx = int(m.group(1))
-            if idx >= 1:
-                cleaned = str(val or "").strip()
-                if cleaned:
-                    numbered.append((idx, cleaned))
-    for _, val in sorted(numbered, key=lambda pair: pair[0]):
-        candidates.append(val)
-    return list(dict.fromkeys(candidates))
+class _RequestPacer:
+    """Space request starts across models and shared extractor views."""
+
+    def __init__(self, interval: float):
+        self.interval = interval
+        self.next_start = 0.0
+        self.lock = threading.Lock()
+
+    def wait(self):
+        with self.lock:
+            delay = self.next_start - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            self.next_start = time.monotonic() + self.interval
 
 
 def _resolve_models(models: Any, env: Mapping[str, str]) -> tuple[str, ...]:
@@ -1317,7 +1313,7 @@ def _retry_after_seconds(exc: Exception, default: float) -> float:
 
 
 class GroqExtractor:
-    """Budgeted, cached, key-rotating Groq extractor with hard grounding."""
+    """Budgeted, cached Groq extractor with hard grounding."""
 
     def __init__(
         self,
@@ -1332,8 +1328,10 @@ class GroqExtractor:
         cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
         enabled: bool | None = None,
         _lock: threading.Lock | None = None,
+        _pacer: _RequestPacer | None = None,
         _cooldown: dict[tuple[int, str], float] | None = None,
     ):
+        self._pacer = _pacer
         self.clients = list(clients) if clients is not None else []
         self.models = tuple(models) if models else DEFAULT_MODELS
         self.cooldown: dict[tuple[int, str], float] = _cooldown if _cooldown is not None else {}
@@ -1396,6 +1394,8 @@ class GroqExtractor:
                         kwargs["reasoning_effort"] = "none"
                     elif model.startswith("openai/gpt-oss-"):
                         kwargs["reasoning_effort"] = "low"
+                    if self._pacer:
+                        self._pacer.wait()
                     response = client.chat.completions.create(**kwargs)
                     choices = getattr(response, "choices", None) or ()
                     if not choices:
@@ -1565,22 +1565,23 @@ def build_extractor(
         else:
             resolved_budget = LLMBudget(max_calls)
 
+    pacer = None
     resolved_clients: list[Any] = []
     if clients is not None:
         resolved_clients = [c for c in clients if c is not None]
     elif client is not None:
         resolved_clients = [client]
     else:
-        keys = _collect_api_keys(effective_env)
-        if keys:
+        key = (effective_env.get("API_KEY1") or "").strip()
+        if key:
             from groq import Groq
 
-            resolved_clients = [
-                Groq(api_key=key, timeout=timeout, max_retries=0) for key in keys
-            ]
+            resolved_clients = [Groq(api_key=key, timeout=timeout, max_retries=0)]
+            pacer = _RequestPacer(interval=7.0)
 
     return GroqExtractor(
         clients=resolved_clients,
+        _pacer=pacer,
         models=resolved_models,
         budget=resolved_budget,
         cache=cache,
@@ -1624,6 +1625,7 @@ def extract_with_llm(
                 cooldown_seconds=client.cooldown_seconds,
                 enabled=client.enabled,
                 _lock=client._lock,
+                _pacer=client._pacer,
                 _cooldown=client.cooldown,
             )
             extractor.clients = client.clients

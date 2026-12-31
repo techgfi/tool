@@ -1,0 +1,166 @@
+"""Opt-in, bounded backfill of the active outreach list."""
+import time
+from collections import Counter
+from datetime import datetime, timezone
+
+import requests
+
+from contact_matching import (
+    _clean_email, _looks_like_person_name, company_candidates, company_size,
+    matches_target, role_category, select_job_contact, work_email,
+)
+from outreach_exports import annotate_queue, job_export
+
+
+class GetProspect:
+    def __init__(self, key, session=requests):
+        self.key = key.strip()
+        self.session = session
+        self.remaining = {"verify": 200, "find": 15}
+        self.next_find = 0
+        self.stats = Counter()
+
+    def lookup(self, action, payload, deadline):
+        if not self.key or not self.remaining[action]:
+            return None
+        delay = max(0, self.next_find - time.monotonic()) if action == "find" else 0
+        if deadline and time.monotonic() + delay + 110 >= deadline:
+            self.stats["deadline"] = 1
+            return None
+        if delay:
+            time.sleep(delay)
+        if action == "find":
+            self.next_find = time.monotonic() + 13
+        self.remaining[action] -= 1
+        self.stats[action + "_attempts"] += 1
+        try:
+            response = self.session.post(
+                f"https://api.getprospect.com/v2/email/{action}",
+                headers={"x-api-key": self.key}, json={"data": payload},
+                timeout=(5, 100), allow_redirects=False,
+            )
+            if response.status_code not in (200, 404):
+                self.stats[f"{action}_http_{response.status_code}"] += 1
+                self.remaining[action] = 0
+                return None
+            body = response.json()
+            data = body.get("data") or {}
+            status = data.get("status")
+            if status == "not_found" and action == "find":
+                return "", "not_found"
+            if response.status_code != 200 or body.get("success") is not True:
+                self.stats[action + "_inconclusive"] += 1
+                return None
+            email = _clean_email(data.get("email"))
+            if not email or (action == "verify" and email != payload["email"]):
+                return None
+            if status not in {"valid", "invalid", "accept_all"}:
+                return None
+            if status == "valid" and (data.get("free_email") or data.get("disposable")):
+                return None
+            return email, status
+        except (requests.RequestException, ValueError, TypeError, AttributeError):
+            self.stats[action + "_error"] += 1
+            self.remaining[action] = 0
+            return None
+
+
+def backfill(client, groups, companies, excluded, save, deadline):
+    """Re-evaluate every live listing, including companies inside the refresh window."""
+    rows, blocked, names = [], set(), []
+    for domain, info in groups.items():
+        company = companies.get(domain) or {}
+        discovery = company.get("discovery") or {}
+        blocked.update(discovery.get("blocked_emails") or [])
+        role = company_size(company)[1]
+        for job, jd in info["openings"]:
+            blocked.update(jd.get("blocked_emails") or [])
+            if jd.get("restricted"):
+                blocked.update(_clean_email(p.get("email")) for p in jd.get("candidates", []))
+                blocked.add(_clean_email(jd.get("contact_email")))
+            decision = select_job_contact(job, jd, company)
+            row = job_export(job, {**jd, "outreach": decision}, company)
+            rows.append(row)
+            rows.extend({**row, **extra} for extra in decision.get("additional_contacts", []))
+            if (jd.get("restricted") or decision["match_status"] != "missing_contact"
+                    or company.get("mx_valid") is not True or role == "unknown"):
+                continue
+            for p in company_candidates(company):
+                name, title = p.get("name"), p.get("title") or ""
+                if (not p.get("email") and _looks_like_person_name(name)
+                        and role_category(title) not in {"recruiter", "hr"}
+                        and matches_target(title, role, [job.get("department") or ""])):
+                    names.append((domain, name, title))
+            if role == "hiring_manager":
+                names.extend((domain, name, "Hiring Manager") for name in jd.get("manager_names", [])
+                             if _looks_like_person_name(name))
+    annotate_queue(rows)
+    blocked.update(r.get("primary_email") or r.get("review_email") for r in rows if r["queue"] == "restricted")
+    blocked.update(r.get("primary_email") for r in rows if r["queue"] == "verified")
+    seen, changed = set(), set()
+
+    def process(domain, action, payload, person=None):
+        company = companies.get(domain) or {}
+        if domain in excluded or company.get("manual_override") or company.get("headcount_source") == "conflict":
+            return
+        discovery = dict(company.get("discovery") or {})
+        checks = dict(discovery.get("checks") or {})
+        identity = (domain, (payload.get("email") or payload.get("full_name")).casefold())
+        if identity in seen or payload.get("email") in checks:
+            return
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        misses = dict(discovery.get("getprospect_misses") or {})
+        if person and any((p.get("name") or "").casefold() == identity[1] and p.get("email")
+                          for p in company_candidates(company)):
+            return
+        if person and misses.get(identity[1]) == month:
+            return
+        seen.add(identity)
+        result = client.lookup(action, payload, deadline)
+        if not result:
+            return
+        email, status = result
+        patch = {"domain": domain, "updated_at": datetime.now(timezone.utc).isoformat(), "discovery": discovery}
+        if status == "not_found":
+            misses[identity[1]] = month
+            discovery["getprospect_misses"] = misses
+        else:
+            if email in blocked or not work_email(email, domain) or email in checks:
+                return
+            if person:
+                if status != "valid" or email.partition("@")[2] != domain:
+                    return
+                patch["alt_contacts"] = [*(company.get("alt_contacts") or []), {
+                    **person, "email": email, "email_status": "verified", "provider": "getprospect",
+                }]
+            checks[email] = status
+            discovery["checks"] = checks
+            discovery["getprospect_checks"] = sorted(set(discovery.get("getprospect_checks") or []) | {email})
+            if company.get("primary_email") == email:
+                patch["primary_email_verified"] = {"valid": "verified", "invalid": "invalid", "accept_all": "unverified"}[status]
+        try:
+            saved = save(patch, company)
+        except Exception:
+            client.stats["save_failed"] += 1
+            client.remaining.update(verify=0, find=0)
+            return
+        companies[domain] = saved
+        changed.add(domain)
+        if saved.get("discovery") == discovery:
+            client.stats[action + "_" + status] += 1
+        else:
+            client.stats["concurrent_update"] += 1
+            excluded.add(domain)
+
+    for queue in ("check_mailbox", "review_role"):
+        for row in rows:
+            if row["queue"] != queue or row.get("primary_email_verified") not in ("mx_valid", "unverified"):
+                continue
+            domain = row["domain"]
+            email = work_email(row.get("primary_email") or row.get("review_email"), domain)
+            if email and email not in blocked:
+                process(domain, "verify", {"email": email})
+        if queue == "check_mailbox":
+            for domain, name, title in names:
+                process(domain, "find", {"full_name": name, "domain": domain}, {"name": name, "title": title})
+    return changed

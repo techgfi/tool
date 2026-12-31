@@ -65,6 +65,7 @@ from contact_matching import (
     select_company_contact,
     select_job_contact,
 )
+from getprospect import GetProspect, backfill
 from free_headcount import lookup_free_headcount
 from llm_extract import build_extractor, extract_with_llm
 from outreach_exports import CSV_FIELDS as CSV_FIELDS
@@ -79,7 +80,7 @@ from outreach_priority import (
 from publishing import company_domain
 from scraper_utils import fetch_all_rows as _fetch_all_rows, retry_call
 from spa_extract import extract_spa_data, probe_spa_cms
-from web_discovery import discover_web_contacts
+from web_discovery import SearchBudget, discover_web_contacts
 
 USER_AGENT = "GFIContactEnrichment/1.0 (+https://growthforimpact.co)"
 DEFAULT_REFRESH_DAYS = 90
@@ -4492,6 +4493,8 @@ def _enrich_finalize(ctx, apollo, hunter, snov):
             "cms_hints": list(site_info.get("cms_hints") or prior_discovery.get("cms_hints") or ()),
             "spa_payload_types": list(site_info.get("spa_payload_types") or prior_discovery.get("spa_payload_types") or ()),
             "checks": checks,
+            "getprospect_checks": prior_discovery.get("getprospect_checks", []),
+            "getprospect_misses": prior_discovery.get("getprospect_misses", {}),
             "departments": sorted(info["departments"]),
             "manager_names": list(manager_names),
             "paid_attempted_at": now_iso if paid_attempted else prior_paid_at,
@@ -4690,6 +4693,7 @@ def _run_enrichment_core(
     max_workers=DEFAULT_MAX_WORKERS,
     runtime_budget_sec=DEFAULT_RUN_BUDGET_SEC,
     db=None,
+    getprospect=None,
     tracker=None,
     apollo=None,
     hunter=None,
@@ -4732,7 +4736,7 @@ def _run_enrichment_core(
             existing_map[domain] = {**row, "employee_count": None, "headcount_source": None,
                                     "enriched_at": None}
 
-    if llm_extractor is None and not skip_llm:
+    if llm_extractor is None and not skip_llm and not getprospect:
         try:
             llm_extractor = build_extractor(max_calls=llm_max_calls)
         except Exception:
@@ -4823,6 +4827,8 @@ def _run_enrichment_core(
             refresh_site_search=not skip_site_crawl and not paid_enabled,
         )
     ]
+    if getprospect:
+        todo = []  # Dedicated backfill uses the existing live company cache.
     skipped_fresh = len(groups) - len(todo)
     if limit and limit > 0:
         todo = todo[:limit]
@@ -4833,7 +4839,7 @@ def _run_enrichment_core(
     deferred_domains = 0
     sec_tickers_cache = {}
     sec_cache_lock = threading.Lock()
-    web_state = {"blocked_providers": set()}
+    web_state = {"blocked_providers": set(), "search_budget": SearchBudget()}
     web_cache = {}
     web_lock = threading.Lock()
 
@@ -5166,6 +5172,17 @@ def _run_enrichment_core(
             companies[dom] = row
             results.append(row)
 
+    changed = set()
+    if getprospect and db is not None and not dry_run:
+        changed = backfill(
+            getprospect, groups, companies, failed_domains | invalidated,
+            lambda patch, old: _save_company(db, patch, old), run_deadline,
+        )
+        for domain in changed:
+            for _, jd in groups[domain]["openings"]:
+                saved_job_keys.discard((jd["source_table"], jd["job_id"]))
+        results = [companies[r["domain"]] if r["domain"] in changed else r for r in results]
+
     # Recompute cached jobs, but leave saved decisions intact when a required
     # headcount refresh was deferred by the domain or runtime limit.
     remaining_payloads = []
@@ -5180,6 +5197,8 @@ def _run_enrichment_core(
         jd.pop("restricted", None)
         jd.pop("manager_names", None)
         jd.pop("reporting_titles", None)
+        if getprospect and jd["domain"] not in changed:
+            continue
         if key not in saved_job_keys and jd["domain"] not in failed_domains and jd["domain"] not in invalidated:
             remaining_payloads.append(payload)
 
@@ -5236,6 +5255,7 @@ def _run_enrichment_core(
 
     # Zero-PII diagnostic funnels explaining JD-email drops, headcount misses, and source statuses.
     jd_email_funnel = Counter()
+    jd_drops = Counter()
     for jd, pr in zip(jd_rows, primary_rows):
         em = _clean_email(jd.get("contact_email"))
         if not em:
@@ -5268,6 +5288,24 @@ def _run_enrichment_core(
             jd_email_funnel["role_unconfirmed"] += 1
         else:
             jd_email_funnel["other_dropped"] += 1
+            disc = comp.get("discovery") or {}
+            if em in (disc.get("blocked_emails") or []):
+                reason = "blocked"
+            elif not work_email(em, jd.get("domain")):
+                reason = "non_work_or_domain_mismatch"
+            elif (disc.get("checks") or {}).get(em) in ("invalid", "bounced", "undeliverable"):
+                reason = "invalid_mailbox"
+            elif any(c.get("primary_email") == em or c.get("review_email") == em for c in out.get("additional_contacts", [])):
+                reason = "secondary_contact"
+            elif not any(_clean_email(c.get("email")) == em for c in saved_cands):
+                reason = "no_named_candidate"
+            elif out.get("target_role") == "founder":
+                reason = "founder_evidence_missing"
+            elif out.get("primary_email"):
+                reason = "another_contact_selected"
+            else:
+                reason = "no_job_or_department_match"
+            jd_drops[reason] += 1
 
     headcount_miss_reasons = Counter()
     free_hc_status_counts = Counter()
@@ -5347,12 +5385,17 @@ def _run_enrichment_core(
             if active_llm is not None else 0
         ),
         "jd_email_funnel": dict(jd_email_funnel),
+        "jd_drop_reasons": dict(jd_drops),
         "headcount_miss_reasons": dict(headcount_miss_reasons),
         "free_headcount_statuses": dict(free_hc_status_counts),
         "web_discovery_statuses": dict(web_disc_status_counts),
         "llm_status": dict(getattr(active_llm, "status_counts", {}) or {}) if active_llm is not None else {},
         "priority": priority_summary_metrics(priority_rows, gap_rows),
-        "hunter_verifications": sum(len((r.get("discovery") or {}).get("checks", {})) for r in results),
+        "getprospect": dict(getprospect.stats) if getprospect else {},
+        "hunter_verifications": sum(
+            len(set(d.get("checks", {})) - set(d.get("getprospect_checks", [])))
+            for d in (r.get("discovery") or {} for r in results)
+        ),
         "confidence": dict(Counter(r["confidence"] for r in results)),
         "email_types": dict(Counter(r["primary_email_type"] for r in results)),
         "email_verified": dict(Counter(r["primary_email_verified"] for r in results)),
@@ -5487,13 +5530,22 @@ def run_pipeline(args, db=None):
                 "Outreach database preflight failed. Verify service-role access and sql/contact_enrichment.sql."
             ) from None
 
+    getprospect = None
+    if getattr(args, "getprospect_backfill", False):
+        if args.dry_run or args.skip_paid or args.days or args.limit or args.only_missing_contacts or args.only_missing_headcount:
+            raise ValueError("GetProspect requires --use-paid and an unfiltered live run")
+        key = os.getenv("GETPROSPECT_API_KEY", "").strip()
+        if not key:
+            raise ValueError("GetProspect backfill requires GETPROSPECT_API_KEY")
+        getprospect = GetProspect(key)
+
     now = datetime.now(timezone.utc)
     jobs = load_live_jobs(db, days=args.days, today=now.date())
     existing = load_existing_company_contacts(db)
     raw_descs = load_raw_descriptions(db, jobs)
 
     tracker = apollo = hunter = snov = None
-    if not args.dry_run and getattr(args, "skip_paid", True) is False:
+    if not getprospect and not args.dry_run and getattr(args, "skip_paid", True) is False:
         tracker = CreditTracker(db=db, dry_run=False)
         tracker.load()
         apollo = ApolloProvider(
@@ -5525,6 +5577,7 @@ def run_pipeline(args, db=None):
         priority_gaps_csv_out=getattr(args, "priority_gaps_csv_out", ""),
         summary_out=getattr(args, "summary_out", ""),
         max_workers=getattr(args, "max_workers", DEFAULT_MAX_WORKERS),
+        getprospect=getprospect,
         db=db,
         tracker=tracker,
         apollo=apollo,
@@ -5542,6 +5595,7 @@ def parse_args(argv=None):
     p.add_argument("--days", type=int, default=0, help="Lookback window in days (0 = all live jobs)")
     p.add_argument("--refresh-days", type=int, default=DEFAULT_REFRESH_DAYS)
     p.add_argument("--limit", type=int, default=0, help="Max domains to process (0 = no cap)")
+    p.add_argument("--getprospect-backfill", action="store_true", help="Use GetProspect on the full live backlog")
     p.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS, help="Parallel free-check workers (1-12)")
     p.add_argument("--dry-run", action="store_true", help="Do not write anything to Supabase")
     p.add_argument("--skip-site-crawl", action="store_true", help="Skip crawling company websites")

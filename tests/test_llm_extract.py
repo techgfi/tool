@@ -72,11 +72,26 @@ class DisabledAndEnvTests(unittest.TestCase):
         self.assertFalse(extractor.enabled)
         self.assertEqual(extractor.clients, [])
 
+    def test_other_keys_alone_stay_disabled(self):
+        self.assertFalse(build_extractor(env={"API_KEY2": "bad", "GROQ_API_KEY": "other"}).enabled)
+
+    @patch("llm_extract.time.sleep")
+    @patch("llm_extract.time.monotonic", return_value=100)
     @patch("groq.Groq")
-    def test_collects_and_deduplicates_groq_and_numbered_keys(self, mock_groq):
+    def test_paces_actual_requests_only(self, groq, clock, sleep):
+        groq.return_value = _make_client(_mock_reply("{}"))
+        ext = build_extractor(env={"API_KEY1": "key"}, max_calls=2)
+        ext._complete("first")
+        sleep.assert_not_called()
+        ext._complete("second")
+        ext._complete("over budget")
+        sleep.assert_called_once_with(7.0)
+
+    @patch("groq.Groq")
+    def test_only_uses_api_key1(self, mock_groq):
         mock_groq.side_effect = [MagicMock(), MagicMock(), MagicMock()]
         env = {
-            "GROQ_API_KEY": "k-main",
+            "GROQ_API_KEY": "ignored",
             "API_KEY1": "k-main",
             "API_KEY2": "k-two",
             "API_KEY6": "k-six",
@@ -86,7 +101,7 @@ class DisabledAndEnvTests(unittest.TestCase):
         self.assertTrue(extractor.enabled)
         self.assertEqual(
             [c.kwargs["api_key"] for c in mock_groq.call_args_list],
-            ["k-main", "k-two", "k-six"],
+            ["k-main"],
         )
         for call in mock_groq.call_args_list:
             self.assertEqual(call.kwargs["max_retries"], 0)
@@ -98,7 +113,7 @@ class DisabledAndEnvTests(unittest.TestCase):
         mock_groq.return_value = MagicMock()
         extractor = build_extractor(
             env={
-                "GROQ_API_KEY": "k1",
+                "API_KEY1": "k1",
                 "LLM_EXTRACT_MODELS": "small/model-a, small/model-b",
                 "LLM_EXTRACT_MAX_CALLS": "7",
             }

@@ -20,6 +20,10 @@ on:
         description: "Validate configured API keys only (no enrichment or writes)"
         type: boolean
         default: false
+      getprospect_backfill:
+        description: "GetProspect backfill (up to 200 verifications and 15 name lookups, full live run only)"
+        type: boolean
+        default: false
       skip_paid:
         description: "Skip Apollo, Hunter, and Snov calls (free signals only)"
         type: boolean
@@ -64,13 +68,13 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: contact-enrichment-live
   cancel-in-progress: false
 
 jobs:
   enrich:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     environment: api_key
 
     steps:
@@ -90,9 +94,12 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          TINYFISH_API_KEY: ${{ secrets.TINYFISH_API_KEY }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
           API_KEY1: ${{ secrets.API_KEY1 }}
-          API_KEY2: ${{ secrets.API_KEY2 }}
+          GETPROSPECT_API_KEY: ${{ (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run && !inputs.smoke_test) && secrets.GETPROSPECT_API_KEY || '' }}
+          GETPROSPECT_BACKFILL: ${{ inputs.getprospect_backfill || 'false' }}
           APOLLO_API_KEY: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.APOLLO_API_KEY || '' }}
           HUNTER_API_KEY: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.HUNTER_API_KEY || '' }}
           SNOV_CLIENT_ID: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.SNOV_CLIENT_ID || '' }}
@@ -154,6 +161,9 @@ jobs:
               args+=(--skip-paid)
             elif [ "$SKIP_PAID" = "false" ]; then
               args+=(--use-paid)
+            fi
+            if [ "$GETPROSPECT_BACKFILL" = "true" ]; then
+              args+=(--getprospect-backfill)
             fi
             python contact_enrichment.py "${args[@]}"
           fi
@@ -326,8 +336,10 @@ jobs:
                       ("Credits spent", "credits_spent_this_run"),
                       ("Credits by endpoint", "credits_by_endpoint"),
                       ("Provider status", "provider_status"),
+                      ("JD drop reasons", "jd_drop_reasons"),
                       ("JD email funnel", "jd_email_funnel"),
                       ("Headcount miss reasons", "headcount_miss_reasons"),
+                      ("GetProspect backfill", "getprospect"),
                       ("LLM status", "llm_status"),
                   ):
                       mapping = data.get(key)

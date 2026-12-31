@@ -37,23 +37,18 @@ class EnrichmentTests(unittest.TestCase):
     @patch.dict(os.environ, {"API_KEY1": "bad", "API_KEY2": "good"}, clear=True)
     @patch("publishing.Groq")
     def test_unauthorized_key_retired_across_jobs_and_location_calls(self, groq):
-        first, second = MagicMock(), MagicMock()
-        groq.side_effect = [first, second]
         error = Exception("private provider response")
         error.status_code = 401
-        first.chat.completions.create.side_effect = error
-        second.chat.completions.create.return_value.choices[0].finish_reason = "stop"
-        second.chat.completions.create.return_value.choices[
-            0
-        ].message.content = "ROLE\n- Build systems"
+        create = groq.return_value.chat.completions.create
+        create.side_effect = error
         service = Enrichment()
+        groq.assert_called_once_with(api_key="bad", timeout=30, max_retries=0)
         with patch("builtins.print") as log:
-            self.assertEqual(service.complete(TEXT), "ROLE\n- Build systems")
-            service.complete("location")
+            self.assertIsNone(service.complete(TEXT))
+            self.assertIsNone(service.complete("location"))
             self.assertNotIn("private", str(log.call_args_list))
             self.assertIn("API_KEY1", str(log.call_args_list))
-        self.assertEqual(first.chat.completions.create.call_count, 1)
-        self.assertEqual(second.chat.completions.create.call_count, 2)
+        self.assertEqual(create.call_count, 1)
 
     @patch.dict(os.environ, {"API_KEY1": "bad"}, clear=True)
     @patch("publishing.Groq")

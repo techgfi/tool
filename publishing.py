@@ -25,14 +25,8 @@ MODELS = ("openai/gpt-oss-120b", "qwen/qwen3.8-27b")
 
 class Enrichment:
     def __init__(self):
-        self.key_slots = {}
-        seen = set()
-        for slot in range(1, 7):
-            key = os.getenv(f"API_KEY{slot}", "").strip()
-            if key and key not in seen:
-                seen.add(key)
-                self.key_slots[Groq(api_key=key, timeout=30, max_retries=0)] = slot
-        self.clients = list(self.key_slots)
+        key = os.getenv("API_KEY1", "").strip()
+        self.clients = [Groq(api_key=key, timeout=30, max_retries=0)] if key else []
         self.cooldown = {}
         self.rate_limited = set()
         self.wait_budget = 600.0
@@ -91,7 +85,6 @@ class Enrichment:
                         self.model = model
                         self.finish = choice.finish_reason
                     if choice.finish_reason != "stop":
-                        # Other keys would return the same truncated completion.
                         break
                     content = choice.message.content
                     if content and content.strip():
@@ -104,7 +97,7 @@ class Enrichment:
                     )
                     if status == 401:
                         self.clients.remove(client)
-                        print(f"::warning::Check API_KEY{self.key_slots.pop(client)} (unauthorized)")
+                        print("::warning::Check API_KEY1 (unauthorized)")
                     elif status == 429:
                         headers = getattr(getattr(exc, "response", None), "headers", {})
                         try:
