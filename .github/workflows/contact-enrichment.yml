@@ -476,7 +476,8 @@ jobs:
                           f"| Priority add / update / unchanged / synced | {md_cell(z.get('priority_rows_added', 0))} / {md_cell(z.get('priority_rows_updated', 0))} / {md_cell(z.get('priority_rows_unchanged', 0))} / {md_cell(z.get('priority_rows_synced', 0))} |",
                       ]
                       for metric, value in (z.get("outreach") or {}).items():
-                          lines.append(f"| {md_cell(metric)} | {md_cell(value)} |")
+                          if metric != "tiers":
+                              lines.append(f"| {md_cell(metric)} | {md_cell(value)} |")
                       if z.get("priority_error"):
                           lines.append(f"| Priority tab error | {md_cell(z.get('priority_error'))} |")
 

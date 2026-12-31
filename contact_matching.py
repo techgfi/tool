@@ -448,10 +448,13 @@ _FUNCTION_TITLE = re.compile(
 
 
 def listing_title(context, fallback):
-    for match in _FUNCTION_TITLE.finditer(context):
-        if role_category(match[0]) == "dept_head":
-            return match[0]
-    return fallback
+    if _REPORTS_RE.search(context):
+        return fallback
+    titles = {}
+    for m in _FUNCTION_TITLE.finditer(context):
+        if role_category(m[0]) == "dept_head":
+            titles.setdefault(m[0].casefold(), m[0])
+    return next(iter(titles.values())) if len(titles) == 1 else fallback
 
 
 def _reporting_contacts(lines):
@@ -640,6 +643,7 @@ def extract_jd_contacts(raw_description, comp_domain=""):
                     context = f"{group[1][:-1]}: {detail}"
             if _BOILERPLATE_LINE_RE.search(context) or _EXCLUDED_ROLE_RE.search(context):
                 continue
+            contact_name = _contact_name(context, email)
             if is_generic_email(email):
                 title, rank = "Company inbox", 0
             elif _JD_RECRUITER_RE.search(context) or _HR_RE.search(context) or _RECRUITER_RE.search(context):
@@ -650,7 +654,11 @@ def extract_jd_contacts(raw_description, comp_domain=""):
             elif _FOUNDER_RE.search(context):
                 title, rank = "Founder", 4
             elif _REPORTS_RE.search(context):
-                title, rank = "Reporting Manager", 5
+                supervisors, _ = _reporting_contacts([context])
+                if contact_name and contact_name in supervisors:
+                    title, rank = "Reporting Manager", 5
+                else:
+                    title, rank = "Job contact", 2
             elif lead := _JOB_LEAD_RE.search(context):
                 label = listing_title(context, lead[0])
                 title, rank = f"{label} (job listing)", 3
@@ -658,7 +666,7 @@ def extract_jd_contacts(raw_description, comp_domain=""):
                 title, rank = "Job contact", 2
             if rank == 1 or (email not in recruiter_emails and rank > contacts.get(email, (-1,))[0]):
                 contacts[email] = (rank, {
-                    "name": _contact_name(context, email) if rank else None,
+                    "name": contact_name if rank else None,
                     "email": email, "title": title, "provider": "jd_direct",
                     "source_kind": "jd", "evidence": context[:200],
                 })

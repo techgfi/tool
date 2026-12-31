@@ -81,7 +81,7 @@ from outreach_priority import (
 from publishing import company_domain
 from scraper_utils import fetch_all_rows as _fetch_all_rows, retry_call
 from spa_extract import extract_spa_data, probe_spa_cms
-from responsibility import search_plan
+from responsibility import search_plan, scope_match
 from web_discovery import SearchBudget, discover_web_contacts
 
 USER_AGENT = "GFIContactEnrichment/1.0 (+https://growthforimpact.co)"
@@ -3710,7 +3710,8 @@ def _fetch_free_signals(
 
         if not skip_web_discovery:
             prov_role = _provisional_target_role(info, site_info, wikidata_info, free_hc_info)
-            if info.get("rediscover") or not _has_free_target_email(domain, info, site_info, wikidata_info, prov_role):
+            if (info.get("rediscover") or (prov_role == "hiring_manager" and info.get("search_gaps"))
+                    or not _has_free_target_email(domain, info, site_info, wikidata_info, prov_role)):
                 local_state = {}
                 local_cache = {}
                 if web_lock is not None and web_state is not None:
@@ -3727,7 +3728,7 @@ def _fetch_free_signals(
                 try:
                     existing = info.get("existing") or {}
                     cursor = (existing.get("discovery") or {}).get("search_cursor", 0)
-                    plan = search_plan(info.get("company_name") or domain, info.get("openings", ()),
+                    plan = search_plan(info.get("company_name") or domain, info.get("search_gaps", ()),
                                        existing.get("employee_count"), cursor) if prov_role == "hiring_manager" else []
                     web_res = discover_web_contacts(
                         domain,
@@ -3752,7 +3753,9 @@ def _fetch_free_signals(
                                                            "site_text", count=count, url=url)
                             site_info["size_bands"] = [*(site_info.get("size_bands") or []), *_size_bands(page)]
                     if plan:
-                        info["search_cursor"] = cursor + len(set(web_res.get("queries_run") or []))
+                        queries_run = web_res.get("queries_run") or []
+                        info["search_cursor"] = cursor + len(set(queries_run))
+                        info["web_search_empty"] = not bool(queries_run)
                     site_info["web_discovery"] = web_res
                 except Exception as exc:
                     errors.append(f"web:{type(exc).__name__}")
@@ -4646,6 +4649,7 @@ def _prepare_domain(info, existing):
     """Plan provider work only for the positions that still need a contact."""
     info["existing"] = existing or {}
     covered, names, titles, managers, job_leads = set(), Counter(), Counter(), [], []
+    gaps, verified_titles = [], []
     pending = Counter()
     all_covered = True
     for job, jd in info["openings"]:
@@ -4660,6 +4664,7 @@ def _prepare_domain(info, existing):
         if direct:
             continue
         all_covered = False
+        gaps.append((job, jd))
         if job.get("department"):
             pending[job["department"]] += 1
         names.update(jd.get("manager_names", []))
@@ -4667,6 +4672,8 @@ def _prepare_domain(info, existing):
     mx_hosts = (info["existing"].get("discovery") or {}).get("mx_hosts")
     mx_hosts = mx_hosts if isinstance(mx_hosts, dict) else {}
     ex_domain = (info["existing"].get("domain") or "").lower()
+    blocked = set().union(*(jd.get("blocked_emails") or () for _, jd in info["openings"]))
+    checks = (info["existing"].get("discovery") or {}).get("checks") or {}
     for c in company_candidates(info["existing"]):
         em = work_email(c.get("email"), info["existing"].get("domain"))
         if not em:
@@ -4674,15 +4681,37 @@ def _prepare_domain(info, existing):
         em_host = em.partition("@")[2]
         host_mx = mx_hosts.get(em_host) if em_host != ex_domain and isinstance(mx_hosts.get(em_host), bool) else info["existing"].get("mx_valid")
         status = candidate_status(c, em_host, host_mx) if em_host != ex_domain and isinstance(mx_hosts.get(em_host), bool) else c.get("email_status")
+        status = checks.get(em, status)
+        if status == "verified" and c.get("name") and em not in blocked:
+            verified_titles.append(c.get("title") or "")
         if status in {"verified", "mx_valid"}:
             covered.update(d for d in pending if department_match(c.get("title"), [d]))
     info.update(
         uncovered=sum(n for d, n in pending.items() if d not in covered),
-        blocked_emails=info["openings"][0][1].get("blocked_emails", set()) if info["openings"] else set(),
+        blocked_emails=blocked,
+        search_gaps=[(job, jd) for job, jd in gaps if job.get("department") and not any(
+            department_match(t, [job["department"]]) and scope_match(t, job.get("location")) is True
+            for t in verified_titles)],
         job_managers=managers, job_leads=job_leads, all_jobs_have_manager=all_covered,
         search_departments=[d for d, _ in pending.most_common() if d not in covered],
         manager_names=list(names), reporting_titles=[t for t, _ in titles.most_common()],
     )
+
+
+def _gap_domains(groups, now=None):
+    """Prefer the least recently searched employers, then the most uncovered openings."""
+    candidates = []
+    for domain, info in groups.items():
+        company = info["existing"]
+        stamp = (company.get("discovery") or {}).get("rediscovered_at") or ""
+        if company.get("manual_override") or not any(not jd.get("restricted") for _, jd in info["openings"]):
+            continue
+        gaps = len(info["search_gaps"])
+        if now and (not gaps or company_size(company)[1] != "hiring_manager" or _is_recent_iso(stamp, 1, now)):
+            continue
+        if gaps or not company.get("source_provider"):
+            candidates.append((stamp, -gaps, domain))
+    return [(domain, groups[domain]) for _, _, domain in sorted(candidates)]
 
 
 def _cached_coverage(info):
@@ -4887,15 +4916,21 @@ def _run_enrichment_core(
         )
     ]
     if rediscover:
-        todo = [(dom, info) for dom, info in groups.items()
-                if not info["existing"].get("manual_override")
-                and (info["uncovered"] or not info["existing"].get("source_provider"))
-                and any(not jd.get("restricted") for _, jd in info["openings"])]
-        todo.sort(key=lambda pair: (
-            (pair[1]["existing"].get("discovery") or {}).get("rediscovered_at") or "",
-            -pair[1]["uncovered"], pair[0]))
+        todo = _gap_domains(groups)
         for _, info in todo:
             info["rediscover"] = True
+    elif (usage and not any((dry_run, skip_web_discovery, limit, only_missing_contacts,
+                             only_missing_headcount, getprospect, llm_only))):
+        # Revisit up to five cached companies on each full run, sharing the existing web budget.
+        scheduled = {dom for dom, _ in todo}
+        for dom, info in _gap_domains(groups, now=now):
+            if dom in scheduled:
+                continue
+            info["rediscover"] = True
+            info["web_only_refresh"] = True
+            todo.append((dom, info))
+            if len(todo) - len(scheduled) >= 5:
+                break
     if getprospect or llm_only:
         todo = []  # Dedicated backfill uses the existing live company cache.
     skipped_fresh = len(groups) - len(todo)
@@ -5217,7 +5252,7 @@ def _run_enrichment_core(
             llm_extractor=None,
             precomputed_llm_site=llm_site_cache.get(dom),
         )
-        _enrich_verify(ctx, hunter)
+        _enrich_verify(ctx, None if info.get("web_only_refresh") else hunter)
         prepared_ctxs.append((dom, info, ctx))
 
     # Step 3b: Sequential paid discovery + incremental DB flush per domain.
@@ -5234,11 +5269,12 @@ def _run_enrichment_core(
             budget_stopped = True
             deferred_domains = len(todo) - len(results) - len(failed_domains)
             print("::warning::Soft runtime budget reached; flushing remaining verified checks")
-        row = _enrich_finalize(ctx, None, None, None) if timed_out else _enrich_finalize(ctx, apollo, hunter, snov)
+        free_only = timed_out or info.get("web_only_refresh")
+        row = _enrich_finalize(ctx, None, None, None) if free_only else _enrich_finalize(ctx, apollo, hunter, snov)
         previous_cache = (info["existing"].get("discovery") or {}).get("llm_cache") or {}
         if previous_cache or llm_cache.get(dom):
             row["discovery"]["llm_cache"] = {**previous_cache, **llm_cache[dom]}
-        if rediscover:
+        if info.get("rediscover") and not timed_out and not info.get("web_search_empty"):
             row["discovery"]["rediscovered_at"] = now.isoformat()
         if not dry_run and db is not None:
             try:

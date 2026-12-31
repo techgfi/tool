@@ -66,3 +66,72 @@ def test_founder_at_60_is_only_review():
                    source_provider="site_crawl")
     decision = select_job_contact(review(), {"domain": company["domain"]}, company)
     assert decision["match_status"] == "department_lead" and not decision["primary_email"]
+
+
+def test_gap_rotation_keeps_other_offices_and_avoids_restricted_jobs():
+    from contact_enrichment import _prepare_domain, _gap_domains
+    from datetime import datetime, timezone
+    jobs = [(review(department="Electrical Engineering", location=city), {"restricted": city == "Berlin"})
+            for city in ("Stockholm", "Oslo", "Berlin")]
+    info = {"openings": jobs}
+    company = dict(domain="northgrid.io", employee_count=800, primary_name="Alice Martin",
+                   primary_email="alice@northgrid.io", primary_title="Head of Electrical Engineering, Stockholm",
+                   primary_email_verified="verified", source_provider="site_crawl")
+    _prepare_domain(info, company)
+    assert info["search_gaps"] == [jobs[1]]
+    now = datetime.now(timezone.utc)
+    assert _gap_domains({"northgrid.io": info}, now)
+    company["discovery"] = {"rediscovered_at": now.isoformat()}
+    assert not _gap_domains({"northgrid.io": info}, now)
+
+
+def test_title_only_reporting_line_does_not_confirm_another_contact():
+    jd = extract_jd_contacts("Report to the Director of Engineering, contact Alice Martin alice@northgrid.io",
+                             "northgrid.io")
+    assert jd["candidates"][0]["title"] == "Job contact"
+
+
+def test_blocked_email_on_later_opening_keeps_gap_and_listing_title_dedupes_case():
+    from contact_enrichment import _prepare_domain
+    from contact_matching import listing_title
+    jobs = [(review(department="Electrical Engineering", location="Stockholm"), {}),
+            (review(department="Electrical Engineering", location="Oslo"), {"blocked_emails": {"alice@northgrid.io"}})]
+    info = {"openings": jobs}
+    company = dict(domain="northgrid.io", employee_count=800, primary_name="Alice Martin",
+                   primary_email="alice@northgrid.io", primary_title="Head of Electrical Engineering, Stockholm",
+                   primary_email_verified="verified", source_provider="site_crawl")
+    _prepare_domain(info, company)
+    assert info["blocked_emails"] == {"alice@northgrid.io"}
+    assert info["search_gaps"] == jobs
+    assert listing_title("Head of Electrical Engineering / head of electrical engineering", "Head of") == (
+        "Head of Electrical Engineering"
+    )
+
+
+def test_web_only_refresh_does_not_stamp_rediscovered_when_no_queries_ran():
+    from contact_enrichment import _run_enrichment_core
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    job = review(job_id=42, source_table="jobs", company_website="https://northgrid.io",
+                 department="Electrical Engineering", location="Stockholm, Sweden",
+                 updated_at=now.isoformat())
+    company = dict(domain="northgrid.io", employee_count=800, mx_valid=True,
+                   source_provider="site_crawl", enriched_at=now.isoformat(),
+                   discovery={"search_cursor": 0, "rediscovered_at": "2026-01-01T00:00:00+00:00"})
+    class DummyUsage:
+        attempts = {}
+        errors = ()
+
+        def reserve(self, *_args, **_kwargs):
+            return False
+    with patch("contact_enrichment.discover_web_contacts", return_value={
+        "queries_run": [], "people": [], "emails": [], "excluded_people": [],
+        "source_urls": [], "statuses": {"tinysearch": "budget_exhausted"},
+    }) as mock_web, patch("contact_enrichment.check_mx", return_value=True):
+        rows, _, _ = _run_enrichment_core(
+            [job], {("jobs", 42): "Electrical Engineer in Stockholm."}, [company],
+            dry_run=False, skip_site_crawl=True, skip_wikidata=True, skip_free_headcount=True,
+            skip_llm=True, usage=DummyUsage(), now=now,
+        )
+    assert mock_web.called
+    assert rows[0]["discovery"]["rediscovered_at"] == "2026-01-01T00:00:00+00:00"

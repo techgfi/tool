@@ -1,10 +1,11 @@
 """Listing-specific responsibility evidence. Search terms never count as evidence."""
 import re
-from collections import Counter
+from collections import Counter, defaultdict
+from itertools import zip_longest
 
 from contact_matching import (
     _EXCLUDED_ROLE_RE, _looks_like_person_name, _name_key, department_match,
-    job_department, role_category, work_email,
+    job_department, role_category, small_company_founder, work_email,
 )
 from outreach_exports import safe_http_url, _is_truthy
 
@@ -49,21 +50,24 @@ def inferred_fit(row):
         return None
     dept = job_department(row) or row.get("mapped_department")
     category = role_category(title)
-    founder = category == "founder" and 30 <= int(row.get("employee_count") or 0) <= 100
+    founder = small_company_founder(title, row)
     if not founder and (category != "dept_head" or not department_match(title, [dept])):
         return None
     scope = scope_match(title, row.get("location"))
     if scope is None:
         return None
+    # A unit is independent evidence only when explicitly named on both sides.
+    unit = re.search(r"\b(?:business unit|division) (?:of )?([\w ]{3,45})", title, re.I)
+    unit_match = unit and _contains(_words(row.get("title")), _words(unit[0]))
     reporting = any(_words(title) == _words(t) for t in row.get("reporting_titles", ()))
     points = 45
     reasons = ["verified employer email", "founder" if founder else "management role"]
     if department_match(title, [dept]):
         points += 25
         reasons.append(dept)
-    if scope:
+    if scope or unit_match:
         points += 15
-        reasons.append("location")
+        reasons.append("location" if scope else "business unit")
     if reporting:
         points += 15
         reasons.append("reporting title")
@@ -115,7 +119,11 @@ def search_plan(company, openings, count, offset=0, limit=6):
         for title in jd.get("reporting_titles", ()):
             if role_category(title) in {"dept_head", "founder", "exec"}:
                 reports.setdefault(pair, clean(title))
-    pairs = sorted(groups, key=lambda p: (p not in reports, -groups[p], p))
+    # Give each department a turn before searching its second office.
+    offices = defaultdict(list)
+    for pair in sorted(groups, key=lambda p: (p not in reports, -groups[p], p)):
+        offices[pair[0]].append(pair)
+    pairs = [pair for batch in zip_longest(*offices.values()) for pair in batch if pair]
     if not pairs:
         return []
     count = int(count or 0)
