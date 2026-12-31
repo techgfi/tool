@@ -51,6 +51,8 @@ class GetProspect:
             key = self.env.get(provider.upper() + "_API_KEY")
             if not key or provider in self.stopped or (deadline and time.monotonic() + 120 >= deadline):
                 continue
+            if provider == "minelead" and len((payload.get("full_name") or "").split(maxsplit=1)) < 2:
+                continue
             if not self.usage.reserve(provider, 4 if provider == "enrow" and action == "find" else 1):
                 self.stopped.add(provider)
                 continue
@@ -64,6 +66,8 @@ class GetProspect:
                         continue
                     # Candidate quality fields differ. Always require a separate verdict.
                     found = self._primary("verify", {"email": email}, deadline)
+                    if found is None:
+                        found = self._enrow_verify(email, deadline)
                 if found and (found[1] == "valid" or action == "verify" and found[1] == "invalid"):
                     self.source = provider
                     return found
@@ -72,6 +76,21 @@ class GetProspect:
                 self.stats[provider + "_failed"] += 1
                 return None
         return result
+
+    def _enrow_verify(self, email, deadline):
+        enrow_key = self.env.get("ENROW_API_KEY")
+        if not enrow_key or "enrow" in self.stopped or (deadline and time.monotonic() + 120 >= deadline):
+            return None
+        if not self.usage.reserve("enrow", 1):
+            self.stopped.add("enrow")
+            return None
+        self.stats["enrow_verify_attempts"] += 1
+        try:
+            return self._enrow("verify", {"email": email}, enrow_key)
+        except (requests.RequestException, ValueError, KeyError, AttributeError, TypeError, IndexError):
+            self.stopped.add("enrow")
+            self.stats["enrow_failed"] += 1
+            return None
 
     @staticmethod
     def _json(response):
@@ -87,7 +106,10 @@ class GetProspect:
                       "findEmailV2Step": 3, "findEmailV2Country": "General"}
         else:
             url = "https://api.minelead.io/v1/find/"
-            first, last = name.split(maxsplit=1)
+            parts = name.split(maxsplit=1)
+            if len(parts) < 2:
+                return None
+            first, last = parts
             params = {"key": key, "domain": domain, "firstname": first, "lastname": last}
         body = self._json(self.session.get(url, params=params, timeout=30, allow_redirects=False))
         data = body.get("data") or body
@@ -222,15 +244,23 @@ def backfill(client, groups, companies, excluded, save, deadline):
             return
         email, status = result
         patch = {"domain": domain, "updated_at": datetime.now(timezone.utc).isoformat(), "discovery": discovery}
+        usable = True
         if status == "not_found":
             misses[identity[1]] = month
             discovery["getprospect_misses"] = misses
-        else:
-            if email in blocked or not work_email(email, domain) or email in checks:
+            usable = False
+        elif email in blocked or not work_email(email, domain) or email in checks:
+            if not person:
                 return
+            misses[identity[1]] = month
+            discovery["getprospect_misses"] = misses
+            usable = False
+        elif person and (status != "valid" or email.partition("@")[2] != domain):
+            misses[identity[1]] = month
+            discovery["getprospect_misses"] = misses
+            usable = False
+        else:
             if person:
-                if status != "valid" or email.partition("@")[2] != domain:
-                    return
                 patch["alt_contacts"] = [*(company.get("alt_contacts") or []), {
                     **person, "email": email, "email_status": "verified", "provider": client.source,
                 }]
@@ -249,7 +279,7 @@ def backfill(client, groups, companies, excluded, save, deadline):
         changed.add(domain)
         if saved.get("discovery") == discovery:
             client.stats[action + "_" + status] += 1
-            if status == "valid":
+            if status == "valid" and usable:
                 client.stats[client.source + "_valid"] += 1
         else:
             client.stats["concurrent_update"] += 1
@@ -261,7 +291,12 @@ def backfill(client, groups, companies, excluded, save, deadline):
                 continue
             domain = row["domain"]
             email = work_email(row.get("primary_email") or row.get("review_email"), domain)
-            if email and email not in blocked:
+            company = companies.get(domain) or {}
+            email_host = email.partition("@")[2].casefold() if email else ""
+            if email and email not in blocked and (
+                company.get("mx_valid") is True
+                or (email_host != domain.casefold() and row.get("primary_email_verified") != "invalid")
+            ):
                 process(domain, "verify", {"email": email})
         if queue == "check_mailbox":
             for _, domain, name, title, details in sorted(names, key=lambda item: item[0]):

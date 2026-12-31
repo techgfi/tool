@@ -101,3 +101,103 @@ def test_wallet_preflight_caps_finds_and_stops_zero_balance_checks():
     assert client.remaining == {"find": 3, "verify": 0}
     assert client.lookup("verify", {"email": "alice@northgrid.io"}, None) is None
     session.post.assert_not_called()
+
+
+def test_nonvalid_and_unusable_finds_are_recorded_once(monkeypatch):
+    monkeypatch.setattr("getprospect.time.sleep", lambda _s: None)
+    cases = [
+        ("accept_all", "alice@northgrid.io", {}),
+        ("invalid", "alice@northgrid.io", {}),
+        ("valid", "alice@eng.northgrid.io", {}),
+        ("valid", "alice@unrelated.com", {}),
+        ("valid", "alice@northgrid.io", {"discovery": {"blocked_emails": ["alice@northgrid.io"]}}),
+        ("valid", "alice@northgrid.io", {"discovery": {"checks": {"alice@northgrid.io": "invalid"}}}),
+    ]
+    for status, email, extra in cases:
+        domain = "northgrid.io"
+        companies = {domain: {"domain": domain, "employee_count": 100, "mx_valid": True, **extra}}
+        jd = {"source_table": "test", "job_id": 1, "updated_at": "2026-12-31", "domain": domain,
+              "manager_names": ["Alice Martin"], "candidates": []}
+        job = {"title": "Software Engineer", "department": "Engineering"}
+        session = Mock()
+        session.post.return_value.status_code = 200
+        session.post.return_value.json.return_value = {
+            "success": True, "data": {"status": status, "email": email},
+        }
+        client = GetProspect("test", session)
+        for _ in range(2):
+            backfill(client, {domain: {"openings": [(job, jd)]}}, companies, set(),
+                     lambda patch, old: {**old, **patch}, None)
+        assert session.post.call_count == 1, (status, email, extra)
+        assert "alice martin" in companies[domain]["discovery"]["getprospect_misses"]
+        assert not companies[domain].get("alt_contacts")
+        assert client.stats["getprospect_valid"] == 0
+
+
+def test_verify_requires_mx_valid_for_same_host_but_allows_subdomain():
+    domain = "northgrid.io"
+    job = {"title": "Software Engineer", "department": "Engineering"}
+    for mx_valid, email, expected_calls in (
+        (None, "alice@northgrid.io", 0),
+        (False, "alice@northgrid.io", 0),
+        (None, "alice@eng.northgrid.io", 1),
+        (True, "alice@northgrid.io", 1),
+    ):
+        cand = {**manager, "email": email, "email_status": "unverified"}
+        jd = {"source_table": "test", "job_id": 1, "updated_at": "2026-12-31", "domain": domain,
+              "manager_names": [], "candidates": [cand]}
+        companies = {domain: {"domain": domain, "employee_count": 100, "mx_valid": mx_valid}}
+        session = Mock()
+        session.post.return_value.status_code = 200
+        session.post.return_value.json.return_value = {
+            "success": True, "data": {"status": "valid", "email": email},
+        }
+        client = GetProspect("test", session)
+        backfill(client, {domain: {"openings": [(job, jd)]}}, companies, set(),
+                 lambda patch, old: {**old, **patch}, None)
+        assert session.post.call_count == expected_calls, (mx_valid, email)
+
+
+def test_datagma_falls_back_to_enrow_verify_when_primary_verify_unavailable(monkeypatch):
+    monkeypatch.setattr("getprospect.time.sleep", lambda _s: None)
+    usage = Mock()
+    usage.reserve.return_value = True
+    session = Mock()
+
+    def fake_get(url, **kw):
+        resp = Mock(status_code=200)
+        if "datagma" in url:
+            resp.json.return_value = {"data": {"email": "alice@northgrid.io"}}
+        else:
+            resp.json.return_value = {"result": {"email": "alice@northgrid.io", "qualification": "valid"}}
+        return resp
+
+    def fake_post(url, **kw):
+        resp = Mock(status_code=200)
+        resp.json.return_value = {"id": "job-1", "result": {"email": "alice@northgrid.io", "qualification": "valid"}}
+        return resp
+
+    session.get.side_effect = fake_get
+    session.post.side_effect = fake_post
+    client = GetProspect("test", session, usage=usage, env={"DATAGMA_API_KEY": "d", "ENROW_API_KEY": "e"})
+    client.remaining["verify"] = 0
+    client._enrow = Mock(side_effect=lambda action, payload, key: (
+        ("alice@northgrid.io", "valid") if action == "verify" else None
+    ))
+    found = client.lookup("find", {"full_name": "Alice Martin", "domain": "northgrid.io"}, None)
+    assert found == ("alice@northgrid.io", "valid")
+    assert client.source == "datagma"
+    assert client.stats["enrow_verify_attempts"] == 1
+
+
+def test_minelead_skips_single_word_name_without_poisoning_provider():
+    usage = Mock()
+    usage.reserve.return_value = True
+    session = Mock()
+    client = GetProspect("test", session, usage=usage, env={"MINELEAD_API_KEY": "m"})
+    client.remaining["find"] = 0
+    assert client._candidate("minelead", {"full_name": "Prince", "domain": "northgrid.io"}, "m") is None
+    assert client.lookup("find", {"full_name": "Prince", "domain": "northgrid.io"}, None) is None
+    assert "minelead" not in client.stopped
+    usage.reserve.assert_not_called()
+    session.get.assert_not_called()
