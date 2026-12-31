@@ -20,6 +20,7 @@ jobs:
       - run: pip install -r requirements-scraper.txt PyYAML==6.0.3 groq==1.0.0 httpx==0.28.1 RapidFuzz==3.14.3 langdetect==1.0.9 python-dateutil==2.9.0.post0
       - run: pip install --dry-run -r requirements.txt
       - run: python -m unittest discover -s tests
+      - run: php tests/publication_reviews.php
       - run: python -m playwright install --with-deps --only-shell chromium
       - run: python tests/browser_smoke.py
 
@@ -50,7 +51,9 @@ jobs:
           PGUSER: postgres
           PGPASSWORD: test
           PGDATABASE: outreach_test
-        run: psql -v ON_ERROR_STOP=1 -f tests/outreach_db.sql
+        run: |
+          psql -v ON_ERROR_STOP=1 -f tests/outreach_db.sql
+          psql -v ON_ERROR_STOP=1 -f tests/publication_reviews.sql
 
   scheduler:
     runs-on: ubuntu-latest

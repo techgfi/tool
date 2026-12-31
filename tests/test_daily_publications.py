@@ -14,3 +14,8 @@ class DailyPublicationTests(unittest.TestCase):
         self.assertEqual(inserted(log, "jobs", True), 5)
         self.assertIsNone(inserted(log, "jobs", False))
         self.assertIsNone(inserted("", "jobs", True))
+
+    def test_verified_counts_never_fall_back_to_raw_inserts(self):
+        log = 'timestamp {"event": "job_quality", "source": "jobs", "counts": {"inserted": 12, "confirmed_listed": 7}}'
+        self.assertEqual(inserted(log, "jobs", True, "confirmed_listed"), 7)
+        self.assertIsNone(inserted("jobs through ID 2: {'inserted': 20}", "jobs", True, "confirmed_listed"))

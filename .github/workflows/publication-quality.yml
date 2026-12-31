@@ -1,0 +1,47 @@
+name: Check published job quality
+on:
+  workflow_dispatch:
+    inputs:
+      automatic:
+        description: Scheduler mode (requires JOB_QUALITY_ENABLED, never runs bulk repairs)
+        type: boolean
+        default: false
+      apply:
+        description: Record closure observations and apply confirmed changes
+        type: boolean
+        default: false
+      repairs:
+        description: Include legacy descriptions, experience, category, duplicate and relevance fixes
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: job-quality-maintenance
+  cancel-in-progress: false
+jobs:
+  review:
+    if: github.ref == 'refs/heads/main' && (!inputs.automatic || vars.JOB_QUALITY_ENABLED == 'true')
+    environment: api_key
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: pip install -r requirements-scraper.txt groq==1.0.0 langdetect==1.0.9 httpx==0.28.1 RapidFuzz==3.14.3
+      - name: Review synced jobs
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          APPLY: ${{ inputs.automatic || inputs.apply }}
+          REPAIRS: ${{ !inputs.automatic && inputs.repairs }}
+        run: |
+          args=()
+          if [[ "$APPLY" == true ]]; then args+=(--apply); fi
+          if [[ "$REPAIRS" == true ]]; then args+=(--repairs); fi
+          python -u maintenance.py "${args[@]}"

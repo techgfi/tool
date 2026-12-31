@@ -14,6 +14,8 @@ from langdetect import DetectorFactory, LangDetectException, detect
 from httpx import TransportError
 from postgrest.exceptions import APIError
 
+from job_quality import experience_patch, interleave, requisition, listing_status
+from scraper_utils import vehicle_finance_title
 from location_utils import CITY_STATE_MAP, clean_location, standardize_location_offline
 
 DetectorFactory.seed = 0
@@ -380,6 +382,9 @@ def dedup_keys(row):
     url = canonical_job_url(row.get("job_url"))
     if url:
         keys.add(("url", url))
+    identity = requisition(row.get("job_url"))
+    if identity:
+        keys.add(identity)
     title = normalize_title(row.get("title"))
     if title:
         loc = normalize_dedup_location(row.get("location"))
@@ -425,7 +430,7 @@ def execute(query):
             time.sleep(2**attempt)
 
 
-def insert_jobs(db, rows, stats):
+def insert_jobs(db, rows, stats, listed_ids=()):
     # Retrying an ambiguous write must never reset a synced job or replace its slug.
     try:
         inserted = execute(
@@ -434,6 +439,7 @@ def insert_jobs(db, rows, stats):
             )
         )
         stats["inserted"] += len(inserted)
+        stats["confirmed_listed"] += sum(item.get("job_id") in listed_ids for item in inserted)
         stats["already_present"] += len(rows) - len(inserted)
         return set()
     except Exception as exc:
@@ -444,8 +450,8 @@ def insert_jobs(db, rows, stats):
             stats["rejected"] += 1
             return {rows[0]["job_id"]}
         middle = len(rows) // 2
-        rejected = insert_jobs(db, rows[:middle], stats)
-        rejected.update(insert_jobs(db, rows[middle:], stats))
+        rejected = insert_jobs(db, rows[:middle], stats, listed_ids)
+        rejected.update(insert_jobs(db, rows[middle:], stats, listed_ids))
         return rejected
 
 
@@ -457,8 +463,9 @@ def publish(db, source, selection, enrichment, build_row, batch_size=50, extract
         db.table(TARGET).delete().eq("source_table", source).lt("published_at", cutoff)
     )
     dedup_seen = load_dedup_index(db, cutoff)
-    stats = Counter(inserted=0, rejected=0)
+    stats = Counter(inserted=0, rejected=0, confirmed_listed=0)
     dept_counts = Counter()
+    check_budget = 120.0  # shared across all pages, so an ATS outage cannot consume the run
     cursor = None
     while True:
         query = (
@@ -484,10 +491,15 @@ def publish(db, source, selection, enrichment, build_row, batch_size=50, extract
         seen = {item["job_id"] for item in existing}
         rows = []
         pending_keys = []
+        listed_ids = set()
         batch_dedup = set()
-        for row in page:
+        ordered = interleave(page, extract_meta) if extract_meta else page
+        for row in ordered:
             if row["id"] in seen:
                 stats["already_present"] += 1
+                continue
+            if source == "jobs_sustain" and vehicle_finance_title(row.get("title")):
+                stats["irrelevant"] += 1
                 continue
             url_key = canonical_job_url(row.get("job_url"))
             if url_key and ("url", url_key) in dedup_seen:
@@ -508,6 +520,15 @@ def publish(db, source, selection, enrichment, build_row, batch_size=50, extract
                     stats["duplicate"] += 1
                     print(json.dumps(dict(source=source, job=row["id"], outcome="duplicate", match="meta")))
                     continue
+            identity = requisition(row.get("job_url"))
+            status = "unknown"
+            if identity and identity[0] == "zoho" and check_budget > 0:
+                started = time.monotonic()
+                status = listing_status(row["job_url"])
+                check_budget -= time.monotonic() - started
+            if status == "closed":
+                stats["closed"] += 1
+                continue
             if hasattr(enrichment, "department_meta"):
                 enrichment.department_meta = {}
             obj = build_row(row)
@@ -550,12 +571,19 @@ def publish(db, source, selection, enrichment, build_row, batch_size=50, extract
             else:
                 if obj.get("department"):
                     dept_counts[obj["department"]] += 1
+                if identity and identity[0] == "smart" and check_budget > 0:
+                    started = time.monotonic()
+                    status = listing_status(row["job_url"])
+                    check_budget -= time.monotonic() - started
+                if status == "listed":
+                    listed_ids.add(obj["job_id"])
+                obj.update(experience_patch(obj, row.get("original_description")))
                 rows.append(obj)
                 pending_keys.append((obj["job_id"], keys))
                 batch_dedup.update(keys)
         for start in range(0, len(rows), 10):
             chunk = rows[start : start + 10]
-            rejected_ids = insert_jobs(db, chunk, stats) or set()
+            rejected_ids = insert_jobs(db, chunk, stats, listed_ids) or set()
             for jid, keys in pending_keys[start : start + 10]:
                 if jid not in rejected_ids:
                     dedup_seen.update(keys)

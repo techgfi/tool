@@ -1,0 +1,251 @@
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+import httpx
+from bs4 import BeautifulSoup
+from postgrest import SyncPostgrestClient
+
+from job_quality import (
+    experience_patch,
+    interleave,
+    listing_status,
+    required_experience,
+    requisition,
+    security_role,
+)
+from maintenance import clean_legacy, closure_action, run
+from publishing import dedup_keys
+from scraper_utils import is_sustainability_title
+from zoho_detail import parse_detail
+
+URL = "https://example.zohorecruit.in/jobs/Careers/1234567890123/Engineer"
+CLOSED = '<div class="sorry-block"><h2>Sorry,</h2><h4>This job posting is no longer available.</h4></div>'
+OPEN = """<div class="cw-crawlable-job">
+<h1>Project Engineer</h1><ul><li>Date Opened: 2026-12-24</li><li>City: Jaipur</li>
+<li>Work Experience: 5-10 years</li><li>Country: India</li>
+<li>Closing Date: 2027-01-20</li><li>Assigned Recruiter(s): Private</li></ul>
+<h2>Job Description</h2><p>Plan solar projects.</p><p>Manage delivery.</p></div>"""
+
+
+class QualityTests(unittest.TestCase):
+    def test_zoho_detail_includes_only_job_body_and_labeled_fields(self):
+        result = parse_detail(BeautifulSoup(OPEN, "html.parser"))
+        self.assertEqual(result["title"], "Project Engineer")
+        self.assertEqual(result["posted"], "2026-12-24")
+        self.assertEqual(result["experience"], "5-10 years")
+        self.assertEqual(result["raw_location"], "Jaipur, India")
+        self.assertEqual(
+            result["description"], "Plan solar projects.\nManage delivery."
+        )
+        self.assertFalse(
+            parse_detail(BeautifulSoup(CLOSED, "html.parser"))["description"]
+        )
+        classic = '<div class="cw-jobdescription">Existing layout</div>'
+        self.assertEqual(
+            parse_detail(BeautifulSoup(classic, "html.parser"))["description"],
+            "Existing layout",
+        )
+
+    def test_experience_and_ambiguity(self):
+        for text, result in [
+            ("Experience: 5–10 Years", (5, 10)),
+            ("Minimum 2 - 4 years’ experience in safety", (2, 4)),
+            ("8 to 12+ years of relevant experience", (8, None)),
+            ("At least 10 years of work experience", (10, None)),
+            ("Requirements: 5-7 years of recruiting experience", (5, 7)),
+            (
+                "We have 20 years of experience.\nJob Description\n5+ years experience",
+                (5, None),
+            ),
+            ("Our company has 30 years of experience", (None, None)),
+            ("5 years of experience preferred", (None, None)),
+            (
+                "8 years of experience and 2 years of experience managing staff",
+                (None, None),
+            ),
+            ("Build a million cars in the next 5 years", (None, None)),
+            ("10-5 years experience", (None, None)),
+            ("Contract for 2 years", (None, None)),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(required_experience(text), result)
+        for row in [{"min_ex": 0}, {"max_ex": 4}, {"experience_range": "Entry level"}]:
+            self.assertEqual(experience_patch(row, "5 years experience"), {})
+
+    def test_title_relevance(self):
+        self.assertFalse(
+            is_sustainability_title("Customer Service - Car Finance - New Car - PV")
+        )
+        self.assertTrue(is_sustainability_title("Solar PV Finance Analyst"))
+        self.assertTrue(is_sustainability_title("PV Design Engineer"))
+        self.assertTrue(
+            security_role(
+                "Senior Security Analyst – Security Operations & Incident Response"
+            )
+        )
+        self.assertFalse(security_role("Warehouse Operations Manager"))
+
+    def test_tenant_scoped_identifiers(self):
+        self.assertTrue(
+            dedup_keys({"job_url": URL})
+            & dedup_keys({"job_url": URL.replace("Engineer", "Updated?x=1")})
+        )
+        self.assertNotEqual(
+            requisition(URL), requisition(URL.replace("example.", "another."))
+        )
+        base = "https://jobs.smartrecruiters.com/AFRY/744000166647619"
+        self.assertEqual(requisition(base), requisition(base + "-engineer?ref=foo"))
+        self.assertNotEqual(
+            requisition(base), requisition(base.replace("AFRY", "Other"))
+        )
+
+    def test_round_robin_preserves_order_and_cursor(self):
+        rows = [{"id": i, "company_name": c} for i, c in zip([5, 4, 3, 2, 1], "AAABB")]
+        self.assertEqual(
+            [x["id"] for x in interleave(rows, lambda x: x)], [5, 2, 4, 1, 3]
+        )
+        self.assertEqual(rows[-1]["id"], 1)
+
+    @patch("job_quality.requests.get")
+    def test_closed_signal_requires_exact_markup_and_trusted_host(self, get):
+        for url in [
+            URL.replace("in/", "in.invalid/"),
+            URL.replace("https:", "http:"),
+            URL.replace("example.", "user@example."),
+        ]:
+            self.assertEqual(listing_status(url), "unknown")
+        get.assert_not_called()
+        response = get.return_value.__enter__.return_value
+        response.raw.read.return_value = CLOSED.encode()
+        for code in [301, 403, 404, 429, 500]:
+            response.status_code = code
+            self.assertEqual(listing_status(URL), "unknown")
+        response.status_code = 200
+        self.assertEqual(listing_status(URL), "closed")
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        response.raw.read.return_value = OPEN.encode()
+        self.assertEqual(listing_status(URL), "listed")
+        response.raw.read.return_value = (CLOSED + OPEN).encode()
+        self.assertNotEqual(listing_status(URL), "closed")
+
+    def test_independent_checks_and_recovery(self):
+        now = datetime.now(timezone.utc)
+        row = {"job_url": URL}
+        for hours, action in [
+            (2, None),
+            (12, "closed"),
+            (48, "closed"),
+            (73, "suspect"),
+        ]:
+            prior = dict(row, checked_at=(now - timedelta(hours=hours)).isoformat())
+            self.assertEqual(closure_action(row, prior, "closed", now), action)
+            self.assertEqual(closure_action(row, prior, "unknown", now), "reset")
+            self.assertEqual(
+                closure_action({"job_url": "changed"}, prior, "closed", now), "suspect"
+            )
+
+    def test_legacy_repair(self):
+        role = "Design solar facilities and train local installation teams. " * 10
+        text = f"ROLE\n- ### Company Description\n- About us\n- ### Job Description\n- {role}\n- ### Qualifications\n- Licensed engineer with field experience\n- ### Additional Info\n- Strong written communication skills"
+        cleaned = clean_legacy(text)
+        self.assertNotIn("###", cleaned)
+        self.assertIn("Strong written communication", cleaned)
+        self.assertIsNone(clean_legacy(text + "\n- Salary 5 LPA"))
+        self.assertIsNone(clean_legacy("ROLE\n- Incomplete"))
+
+    @patch("maintenance.time.sleep")
+    @patch("maintenance.listing_status", return_value="closed")
+    def test_preview_is_read_only_and_apply_only_marks_suspect(self, status, sleep):
+        posts = []
+
+        def handler(request):
+            if request.method == "POST":
+                posts.append(json.loads(request.content))
+                return httpx.Response(201, json=[posts[-1]])
+            self.assertEqual(request.method, "GET")
+            if (
+                request.url.path.endswith("jobs_uploadable_wp")
+                and request.url.params["id"] == "gt.0"
+            ):
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "id": 42,
+                            "source_table": "jobs",
+                            "job_id": 8,
+                            "is_synced": True,
+                            "expiry_date": None,
+                            "job_url": URL,
+                        }
+                    ],
+                )
+            return httpx.Response(200, json=[])
+
+        db = SyncPostgrestClient(
+            "https://example.invalid",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        self.assertEqual(run(db)["suspect"], 1)
+        self.assertEqual(posts, [])
+        run(db, apply=True)
+        self.assertEqual([r["action"] for r in posts], ["suspect"])
+
+    def test_only_recover_live_missing_dates_and_preserve_old_employer_dates(self):
+        from level4.zoho_git import recover_missing_dates
+
+        updates = []
+
+        def handler(request):
+            if request.method == "GET":
+                self.assertEqual(request.url.params["published_date"], "is.null")
+                self.assertEqual(
+                    request.url.params["original_description"], "not.is.null"
+                )
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"id": 42, "job_url": URL},
+                        {"id": 43, "job_url": URL.replace("example.", "other.")},
+                    ],
+                )
+            self.assertEqual(request.method, "PATCH")
+            self.assertEqual(request.url.params["published_date"], "is.null")
+            self.assertEqual(request.url.params["id"], "eq.42")
+            updates.append(json.loads(request.content))
+            return httpx.Response(200, json=[{"id": 42}])
+
+        db = SyncPostgrestClient(
+            "https://example.invalid",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        with patch(
+            "level4.zoho_git._http_get_html",
+            return_value=OPEN.replace("2026-12-24", "2020-04-01"),
+        ) as fetch:
+            recover_missing_dates(db, [{"job_url": URL}])
+            fetch.assert_called_once()
+        self.assertEqual(updates, [{"published_date": "2020-04-01"}])
+        with patch("level4.zoho_git._http_get_html", return_value=CLOSED):
+            recover_missing_dates(db, [{"job_url": URL}])
+        self.assertEqual(len(updates), 1)
+
+    def test_confirmed_count_excludes_conflicts_and_unverified_inserts(self):
+        from collections import Counter
+
+        from publishing import insert_jobs
+
+        def handler(request):
+            return httpx.Response(201, json=[{"job_id": 1}, {"job_id": 3}])
+
+        db = SyncPostgrestClient(
+            "https://example.invalid",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        stats = Counter()
+        insert_jobs(db, [{"job_id": i} for i in (1, 2, 3)], stats, {1, 2})
+        self.assertEqual(stats["confirmed_listed"], 1)
+        self.assertEqual(stats["already_present"], 1)
+        self.assertEqual(stats["inserted"], 2)

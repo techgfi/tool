@@ -21,14 +21,14 @@ def api(path):
     return subprocess.check_output(["gh", "api", "repos/{owner}/{repo}/actions/" + path])
 
 
-def inserted(log, source, success):
+def inserted(log, source, success, metric="inserted"):
     # Page counters are cumulative. Older runs have no job_quality event.
     for line in reversed(log.splitlines()):
         if '{"event": "job_quality"' in line:
             event = json.loads(line[line.index('{"event": "job_quality"'):])
             if event["source"] == source:
-                return event["counts"]["inserted"]
-        if success:
+                return event["counts"].get(metric)
+        if success and metric == "inserted":
             match = re.search(rf"\b{source} through ID \d+: .*?'inserted': (\d+)", line)
             if match:
                 return int(match[1])
@@ -41,9 +41,9 @@ def read_attempt(item):
         with zipfile.ZipFile(io.BytesIO(api(path))) as archive:
             log = "\n".join(archive.read(n).decode("utf-8-sig", errors="replace")
                             for n in archive.namelist() if "/" not in n)
-        return day, source, inserted(log, source, success)
+        return day, source, inserted(log, source, success), inserted(log, source, success, "confirmed_listed")
     except (subprocess.CalledProcessError, zipfile.BadZipFile):
-        return day, source, None
+        return day, source, None, None
 
 
 def attempts(start):
@@ -71,18 +71,26 @@ def main():
     start = today - timedelta(days=7)
     counts = {start + timedelta(days=i): Counter() for i in range(8)}
     with ThreadPoolExecutor(4) as pool:
-        for day, source, value in pool.map(read_attempt, attempts(start)):
+        for day, source, value, listed in pool.map(read_attempt, attempts(start)):
+            if listed is None:
+                counts[day]["no_evidence"] += 1
+            else:
+                counts[day]["listed"] += listed
             if value is None:
                 counts[day]["unknown"] += 1
             else:
                 counts[day][source] += value
-    print("Date (IST)  Regular  Sustain  Total  Target 10")
+    print("Date (IST)  Regular  Sustain  Total  Confirmed listed  Target 10 listed")
     for day, row in counts.items():
         total = row["jobs"] + row["jobs_sustain"]
-        result = "met" if total >= 10 else "below"
+        listed = row["listed"]
+        result = "met" if listed >= 10 else "below"
+        if row["no_evidence"]:
+            result = "incomplete evidence"
+            listed = "?"
         if row["unknown"] or not all(source in row for source in WORKFLOWS.values()):
             result = "incomplete logs"
-        print(f"{day}  {row['jobs']:7}  {row['jobs_sustain']:7}  {total:5}  {result}")
+        print(f"{day}  {row['jobs']:7}  {row['jobs_sustain']:7}  {total:5}  {listed!s:>16}  {result}")
 
 
 if __name__ == "__main__":

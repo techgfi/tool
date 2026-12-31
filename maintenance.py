@@ -1,0 +1,202 @@
+"""Read-only by default. Review already-synced listings without republishing them."""
+
+import argparse
+import re
+import time
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+
+from job_quality import experience_patch, listing_status, requisition, security_role
+from publishing import TARGET, description_issue, execute
+from scraper_utils import create_supabase_from_env, vehicle_finance_title
+
+REVIEWS = "publication_reviews"
+
+
+def closure_action(row, prior, status, now):
+    if status != "closed":
+        return "reset" if prior else None
+    if prior and prior["job_url"] == row["job_url"]:
+        age = now - datetime.fromisoformat(prior["checked_at"].replace("Z", "+00:00"))
+        if timedelta(0) <= age < timedelta(hours=12):
+            return None
+        if timedelta(hours=12) <= age <= timedelta(hours=72):
+            return "closed"
+    return "suspect"
+
+
+def clean_legacy(text):
+    # Only the known four-section fallback format. Never manufacture requirements.
+    parts = re.split(
+        r"(?m)^- ### (Company Description|Job Description|Qualifications|Additional Info)\s*$",
+        text,
+    )
+    if parts[1::2] != [
+        "Company Description",
+        "Job Description",
+        "Qualifications",
+        "Additional Info",
+    ]:
+        return None
+    # Additional Info may include compensation, benefits or application instructions.
+    # Keep these for manual review rather than silently losing them.
+    if re.search(
+        r"benefit|salary|compensation|insurance|apply|leave|pension|pay range|bonus|deadline",
+        parts[8],
+        re.IGNORECASE,
+    ):
+        return None
+    role, req = parts[4].strip(), parts[6].strip()
+    if not role.startswith("- ") or not req.startswith("- "):
+        return None
+    extra = parts[8].strip()
+    if extra:
+        # Preserve substantive extra details instead of discarding them.
+        req += "\n" + extra
+    result = f"ROLE\n{role}\n\nREQUIREMENTS\n{req}"
+    if not description_issue(result, len(text.split())):
+        return result
+    return None
+
+
+def repair(row, raw):
+    patch = experience_patch(row, raw)
+    if (
+        security_role(row.get("title"))
+        and row.get("department") == "Operations & Supply Chain"
+    ):
+        patch["department"] = "IT & Systems"
+    text = row.get("generated_description") or ""
+    if "### Company Description" in text:
+        cleaned = clean_legacy(text)
+        if cleaned:
+            patch["generated_description"] = cleaned
+    return patch
+
+
+def pages(db, table, key, size=100, action=None):
+    cursor = 0
+    while True:
+        query = db.table(table).select("*").gt(key, cursor)
+        if action:
+            query = query.eq("action", action)
+        rows = execute(query.order(key).limit(size))
+        if not rows:
+            break
+        yield rows
+        cursor = rows[-1][key]
+
+
+def run(db, apply=False, repairs=False, check_links=True):
+    now = datetime.now(timezone.utc)
+    stats = Counter()
+    prior = {}
+    repaired = set()
+    if apply:
+        for page in pages(db, REVIEWS, "publication_id", action="suspect"):
+            for event in page:
+                prior[event["publication_id"]] = event
+        if repairs:
+            for page in pages(db, REVIEWS, "publication_id", action="repair"):
+                repaired.update(event["publication_id"] for event in page)
+    originals = set()
+    for page in pages(db, TARGET, "id"):
+        raw = {}
+        if repairs:
+            for table in ("jobs", "jobs_sustain"):
+                ids = [
+                    r["job_id"]
+                    for r in page
+                    if r["source_table"] == table and r["min_ex"] is None
+                ]
+                if ids:
+                    for source in execute(
+                        db.table(table).select("id,original_description").in_("id", ids)
+                    ):
+                        raw[table, source["id"]] = source["original_description"]
+        for row in page:
+            if not row["is_synced"] or (
+                row["expiry_date"] and row["expiry_date"] < now.date().isoformat()
+            ):
+                continue
+            url = row["job_url"]
+            if not url:
+                continue
+            key = requisition(url)
+            event = {
+                "publication_id": row["id"],
+                "source_table": row["source_table"],
+                "job_id": row["job_id"],
+                "job_url": url,
+            }
+            prev = prior.get(row["id"])
+            if check_links and key and key[0] == "zoho":
+                status = listing_status(url)
+                time.sleep(0.8)
+                stats["checked"] += 1
+                stats["zoho_" + status] += 1
+                action = closure_action(row, prev, status, now)
+                if action in ("reset", "suspect") and prev and apply:
+                    execute(
+                        db.table(REVIEWS)
+                        .delete()
+                        .eq("publication_id", row["id"])
+                        .eq("action", "suspect")
+                    )
+                if action in ("suspect", "closed"):
+                    print(f"{action} publication {row['id']}")
+                    stats[action] += 1
+                    if apply:
+                        execute(db.table(REVIEWS).insert(dict(event, action=action)))
+                if status == "closed":
+                    stats["closure_signals"] += 1
+                    continue
+            if row["source_table"] == "jobs_sustain" and vehicle_finance_title(
+                row["title"]
+            ):
+                action = "irrelevant"
+            elif url in originals and key:
+                action = "duplicate"
+            else:
+                originals.add(url)
+                if not repairs or row["id"] in repaired:
+                    continue
+                patch = repair(row, raw.get((row["source_table"], row["job_id"])))
+                if (
+                    "###" in (row["generated_description"] or "")
+                    and "generated_description" not in patch
+                ):
+                    stats["manual_description_review"] += 1
+                    print(f"Review legacy description for publication {row['id']}")
+                if not patch:
+                    continue
+                event.update(changes=patch, before_values={k: row[k] for k in patch})
+                action = "repair"
+            if not repairs:
+                continue
+            stats[action] += 1
+            print(
+                f"{action} publication {row['id']} {sorted(event.get('changes', {}))}"
+            )
+            if apply and repairs:
+                execute(db.table(REVIEWS).insert(dict(event, action=action)))
+    print("Applied" if apply else "Preview", dict(stats))
+    return stats
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument(
+        "--repairs",
+        action="store_true",
+        help="Include metadata, duplicate and relevance cleanup",
+    )
+    parser.add_argument("--skip-links", action="store_true")
+    args = parser.parse_args()
+    run(
+        create_supabase_from_env(),
+        apply=args.apply,
+        repairs=args.repairs,
+        check_links=not args.skip_links,
+    )

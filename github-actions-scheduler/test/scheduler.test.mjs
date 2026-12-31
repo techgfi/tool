@@ -237,7 +237,7 @@ test("the status endpoint reports config without revealing the token", async () 
   });
   assert.deepEqual(body.schedule[CONTACT_ENRICHMENT_CRON], {
     ist: ["18:30"],
-    workflows: ["contact-enrichment.yml"],
+    workflows: ["contact-enrichment.yml", "publication-quality.yml"],
   });
   assert.ok(!JSON.stringify(body).includes(TOKEN));
 });
@@ -395,5 +395,19 @@ test("worst-case main batch stays within Cloudflare Free 50-subrequest limit", a
     assert.ok(calls.length < 50);
   } finally {
     globalThis.setTimeout = realSetTimeout;
+  }
+});
+
+test("the daily job check requests automatic mode without bulk repairs", async () => {
+  const { calls, thrown } = await runScheduled({ cron: CONTACT_ENRICHMENT_CRON });
+  assert.equal(thrown, null);
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    const { inputs } = JSON.parse(call.init.body);
+    if (call.url.includes("publication-quality.yml")) {
+      assert.deepEqual(inputs, { automatic: "true" });
+    } else {
+      assert.equal(inputs, undefined);
+    }
   }
 });

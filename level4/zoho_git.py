@@ -22,6 +22,7 @@ from level4.pipeline import (
     open_pending_job,
     resolve_published_date,
 )
+from zoho_detail import parse_detail as _parse_detail_soup
 from scraper_utils import (
     ACCESS_ISSUE_REASONS,
     PageGone,
@@ -35,6 +36,7 @@ from scraper_utils import (
     normalize_job_type,
     parse_experience_range,
     parse_posted_date,
+    requisition,
     retry_call,
     safe_url,
 )
@@ -159,66 +161,6 @@ def _parse_listing_soup(soup: BeautifulSoup, url: str, scrape_uuid: str) -> list
     return []
 
 
-def _parse_detail_soup(soup: BeautifulSoup) -> dict:
-    data = {
-        "title": "",
-        "posted": "",
-        "experience": "",
-        "job_type": "",
-        "location_parts": [],
-        "description": "",
-        "department": "",
-        "industry": "",
-    }
-    for sel in ("div.tem3-titleBlock h1", "div.tem4-col2_hdr h2", "div.cw-jobheader-information h1"):
-        el = soup.select_one(sel)
-        if el:
-            data["title"] = clean_text(el.get_text(" ", strip=True).split("\n")[0])
-            break
-
-    for sel in ("div.job-dec-block_new", "div.cw-jobdescription", "div.temp4-content", "span#spandesc", "div.tem3ContentBlock"):
-        el = soup.select_one(sel)
-        if el:
-            data["description"] = clean_text(el.get_text("\n", strip=True))
-            break
-
-    def apply_kv(label: str, value: str):
-        if not label or not value:
-            return
-        lbl = label.lower().strip()
-        val = clean_text(value)
-        if not val:
-            return
-        if any(x in lbl for x in ("closing", "expiry", "expire", "target date", "deadline", "valid through", "last date", "end date", "application end")):
-            return
-        if any(x in lbl for x in ("date opened", "posted on", "date posted", "published")) and not data["posted"]:
-            data["posted"] = val
-        elif "job type" in lbl and not data["job_type"]:
-            data["job_type"] = val
-        elif "experience" in lbl and not data["experience"]:
-            data["experience"] = val
-        elif ("department" in lbl or "function" in lbl) and not data["department"]:
-            data["department"] = val
-        elif "industry" in lbl and not data["industry"]:
-            data["industry"] = val
-        elif any(x in lbl for x in ("location", "city", "state", "province", "country", "region")):
-            if val.lower() not in {p.lower() for p in data["location_parts"]}:
-                data["location_parts"].append(val)
-
-    for li in soup.select("ul.cw-summary-list li"):
-        spans = li.find_all("span")
-        if len(spans) >= 2:
-            apply_kv(spans[0].get_text(strip=True), spans[1].get_text(strip=True))
-    for block in soup.select("div.tem3ContentBlock div.tem3-TextCont"):
-        lbl = block.find("span")
-        val = block.select_one("div.tem3-RightSideText")
-        if lbl and val:
-            apply_kv(lbl.get_text(" ", strip=True), val.get_text(" ", strip=True))
-
-    data["raw_location"] = ", ".join(data["location_parts"])
-    return data
-
-
 _thread_local = threading.local()
 
 
@@ -275,7 +217,43 @@ async def _fetch_html_pw(context, url: str, wait_ms: int = 2000, *, job_detail=F
         await page.close()
 
 
-async def run_discovery(supabase) -> int:
+def recover_missing_dates(supabase, live_jobs):
+    """Only use dates supplied by a currently listed Zoho requisition."""
+    live = {}
+    for job in live_jobs:
+        key = requisition(job.get("job_url"))
+        if key and key[0] == "zoho":
+            live[key] = job["job_url"]
+    if not live:
+        return
+    rows = fetch_all_rows(
+        lambda: supabase.table(JOBS_TABLE).select("id,job_url")
+        .eq("is_active", True).is_("published_date", "null")
+        .not_.is_("original_description", "null")
+        .ilike("job_url", "https://%.zohorecruit.%").order("id", desc=True)
+    )
+    dates = {}
+    for row in rows:
+        key = requisition(row["job_url"])
+        if key not in live:
+            continue
+        if key not in dates:
+            if len(dates) >= 10:
+                continue
+            url = live[key]
+            html = _http_get_html(url, 10, retries=1)
+            fields = _parse_detail_soup(BeautifulSoup(html or "", "html.parser"))
+            value = parse_posted_date(fields["posted"], prefer_day_first=_prefer_day_first(url))
+            dates[key] = resolve_published_date(value, None, None) if fields["description"] else None
+        if dates[key]:
+            retry_call(
+                lambda r=row, d=dates[key]: supabase.table(JOBS_TABLE)
+                .update({"published_date": d}).eq("id", r["id"]).eq("job_url", r["job_url"])
+                .eq("is_active", True).is_("published_date", "null").execute()
+            )
+
+
+async def run_discovery(supabase, live_jobs=None) -> int:
     start = time.time()
     companies = fetch_all_rows(
         lambda: supabase.table("ats_website").select("id, ats_name, ats_url, poll_frequency").order("id")
@@ -336,6 +314,8 @@ async def run_discovery(supabase) -> int:
 
     failed = save_scrapes_and_jobs(supabase, all_scrapes, all_jobs)
     check_discovery(all_scrapes)
+    if live_jobs is not None:
+        live_jobs.extend(all_jobs)
     print(f"Stage 1 done in {time.time() - start:.1f}s (discovered={len(all_jobs)}, insert_failed={failed})")
     return failed
 
@@ -411,7 +391,9 @@ async def run_enrichment(supabase):
 
 if __name__ == "__main__":
     client = create_supabase_from_env()
-    failures = asyncio.run(run_discovery(client))
+    live_jobs = []
+    failures = asyncio.run(run_discovery(client, live_jobs))
     asyncio.run(run_enrichment(client))
+    recover_missing_dates(client, live_jobs)
     if failures:
         raise RuntimeError(f"{failures} Zoho inserts failed")

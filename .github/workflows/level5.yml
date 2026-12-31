@@ -6,6 +6,7 @@ on:
     paths:
       - "level5/level5.py"
       - "publishing.py"
+      - "job_quality.py"
       - "location_utils.py"
       - "scraper_utils.py"
       - "requirements-level5.txt"
@@ -15,11 +16,16 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
 
 jobs:
   run:
+    # Admit one run per workflow above, then share a single publishing slot.
+    # The second publisher loads its dedup index after the first writer commits.
+    concurrency:
+      group: job-publication
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: api_key
