@@ -162,6 +162,17 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
                 )
                 with self.assertRaises(PageGone):
                     await open_pending_job(page, url, timeout=5000)
+                await page.unroute("**/*")
+                await page.route(
+                    "**/*",
+                    lambda route: route.fulfill(
+                        status=200, content_type="text/html",
+                        body='<div class="sorry-block"><h2>Sorry,</h2>'
+                             '<h4>This job posting is no longer available.</h4></div>',
+                    ),
+                )
+                with self.assertRaises(PageGone):
+                    await open_pending_job(page, url, timeout=5000)
             finally:
                 await browser.close()
 

@@ -51,6 +51,7 @@ class EnrichmentTests(unittest.TestCase):
             self.assertEqual(service.complete(TEXT), "ROLE\n- Build systems")
             service.complete("location")
             self.assertNotIn("private", str(log.call_args_list))
+            self.assertIn("API_KEY1", str(log.call_args_list))
         self.assertEqual(first.chat.completions.create.call_count, 1)
         self.assertEqual(second.chat.completions.create.call_count, 2)
 
@@ -83,6 +84,48 @@ class EnrichmentTests(unittest.TestCase):
         models = [call.kwargs["model"] for call in create.call_args_list]
         self.assertNotEqual(models[0], models[1])
         self.assertEqual(models[1], models[2])
+
+    @patch.dict(os.environ, {"API_KEY1": "limited"}, clear=True)
+    @patch("publishing.Groq")
+    def test_description_waits_for_first_available_model_within_budget(self, groq):
+        clock = [0.0]
+
+        def limited(seconds):
+            error = Exception()
+            error.status_code = 429
+            error.response = httpx.Response(429, headers={"Retry-After": str(seconds)})
+            return error
+
+        create = groq.return_value.chat.completions.create
+        reply = MagicMock()
+        reply.choices[0].finish_reason = "stop"
+        reply.choices[0].message.content = "ROLE\n- " + TEXT
+        create.side_effect = [limited(30), limited(5), reply, limited(10)]
+        service = Enrichment()
+        service.wait_budget = 6
+        with patch("publishing.time.monotonic", side_effect=lambda: clock[0]), patch(
+            "publishing.time.sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+        ) as sleep:
+            self.assertTrue(service.description(TEXT))
+            self.assertEqual(service.description(TEXT), "")
+            sleep.assert_called_once_with(5)
+            self.assertEqual(service.wait_budget, 1)
+            self.assertEqual(create.call_count, 4)
+
+    @patch.dict(os.environ, {"API_KEY1": "limited"}, clear=True)
+    @patch("publishing.Groq")
+    def test_long_quota_reset_does_not_block_run(self, groq):
+        error = Exception()
+        error.status_code = 429
+        error.response = httpx.Response(429, headers={"retry-after": "3600"})
+        create = groq.return_value.chat.completions.create
+        create.side_effect = error
+        service = Enrichment()
+        with patch("publishing.time.sleep") as sleep:
+            self.assertEqual(service.description(TEXT), "")
+            self.assertEqual(service.complete("location"), None)
+            sleep.assert_not_called()
+            self.assertEqual(create.call_count, 2)
 
     def test_quality(self):
         self.assertEqual(description_issue("ROLE\n- Develop multi-year strategy for"), "unfinished")
@@ -490,7 +533,7 @@ class TransferTests(unittest.TestCase):
             ),
         )
         self.assertEqual([r["job_id"] for r in saved], [3, 1])
-        self.assertEqual(built, [3, 2, 1])
+        self.assertEqual(built, [3, 1])
         self.assertEqual(stats["duplicate"], 3)
 
     def test_department_falls_back_to_title_when_department_unclassified(self):

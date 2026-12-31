@@ -657,7 +657,10 @@ def classify_page_issue(
 
 
 async def has_closed_heading(page) -> bool:
-    headings = await page.locator("h1:visible, h2:visible, [role=alert]:visible").all_inner_texts()
+    # Zoho puts "Sorry," in the h2 and the actual closure notice in an h4.
+    headings = await page.locator(
+        "h1:visible, h2:visible, [role=alert]:visible, div.sorry-block > h4:visible"
+    ).all_inner_texts()
     return any(_CLOSED_HEADING.fullmatch(clean_text(text)) for text in headings)
 
 

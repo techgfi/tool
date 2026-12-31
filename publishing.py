@@ -23,11 +23,17 @@ MODELS = ("openai/gpt-oss-120b", "qwen/qwen3.8-27b")
 
 class Enrichment:
     def __init__(self):
-        keys = [os.getenv(f"API_KEY{i}", "").strip() for i in range(1, 7)]
-        self.clients = [
-            Groq(api_key=k, timeout=30, max_retries=0) for k in dict.fromkeys(keys) if k
-        ]
+        self.key_slots = {}
+        seen = set()
+        for slot in range(1, 7):
+            key = os.getenv(f"API_KEY{slot}", "").strip()
+            if key and key not in seen:
+                seen.add(key)
+                self.key_slots[Groq(api_key=key, timeout=30, max_retries=0)] = slot
+        self.clients = list(self.key_slots)
         self.cooldown = {}
+        self.rate_limited = set()
+        self.wait_budget = 600.0
         self.fallbacks = 0
         self.department_meta = {}
         if not self.clients:
@@ -40,11 +46,32 @@ class Enrichment:
         messages = [{"role": "user", "content": prompt}]
         if system:
             messages.insert(0, {"role": "system", "content": system})
+        result = self._try_models(messages, max_tokens, temperature, track_description)
+        # Both publishers share quota. Only block for descriptions, and only
+        # when every remaining model is cooling down. Never wait on bad input.
+        if result or not track_description:
+            return result
+        now = time.monotonic()
+        pairs = [(c, m) for c in self.clients for m in MODELS]
+        if any(self.cooldown.get(pair, 0) <= now for pair in pairs):
+            return None
+        retry_at = min((self.cooldown[p] for p in pairs if p in self.rate_limited),
+                       default=float("inf"))
+        delay = retry_at - now
+        if delay > min(90, self.wait_budget):
+            return None
+        self.wait_budget -= delay
+        print(f"Rate limited. Retrying description in {delay:.1f}s.")
+        time.sleep(delay)
+        return self._try_models(messages, max_tokens, temperature, track_description)
+
+    def _try_models(self, messages, max_tokens, temperature, track_description):
         for model in MODELS:
             for client in self.clients.copy():
                 pair = (client, model)
                 if time.monotonic() < self.cooldown.get(pair, 0):
                     continue
+                self.rate_limited.discard(pair)
                 try:
                     kwargs = {
                         "model": model,
@@ -75,6 +102,15 @@ class Enrichment:
                     )
                     if status == 401:
                         self.clients.remove(client)
+                        print(f"::warning::Check API_KEY{self.key_slots.pop(client)} (unauthorized)")
+                    elif status == 429:
+                        headers = getattr(getattr(exc, "response", None), "headers", {})
+                        try:
+                            seconds = max(1.0, float(headers.get("retry-after", 60)))
+                        except (TypeError, ValueError):
+                            seconds = 60
+                        self.cooldown[pair] = time.monotonic() + seconds
+                        self.rate_limited.add(pair)
                     elif status in (413, 422):
                         return None
                     elif status == 400:
@@ -468,7 +504,7 @@ def publish(db, source, selection, enrichment, build_row, batch_size=50, extract
                 continue
             if extract_meta is not None:
                 meta = extract_meta(row)
-                if dedup_keys(meta) & dedup_seen:
+                if dedup_keys(meta) & (dedup_seen | batch_dedup):
                     stats["duplicate"] += 1
                     print(json.dumps(dict(source=source, job=row["id"], outcome="duplicate", match="meta")))
                     continue
