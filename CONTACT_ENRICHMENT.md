@@ -34,8 +34,9 @@ All new free layers run by default with zero required secrets and zero paid cred
 - **Site crawl + SPA/CMS extraction (`spa_extract.py`):** Prioritizes named supervisors, founders, and departments with open jobs across English and Nordic/DE/FR navigation terms; reads up to 1.5 MiB per page, deduplicates identical SPA HTML shells, follows up to 2 child sitemaps from a `<sitemapindex>` (1 level, non-recursive), parses Next.js (`__NEXT_DATA__`, App Router RSC), Nuxt, SvelteKit, Remix, Astro, Gatsby, and generic JSON data islands, and probes up to 3 same-origin public CMS endpoints (`/_next/data/...`, `/wp-json/wp/v2/pages|users`) when hints exist.
 - **Free public headcount (`free_headcount.py`):** Resolves unknown domains without inventing midpoints via conservative open-role floors (`>=30` distinct live titles → `listing_range`), SEC EDGAR 10-K/20-F (`SEC_EDGAR_USER_AGENT` optional), UK Companies House (`COMPANIES_HOUSE_API_KEY` optional), Nordic registries (`allabolag.se`, `proff.*`, `bolagsfakta.se`), and Wikipedia infoboxes. Fresh Wikidata `P1128` stays exact; 3–5 year old large (`>=200`) disclosures emit a conservative `(30, 5_000_000)` `reported_range` floor. Conflicting claims always block paid reveals.
 - **Public web discovery (`web_discovery.py`):** Runs only when JD + site + Wikidata find zero target emails, using the GitHub public API (`GITHUB_TOKEN` optional) plus strictly budgeted DuckDuckGo HTML (or `BRAVE_SEARCH_API_KEY` if set) and press-release hints. Circuit-breaks immediately on 403/429/CAPTCHA with zero retries or bypasses. Discovered emails stay `"unverified"` (review-only) until verified.
-- **Optional grounded Groq fallback (`llm_extract.py`):** Disabled/noop when no Groq key (`GROQ_API_KEY` or `API_KEY1..6`) is set. When configured, runs lightly (default cap `--llm-max-calls 50`) on missed JDs/site excerpts and drops any name, email, quote, or headcount claim not grounded verbatim in the exact source window sent to the model.
-- **Priority rollup (`outreach_priority.py`):** Deduplicates per-job outreach rows into a scored person-level priority queue (`<30` founder > `30+` hiring manager > dept lead > LinkedIn > gaps) and ranks uncontacted `(domain, department)` gaps. Only counts-only metrics appear in `summary["priority"]` and GitHub Actions summaries (`verified_matched_count + verified_review_count` excludes restricted, `EXCLUDED_*`, and `P9` rows, so `email_status_counts.verified` may be higher); local CSVs (`--priority-csv-out`, `--priority-gaps-csv-out`) stay offline and are never uploaded to public CI.
+- **Optional grounded Groq fallback (`llm_extract.py`):** Disabled/noop when no Groq key (`GROQ_API_KEY` or `API_KEY1..6`) is set. Default budget is `--llm-max-calls 50` (configurable via workflow input `llm_max_calls`), prioritized as: (1) reserved `llm_site` slice (1/domain for `headcount_sources.none` / missing-contact domains), (2) known-size ambiguous `job_lead` / `Job contact` JDs with an already-published non-recruiter work email (deduped by email, max 2/domain), and (3) strict-trigger contact-less JDs round-robin (bare `contact` / `employees?` triggers excluded). Drops any claim not grounded verbatim in the exact source window sent to the model. Per-kind/model/status counts appear in `summary["llm_status"]`.
+- **Zero-PII funnels (`summary.json` & Job Summary):** Counts-only dicts `jd_email_funnel`, `headcount_miss_reasons`, `free_headcount_statuses`, `web_discovery_statuses`, and `llm_status` attribute every dropped JD email, unresolved headcount, and provider/LLM outcome without logging domains, names, or emails.
+- **Priority rollup (`outreach_priority.py`):** Deduplicates per-job outreach rows into a scored person-level priority queue (`<30` founder > `30+` hiring manager > dept lead > LinkedIn > gaps) and ranks uncontacted `(domain, department)` gaps. Only counts-only metrics appear in `summary["priority"]` and GitHub Actions summaries (`verified_matched_count + verified_review_count` excludes restricted, `EXCLUDED_*`, and `P9` rows, so `email_status_counts.verified` may be higher); local CSVs (`--priority-csv-out`, `--priority-gaps-csv-out`) stay offline and are never uploaded to public CI. With `--include-priority`, `zoho_sync.py --mode jobs` also syncs the deduplicated `Priority People` Zoho tab.
 
 The crawler uses the employer’s own website. It follows up to three levels of links and tries the first-party sitemap when navigation offers no relevant team links. Normal host, redirect, robots, byte, and time limits apply to all HTTP calls.
 
@@ -56,7 +57,7 @@ Open **Repo Settings → Environments → `api_key`**.
 The GitHub Actions workflow defaults to `skip_paid: false` (Apollo and Hunter enabled and capped; Snov stays disabled when unconfigured). The CLI defaults to `--skip-paid` (pass `--use-paid` to enable capped providers locally).
 | Secret | Default cap | Notes |
 | :--- | :--- | :--- |
-| `APOLLO_API_KEY` | `75` / month | Role-filtered search + reveal for founders / department hiring managers. Company enrichments count against the cap. |
+| `APOLLO_API_KEY` | `75` / month | Role-filtered search + reveal for founders / department hiring managers. `organizations/enrich` is capped at `APOLLO_MAX_ORG_ENRICH=10` calls/run (`--apollo-max-org-enrich`, highest `-jobs_30d` unknown domains after free + `llm_site` headcount) so `people/match` keeps budget priority. |
 | `HUNTER_API_KEY` | `50` / month | Two-pass priority: `/v2/email-verifier` (0.5 credit) runs across eligible domains before `domain-search` (1 credit). `hunter_verifications` counts cached `/v2/email-verifier` verdicts (distinct from `domain-search` hits). Rejections remove the bad address and reopen discovery. |
 | `SNOV_CLIENT_ID` / `SNOV_CLIENT_SECRET` | `50` / month | v2 async task workflow (company info, prospect search, role-matched email reveal). |
 
@@ -71,6 +72,7 @@ Credits are reserved **atomically before each billable HTTP call** via `public.r
 | `ZOHO_WORKBOOK_ID` | Secret | — | Workbook ID from `.../sheet/open/<WORKBOOK_ID>` |
 | `ZOHO_DC` | Variable | `in` | Data center: `in`, `com`, `eu`, `com.au`, `jp` |
 | `ZOHO_JOBS_WORKSHEET_NAME` | Variable | `Job Outreach` | Dedicated per-job tab (created automatically if missing) |
+| `ZOHO_PRIORITY_WORKSHEET_NAME` | Variable | `Priority People` | Companion deduplicated person-level queue tab (synced with `--include-priority`; must differ from the other two tabs) |
 | `ZOHO_WORKSHEET_NAME` | Variable | `Contacts` | Legacy company tab — frozen/untouched by `--mode jobs` (rename to `Contacts (Legacy)` in Zoho) |
 
 ---
@@ -87,7 +89,8 @@ Job Key | Live | Queue | Company | Job Title | Department | Location | Employees
 - **Queues:** `Verified` (confirmed role + provider-verified email, unrestricted) · `Check mailbox` (confirmed role + MX-only or unverified email) · `Check role` (job lead or department head in `Review Email`, sorted with `job_lead` ahead of `department_lead` and `verified` ahead of `mx_valid`/`unverified`/`unknown`; filter `Queue = Check role` + `Email Status = verified` to review verified `department_lead` contacts without claiming job-level ownership) · `Restricted` (this job or another sharing this email restricts outreach) · `Needs research` (`conflict` rows sorted first).
 - **Closed / expired jobs:** Never deleted — `Live` flips to `No` via partial update (`worksheet.jsondata.set`), preserving any custom columns you add to the right of column `AA`.
 - **Incremental sync:** Unchanged rows are skipped; re-syncing an unchanged board makes zero write calls.
-- **Safety:** `ZOHO_JOBS_WORKSHEET_NAME` must differ from `ZOHO_WORKSHEET_NAME`, and row values starting with `=`, `+`, `-`, or `@` are apostrophe-neutralized.
+- **Safety:** `ZOHO_JOBS_WORKSHEET_NAME`, `ZOHO_PRIORITY_WORKSHEET_NAME`, and `ZOHO_WORKSHEET_NAME` must all be distinct, and row values starting with `=`, `+`, `-`, or `@` are apostrophe-neutralized.
+- **`Priority People` companion tab (`--include-priority`):** Reuses `outreach_priority.build_priority_queue()` and `PRIORITY_ZOHO_COLUMNS` (27 columns keyed by `Priority Key`) with zero extra Supabase queries and the same `email_statuses` overlay as `Job Outreach`. Preserves human columns past column `AA`, marks removed people `Open Jobs = 0` (`Stale — no longer in live queue`) without deleting rows, and fails soft (`priority_error` records exception type only) without affecting `Job Outreach`.
 
 ---
 
@@ -108,7 +111,7 @@ If the Zoho Sheet tab is ever deleted or out of sync, the next `python zoho_sync
 
 ### GitHub Actions (`Actions → Contact enrichment → Run workflow`)
 - **`skip_paid: false`** (default) — Run free checks plus capped Apollo/Hunter enrichment (Snov stays disabled when unconfigured), live DB writes, and Zoho `Job Outreach` sync. Set `skip_paid: true` for free-only runs; paid secrets are withheld when `skip_paid: true` or `dry_run: true` (unless `smoke_test: true`).
-- **`skip_free_headcount: true` / `skip_web_discovery: true` / `skip_llm: true`** — Individually disable any of the free discovery layers.
+- **`skip_free_headcount: true` / `skip_web_discovery: true` / `skip_llm: true`** — Individually disable any of the free discovery layers (`llm_max_calls: "50"` tunes the grounded Groq budget).
 - **`zoho_verify: true`** — Read-only check of OAuth token, `Job Outreach` tab existence, and Row 1 headers.
 - **`dry_run: true`, `sync_zoho: true`** — Preview counts only (no Supabase or Zoho writes).
 - **`days: "0"`** (default) — Process all live published unexpired jobs; set e.g. `30` to narrow the window.
@@ -132,9 +135,9 @@ python enrichment_report.py \
   --summary artifacts/summary.json \
   --out artifacts/outreach_report.html
 
-# Verify or sync Zoho Sheet Job Outreach tab
+# Verify or sync Zoho Sheet Job Outreach (+ optional Priority People) tab
 python zoho_sync.py --mode jobs --verify
-python zoho_sync.py --mode jobs
+python zoho_sync.py --mode jobs --include-priority
 ```
 
 ---

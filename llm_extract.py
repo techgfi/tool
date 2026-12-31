@@ -1345,8 +1345,15 @@ class GroqExtractor:
         self.max_tokens = int(max_tokens)
         self.cooldown_seconds = float(cooldown_seconds)
         self.enabled = (len(self.clients) > 0) if enabled is None else bool(enabled and self.clients)
+        self.status_counts: dict[str, int] = defaultdict(int)
 
-    def _complete(self, prompt: str) -> tuple[str | None, int, str, str | None]:
+    def _record_status(self, kind: str, model: str, status: str) -> None:
+        with self._lock:
+            self.status_counts[f"{kind}:{model or 'none'}:{status}"] += 1
+
+    def _complete(
+        self, prompt: str, *, _kind: str = "jd", _used_model: list[str] | None = None
+    ) -> tuple[str | None, int, str, str | None]:
         """Try active (model, client) pairs respecting cooldowns and budget."""
         calls_made = 0
         saw_rate_limit = False
@@ -1356,6 +1363,7 @@ class GroqExtractor:
         with self._lock:
             has_clients = bool(self.clients)
         if not has_clients:
+            self._record_status(_kind, "none", "disabled")
             return None, 0, "disabled", "no_api_keys"
 
         for model in self.models:
@@ -1370,6 +1378,7 @@ class GroqExtractor:
                         saw_rate_limit = True
                         continue
                 if not self.budget.consume(1):
+                    self._record_status(_kind, model, "budget_exhausted")
                     return None, calls_made, "budget_exhausted", "budget_exhausted"
                 calls_made += 1
                 try:
@@ -1392,17 +1401,22 @@ class GroqExtractor:
                     if not choices:
                         saw_error = True
                         last_reason = "empty_response"
+                        self._record_status(_kind, model, "empty")
                         continue
                     choice = choices[0]
                     if getattr(choice, "finish_reason", None) != "stop":
                         saw_error = True
                         last_reason = "truncated"
+                        self._record_status(_kind, model, "truncated")
                         break
                     content = getattr(getattr(choice, "message", None), "content", None)
                     if content and str(content).strip():
+                        if _used_model is not None:
+                            _used_model.append(model)
                         return str(content).strip(), calls_made, "ok", None
                     saw_error = True
                     last_reason = "empty_response"
+                    self._record_status(_kind, model, "empty")
                 except Exception as exc:
                     status = getattr(exc, "status_code", None)
                     if status in (401, 403):
@@ -1411,33 +1425,42 @@ class GroqExtractor:
                                 self.clients.remove(client)
                         saw_error = True
                         last_reason = "auth_failed"
+                        self._record_status(_kind, model, "auth_failed")
                     elif status in (413, 422):
+                        self._record_status(_kind, model, "http_4xx")
                         return None, calls_made, "error", "payload_too_large"
                     elif status == 400:
                         saw_error = True
                         last_reason = "bad_request"
+                        self._record_status(_kind, model, "http_4xx")
                         break
                     elif status == 404:
                         with self._lock:
                             self.cooldown[pair] = float("inf")
                         saw_error = True
                         last_reason = "model_not_found"
+                        self._record_status(_kind, model, "http_404")
                     elif status == 429:
                         wait = _retry_after_seconds(exc, self.cooldown_seconds)
                         with self._lock:
                             self.cooldown[pair] = time.monotonic() + wait
                         saw_rate_limit = True
                         last_reason = "rate_limited"
+                        self._record_status(_kind, model, "rate_limited")
                     else:
                         with self._lock:
                             self.cooldown[pair] = time.monotonic() + self.cooldown_seconds
                         saw_error = True
                         last_reason = type(exc).__name__
+                        self._record_status(_kind, model, "error")
 
         with self._lock:
             remaining_clients = bool(self.clients)
         if not remaining_clients and last_reason == "auth_failed":
             return None, calls_made, "error", "auth_failed"
+        if saw_rate_limit and calls_made == 0:
+            self._record_status(_kind, "none", "rate_limited")
+            return None, calls_made, "rate_limited", "rate_limited"
         if saw_rate_limit and not saw_error:
             return None, calls_made, "rate_limited", "rate_limited"
         if saw_rate_limit and last_reason == "rate_limited":
@@ -1458,6 +1481,7 @@ class GroqExtractor:
         norm_kind = "site" if str(kind or "").strip().lower() == "site" else "jd"
         window_text = select_extraction_window(text, max_chars=self.max_chars)
         if not window_text:
+            self._record_status(norm_kind, "none", "empty")
             return _empty_result("empty", reason="empty_text")
 
         key = _cache_key(window_text, kind=norm_kind, domain=domain, job_title=job_title)
@@ -1467,12 +1491,15 @@ class GroqExtractor:
                 cached["status"] = "cached"
                 cached["calls_made"] = 0
                 cached["reason"] = "cache_hit"
+                self.status_counts[f"{norm_kind}:cache:cached"] += 1
                 return cached
             active = self.enabled and bool(self.clients)
 
         if not active:
+            self._record_status(norm_kind, "none", "disabled")
             return _empty_result("disabled", reason="no_api_keys")
         if not self.budget.can_call():
+            self._record_status(norm_kind, "none", "budget_exhausted")
             return _empty_result("budget_exhausted", reason="budget_exhausted")
 
         prompt = _build_prompt(
@@ -1482,12 +1509,17 @@ class GroqExtractor:
             company_name=company_name,
             job_title=job_title,
         )
-        raw_reply, calls_made, call_status, call_reason = self._complete(prompt)
+        used_model: list[str] = []
+        raw_reply, calls_made, call_status, call_reason = self._complete(
+            prompt, _kind=norm_kind, _used_model=used_model
+        )
         if raw_reply is None:
             return _empty_result(call_status, calls_made=calls_made, reason=call_reason)
 
+        model_name = used_model[0] if used_model else "unknown"
         parsed = parse_llm_json(raw_reply)
         if parsed is None:
+            self._record_status(norm_kind, model_name, "invalid_json")
             return _empty_result("error", calls_made=calls_made, reason="invalid_json")
 
         verified = verify_extraction(
@@ -1501,6 +1533,7 @@ class GroqExtractor:
         verified["calls_made"] = calls_made
         verified["status"] = "ok"
         verified["reason"] = None
+        self._record_status(norm_kind, model_name, "ok")
         # Only cache successfully parsed responses so transient errors can retry next run.
         with self._lock:
             self.cache[key] = copy.deepcopy(verified)

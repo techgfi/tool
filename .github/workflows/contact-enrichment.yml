@@ -52,6 +52,10 @@ on:
         description: "Skip optional grounded Groq extraction fallback"
         type: boolean
         default: false
+      llm_max_calls:
+        description: "Max grounded Groq LLM calls per run (default 50)"
+        type: string
+        default: "50"
       zoho_verify:
         description: "Verify Zoho OAuth, Job Outreach tab, and Row 1 headers only (read-only)"
         type: boolean
@@ -94,6 +98,7 @@ jobs:
           SNOV_CLIENT_ID: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.SNOV_CLIENT_ID || '' }}
           SNOV_CLIENT_SECRET: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.SNOV_CLIENT_SECRET || '' }}
           APOLLO_MONTHLY_LIMIT: ${{ vars.APOLLO_MONTHLY_LIMIT || '75' }}
+          APOLLO_MAX_ORG_ENRICH: '10'
           HUNTER_MONTHLY_LIMIT: ${{ vars.HUNTER_MONTHLY_LIMIT || '50' }}
           SNOV_MONTHLY_LIMIT: ${{ vars.SNOV_MONTHLY_LIMIT || '50' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
@@ -105,11 +110,12 @@ jobs:
           SKIP_FREE_HEADCOUNT: ${{ inputs.skip_free_headcount || 'false' }}
           SKIP_WEB_DISCOVERY: ${{ inputs.skip_web_discovery || 'false' }}
           SKIP_LLM: ${{ inputs.skip_llm || 'false' }}
+          LLM_MAX_CALLS: ${{ inputs.llm_max_calls || '50' }}
           SKIP_PAID: ${{ inputs.skip_paid || 'false' }}
           SMOKE_TEST: ${{ inputs.smoke_test || 'false' }}
         run: |
           mkdir -p artifacts
-          for name in DAYS LIMIT REFRESH_DAYS; do
+          for name in DAYS LIMIT REFRESH_DAYS LLM_MAX_CALLS; do
             val="${!name}"
             if ! [[ "$val" =~ ^[0-9]+$ ]]; then
               echo "::error::Invalid $name input (expected non-negative integer)."
@@ -141,6 +147,9 @@ jobs:
             if [ "$SKIP_LLM" = "true" ]; then
               args+=(--skip-llm)
             fi
+            if [ -n "$LLM_MAX_CALLS" ]; then
+              args+=(--llm-max-calls "$LLM_MAX_CALLS")
+            fi
             if [ "$SKIP_PAID" = "true" ]; then
               args+=(--skip-paid)
             elif [ "$SKIP_PAID" = "false" ]; then
@@ -160,6 +169,7 @@ jobs:
           ZOHO_WORKBOOK_ID: ${{ secrets.ZOHO_WORKBOOK_ID }}
           ZOHO_WORKSHEET_NAME: ${{ vars.ZOHO_WORKSHEET_NAME || 'Contacts' }}
           ZOHO_JOBS_WORKSHEET_NAME: ${{ vars.ZOHO_JOBS_WORKSHEET_NAME || 'Job Outreach' }}
+          ZOHO_PRIORITY_WORKSHEET_NAME: ${{ vars.ZOHO_PRIORITY_WORKSHEET_NAME || 'Priority People' }}
           ZOHO_DC: ${{ vars.ZOHO_DC || 'in' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
           SYNC_ZOHO: ${{ inputs.sync_zoho || 'false' }}
@@ -176,7 +186,7 @@ jobs:
           fi
           if [ "$DRY_RUN" = "true" ]; then
             if [ "$SYNC_ZOHO" = "true" ]; then
-              python zoho_sync.py --mode jobs --dry-run --summary-out artifacts/zoho_summary.json
+              python zoho_sync.py --mode jobs --include-priority --dry-run --summary-out artifacts/zoho_summary.json
             else
               echo "Dry run active; skipping live Zoho Sheet sync."
             fi
@@ -187,7 +197,7 @@ jobs:
             has_zoho_creds=true
           fi
           if [ "$SYNC_ZOHO" = "true" ] || [ "$has_zoho_creds" = "true" ]; then
-            python zoho_sync.py --mode jobs --summary-out artifacts/zoho_summary.json
+            python zoho_sync.py --mode jobs --include-priority --summary-out artifacts/zoho_summary.json
           else
             echo "Zoho credentials not configured; skipping sync."
           fi
@@ -316,10 +326,28 @@ jobs:
                       ("Credits spent", "credits_spent_this_run"),
                       ("Credits by endpoint", "credits_by_endpoint"),
                       ("Provider status", "provider_status"),
+                      ("JD email funnel", "jd_email_funnel"),
+                      ("Headcount miss reasons", "headcount_miss_reasons"),
+                      ("LLM status", "llm_status"),
                   ):
                       mapping = data.get(key)
                       if isinstance(mapping, dict) and mapping:
                           formatted = ", ".join(f"{md_cell(k)}: {md_cell(v)}" for k, v in sorted(mapping.items()))
+                          lines.append(f"| {label} | {formatted} |")
+                  for label, key in (
+                      ("Free headcount statuses", "free_headcount_statuses"),
+                      ("Web discovery statuses", "web_discovery_statuses"),
+                  ):
+                      mapping = data.get(key)
+                      if isinstance(mapping, dict) and mapping:
+                          ranked = sorted(
+                              mapping.items(),
+                              key=lambda kv: (-(kv[1] if isinstance(kv[1], (int, float)) else 0), str(kv[0])),
+                          )
+                          shown = ranked[:12]
+                          formatted = ", ".join(f"{md_cell(k)}: {md_cell(v)}" for k, v in shown)
+                          if len(ranked) > 12:
+                              formatted += f" (+{len(ranked) - 12} more)"
                           lines.append(f"| {label} | {formatted} |")
               else:
                   lines.append("_Could not parse `artifacts/summary.json`._")
@@ -369,6 +397,13 @@ jobs:
                       lines.append(
                           f"| Queues | {', '.join(f'{md_cell(k)}: {md_cell(v)}' for k, v in sorted(qc.items()))} |"
                       )
+                  if "priority_worksheet_name" in z:
+                      lines += [
+                          f"| Priority tab | {md_cell(z.get('priority_worksheet_name', ''))} |",
+                          f"| Priority add / update / unchanged / synced | {md_cell(z.get('priority_rows_added', 0))} / {md_cell(z.get('priority_rows_updated', 0))} / {md_cell(z.get('priority_rows_unchanged', 0))} / {md_cell(z.get('priority_rows_synced', 0))} |",
+                      ]
+                      if z.get("priority_error"):
+                          lines.append(f"| Priority tab error | {md_cell(z.get('priority_error'))} |")
 
           with open(summary_path, "a", encoding="utf-8") as f:
               f.write("\n".join(lines) + "\n")

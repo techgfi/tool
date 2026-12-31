@@ -3004,5 +3004,292 @@ class TestPhase2AuditFixes(unittest.TestCase):
         self.assertEqual(r_sum["restricted_review_emails"], 1)
 
 
+class TestPhase5BudgetAndFunnels(unittest.TestCase):
+    def test_llm_priority_prevents_starvation_lifts_ambiguous_jd_and_strict_triggers(self):
+        # 100 JDs on big.io (known size, bare "contact employees" shouldn't trigger LLM)
+        # must NOT starve llm_site on nosize.io or ambiguous Job contact/job_lead emails.
+        jobs = [
+            {
+                "source_table": "jobs", "job_id": i, "company_name": "BigCo",
+                "company_website": "https://big.io", "title": f"Engineer {i}",
+                "department": "Engineering", "published_at": "2026-12-20", "is_synced": True,
+            }
+            for i in range(1, 101)
+        ] + [
+            {
+                "source_table": "jobs", "job_id": 201, "company_name": "NoSize",
+                "company_website": "https://nosize.io", "title": "Account Executive",
+                "department": "Sales", "published_at": "2026-12-20", "is_synced": True,
+            },
+            {
+                "source_table": "jobs", "job_id": 202, "company_name": "AmbCo",
+                "company_website": "https://amb.io", "title": "Specialist",
+                "department": "", "published_at": "2026-12-20", "is_synced": True,
+            },
+            {
+                "source_table": "jobs", "job_id": 203, "company_name": "AmbCo",
+                "company_website": "https://amb.io", "title": "Data Analyst",
+                "department": "Data", "published_at": "2026-12-20", "is_synced": True,
+            },
+        ]
+        descs = {
+            **{("jobs", i): "Please contact our 500 employees to apply." for i in range(1, 101)},
+            ("jobs", 201): "Great role in Sales.",
+            # Ambiguous published JD email (same email duplicated across 2 listings -> 1 call).
+            ("jobs", 202): "Questions? Reach Anna at anna@amb.io.",
+            ("jobs", 203): "Questions? Reach Anna at anna@amb.io.",
+        }
+        existing = {
+            "big.io": {
+                "domain": "big.io", "employee_count": 500, "headcount_source": "jsonld",
+                "enriched_at": "2026-11-01T00:00:00+00:00",
+                "discovery": {"version": 3, "headcount_claims": {"jsonld": [500]}},
+            },
+            "amb.io": {
+                "domain": "amb.io", "employee_count": 120, "headcount_source": "jsonld",
+                "enriched_at": "2026-11-01T00:00:00+00:00",
+                "discovery": {"version": 3, "headcount_claims": {"jsonld": [120]}},
+            },
+        }
+        llm_calls = []
+
+        def _fake_llm(text, *, kind, domain, **kw):
+            llm_calls.append((kind, domain))
+            if kind == "site":
+                return {"people": [], "excluded_people": [], "headcount_claims": [45], "size_bands": [], "claims": []}
+            return {
+                "people": [{"name": "Anna Berg", "title": "Hiring Manager", "email": "anna@amb.io", "provider": "llm_jd"}],
+                "excluded_people": [], "headcount_claims": [], "size_bands": [], "claims": [],
+                "department_hint": "Sustainability" if domain == "amb.io" else None,
+            }
+
+        fake_client = MagicMock(enabled=True)
+        fake_client.budget.can_call.return_value = True
+        fake_client.budget.calls_made = 2
+        fake_client.status_counts = {"site:openai/gpt-oss-20b:ok": 1, "jd:openai/gpt-oss-20b:ok": 1}
+
+        def _fake_crawl(dom, *_a, **_kw):
+            return {
+                "emails": [], "company_linkedin_url": None, "people": [],
+                "site_text_sample": "About NoSize: we are a team of 45 specialists building tools." if dom == "nosize.io" else "",
+            }
+
+        hunter = MagicMock(disabled=False)
+        hunter.name = "hunter"
+        hunter.verify_email.return_value = "valid"
+        hunter.enrich.return_value = []
+        with patch.object(ce, "check_mx_details", return_value=(True, "Google", [])), \
+             patch.object(ce, "crawl_company_site", side_effect=_fake_crawl), \
+             patch.object(ce, "extract_with_llm", side_effect=_fake_llm):
+            results, jd_rows_out, summary = ce._run_enrichment_core(
+                jobs, descs, existing,
+                dry_run=True, skip_wikidata=True, skip_free_headcount=True,
+                skip_web_discovery=True, llm_extractor=fake_client, hunter=hunter, max_workers=1,
+                now=datetime(2026, 12, 31, 12, tzinfo=timezone.utc),
+            )
+        # Priority 1: llm_site ran on nosize.io; Priority 2: llm_jd ran ONCE on amb.io (deduped);
+        # bare "contact"/"employees" on 100 big.io JDs triggered ZERO calls.
+        self.assertEqual(llm_calls, [("site", "nosize.io"), ("jd", "amb.io")])
+        by_dom = {r["domain"]: r for r in results}
+        self.assertEqual(by_dom["nosize.io"]["headcount_source"], "llm_site")
+        # Upgraded llm_jd Hiring Manager overrides demoted Job contact for same email (and verifies via Hunter in 3a).
+        amb_jd = next(r for r in jd_rows_out if r["job_id"] == 202)
+        self.assertEqual(amb_jd["outreach"]["match_status"], "matched")
+        self.assertEqual(amb_jd["outreach"]["primary_email"], "anna@amb.io")
+        # department_hint propagates into company discovery.departments.
+        self.assertIn("Sustainability", by_dom["amb.io"]["discovery"]["departments"])
+        self.assertEqual(summary["llm_status"], {"site:openai/gpt-oss-20b:ok": 1, "jd:openai/gpt-oss-20b:ok": 1})
+
+        # enrich_company forwards precomputed_llm_site without calling extract_with_llm again.
+        with patch.object(ce, "extract_with_llm") as llm_spy:
+            ce.enrich_company(
+                "nosize.io",
+                {
+                    "company_name": "NoSize", "company_website": "https://nosize.io",
+                    "source_table": "jobs", "jobs_30d": 1, "departments": set(),
+                },
+                None, None, None,
+                precomputed_mx=(True, None),
+                precomputed_site={"site_text_sample": "About us " * 10},
+                precomputed_wikidata={},
+                llm_extractor=fake_client,
+                precomputed_llm_site={},
+            )
+        llm_spy.assert_not_called()
+
+    def test_zero_pii_funnels_and_llm_status_counts(self):
+        import llm_extract as le
+
+        # Real GroqExtractor records kind:model:status with zero PII.
+        mock_client = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.choices = [MagicMock(finish_reason="stop", message=MagicMock(content='{"people":[],"headcount_claims":[],"size_bands":[],"department_hint":null}'))]
+        mock_client.chat.completions.create.return_value = mock_resp
+        ext = le.build_extractor(client=mock_client, max_calls=5, models=("openai/gpt-oss-20b",))
+        ext.extract("Hiring manager Alice Smith alice@acme.io", kind="jd", domain="acme.io")
+        ext.extract("Hiring manager Alice Smith alice@acme.io", kind="jd", domain="acme.io")
+        self.assertEqual(ext.status_counts["jd:openai/gpt-oss-20b:ok"], 1)
+        self.assertEqual(ext.status_counts["jd:cache:cached"], 1)
+        for key in ext.status_counts:
+            self.assertNotIn("@", key)
+            self.assertNotIn("acme.io", key)
+
+        jobs = [
+            {
+                "source_table": "jobs", "job_id": 1, "company_name": "Alpha",
+                "company_website": "https://alpha.io", "title": "Sales Manager",
+                "department": "Sales", "published_at": "2026-12-20", "is_synced": True,
+            },
+            {
+                "source_table": "jobs", "job_id": 2, "company_name": "Beta",
+                "company_website": "https://beta.io", "title": "Ops Manager",
+                "department": "Operations", "published_at": "2026-12-20", "is_synced": True,
+            },
+            {
+                "source_table": "jobs", "job_id": 3, "company_name": "Gamma",
+                "company_website": "https://gamma.io", "title": "Sales Rep",
+                "department": "Sales", "published_at": "2026-12-20", "is_synced": True,
+            },
+        ]
+        descs = {
+            ("jobs", 1): "No recruitment agencies. Hiring Manager: Bob b@alpha.io.",
+            ("jobs", 2): "Hiring Manager: Sue s@beta.io.",
+            ("jobs", 3): "Join our growing team.",
+        }
+        existing = {
+            "alpha.io": {
+                "domain": "alpha.io", "employee_count": 80, "headcount_source": "jsonld",
+                "enriched_at": "2026-11-01T00:00:00+00:00",
+                "discovery": {"version": 3, "headcount_claims": {"jsonld": [80]}},
+            },
+        }
+        with patch.object(ce, "check_mx_details", return_value=(True, "Google", [])), \
+             patch.object(ce, "lookup_free_headcount", return_value={
+                 "claims": [], "headcount_claims": [], "size_bands": [],
+                 "source_statuses": {"wikipedia": "not_found"},
+             }), \
+             patch.object(ce, "discover_web_contacts", return_value={
+                 "people": [], "emails": [], "excluded_people": [], "excluded_emails": [],
+                 "company_linkedin_url": None, "email_sources": {}, "statuses": {"github": "rate_limited"},
+             }):
+            _, _, summary = ce._run_enrichment_core(
+                jobs, descs, existing,
+                dry_run=True, skip_site_crawl=True, skip_wikidata=True,
+                skip_llm=True, max_workers=1,
+                now=datetime(2026, 12, 31, 12, tzinfo=timezone.utc),
+            )
+        self.assertEqual(sum(summary["jd_email_funnel"].values()), summary["jd_direct_emails"])
+        self.assertEqual(summary["jd_email_funnel"]["restricted"], 1)
+        self.assertEqual(summary["jd_email_funnel"]["missing_headcount"], 1)
+        self.assertEqual(sum(summary["headcount_miss_reasons"].values()), summary["headcount_sources"].get("none", 0))
+        self.assertEqual(summary["headcount_miss_reasons"]["free_hc_not_found"], 2)
+        self.assertEqual(summary["free_headcount_statuses"]["wikipedia:not_found"], 2)
+        self.assertEqual(summary["web_discovery_statuses"]["github:rate_limited"], 1)
+        for field in ("jd_email_funnel", "headcount_miss_reasons", "free_headcount_statuses", "web_discovery_statuses", "llm_status"):
+            for k in summary[field]:
+                self.assertNotIn("@", k)
+                self.assertNotIn("alpha.io", k)
+                self.assertNotIn("beta.io", k)
+                self.assertNotIn("gamma.io", k)
+
+        # jd_email_funnel does NOT count a demoted contact_email as matched_* when a different person won.
+        m_jobs = [{
+            "source_table": "jobs", "job_id": 1, "company_name": "Alpha",
+            "company_website": "https://alpha.io", "title": "Sales Manager",
+            "department": "Sales", "published_at": "2026-12-20", "is_synced": True,
+        }]
+        m_descs = {("jobs", 1): "Questions? Reach other@alpha.io."}
+        m_ex = {
+            "alpha.io": {
+                "domain": "alpha.io", "employee_count": 80, "headcount_source": "jsonld",
+                "mx_valid": True, "enriched_at": "2026-12-29T00:00:00+00:00",
+                "primary_name": "Pat Winner", "primary_title": "VP Sales",
+                "primary_email": "winner@alpha.io", "primary_email_verified": "verified",
+                "discovery": {"version": 3, "headcount_claims": {"jsonld": [80]}},
+            },
+        }
+        with patch.object(ce, "check_mx_details", return_value=(True, "Google", [])):
+            _, _, m_sum = ce._run_enrichment_core(
+                m_jobs, m_descs, m_ex,
+                dry_run=True, skip_site_crawl=True, skip_wikidata=True,
+                skip_free_headcount=True, skip_web_discovery=True, skip_llm=True, max_workers=1,
+                now=datetime(2026, 12, 31, 12, tzinfo=timezone.utc),
+            )
+        self.assertEqual(m_sum["jd_email_funnel"].get("matched_verified", 0), 0)
+        self.assertEqual(sum(m_sum["jd_email_funnel"].values()), m_sum["jd_direct_emails"])
+
+    def test_apollo_max_org_enrich_caps_unknown_without_disabling_people_match(self):
+        tracker = ce.CreditTracker(dry_run=True, limits={"apollo": 10})
+        sess = MagicMock()
+        sess.get.side_effect = [
+            _fake_resp(200, {"is_logged_in": True}),
+            _fake_resp(200, {"organization": {}}),
+            _fake_resp(200, {"organization": {}}),
+        ]
+        sess.post.side_effect = [
+            _fake_resp(200, {"people": [{"id": "p1", "title": "VP Sales", "has_email": True, "organization": {"primary_domain": "known.io"}}]}),
+            _fake_resp(200, {"match_confidence": "high", "person": {
+                "id": "p1", "name": "Jane Doe", "title": "VP Sales", "email": "jane@known.io",
+                "email_status": "verified", "organization": {"primary_domain": "known.io"},
+            }}),
+        ]
+        ap = ce.ApolloProvider("ak", tracker, session=sess, max_org_enrich=2)
+        self.assertEqual(ap.enrich("u1.io", "unknown"), (None, None, []))
+        self.assertEqual(ap.enrich("u2.io", "unknown"), (None, None, []))
+        # 3rd unknown domain hits cap without disabling Apollo.
+        self.assertEqual(ap.enrich("u3.io", "unknown"), (None, None, []))
+        self.assertFalse(ap.disabled)
+        self.assertEqual(tracker.last_status["apollo"], "org_enrich_capped")
+        self.assertEqual(tracker.run_spend_detail["apollo:organizations/enrich"], 2.0)
+        # Known-size domain still runs people/match!
+        _, _, found = ap.enrich("known.io", "hiring_manager", departments=["Sales"])
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["email"], "jane@known.io")
+        self.assertEqual(tracker.run_spend_detail["apollo:people/match"], 1.0)
+        # 0 disables organizations/enrich; negative raises ValueError.
+        ap0 = ce.ApolloProvider("ak", ce.CreditTracker(dry_run=True, limits={"apollo": 5}), session=MagicMock(), max_org_enrich=0)
+        ap0._health_checked = True
+        self.assertEqual(ap0.enrich("u4.io", "unknown"), (None, None, []))
+        ap0.session.get.assert_not_called()
+        with self.assertRaises(ValueError):
+            ce.ApolloProvider("ak", tracker, max_org_enrich=-1)
+        # Spend refusal does NOT consume _org_enrich_calls.
+        empty_tr = ce.CreditTracker(dry_run=True, limits={"apollo": 0})
+        ap_empty = ce.ApolloProvider("ak", empty_tr, session=MagicMock(), max_org_enrich=1)
+        ap_empty._health_checked = True
+        ap_empty._call("organizations/enrich", {"domain": "nope.io"}, "org")
+        self.assertEqual(ap_empty._org_enrich_calls, 0)
+
+        # Re-linking after llm_jd does NOT duplicate jd_named_manager candidates.
+        relink_jobs = [
+            {"source_table": "jobs", "job_id": 1, "company_name": "RL", "company_website": "https://rl.io", "title": "Eng Lead", "published_at": "2026-12-20", "is_synced": True},
+            {"source_table": "jobs", "job_id": 2, "company_name": "RL", "company_website": "https://rl.io", "title": "Eng Manager", "published_at": "2026-12-20", "is_synced": True},
+        ]
+        relink_descs = {
+            ("jobs", 1): "Report to Jane Roe.",
+            ("jobs", 2): "Contact Jane Roe at jane.roe@rl.io.",
+        }
+        relink_ex = {
+            "rl.io": {
+                "domain": "rl.io", "employee_count": 100, "headcount_source": "jsonld",
+                "enriched_at": "2026-11-01T00:00:00+00:00",
+                "discovery": {"version": 3, "headcount_claims": {"jsonld": [100]}},
+            },
+        }
+        rl_llm = MagicMock(enabled=True)
+        rl_llm.budget.can_call.return_value = True
+        rl_llm.budget.calls_made = 1
+        rl_llm.status_counts = {}
+        with patch.object(ce, "check_mx_details", return_value=(True, "Google", [])), \
+             patch.object(ce, "extract_with_llm", return_value={"people": [], "excluded_people": [], "headcount_claims": [], "size_bands": [], "claims": [], "department_hint": "Engineering"}):
+            _, rl_jds, _ = ce._run_enrichment_core(
+                relink_jobs, relink_descs, relink_ex,
+                dry_run=True, skip_site_crawl=True, skip_wikidata=True,
+                skip_free_headcount=True, skip_web_discovery=True, llm_extractor=rl_llm, max_workers=1,
+                now=datetime(2026, 12, 31, 12, tzinfo=timezone.utc),
+            )
+        self.assertEqual(len(rl_jds[0]["outreach"].get("additional_contacts") or ()), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

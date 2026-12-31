@@ -23,6 +23,12 @@ from outreach_exports import (
     safe_http_url,
     spreadsheet_value,
 )
+from outreach_priority import (
+    PRIORITY_ZOHO_COLUMNS,
+    _PRIORITY_ZOHO_INT_FIELDS,
+    build_priority_queue,
+    format_priority_zoho_rows,
+)
 from scraper_utils import create_supabase_from_env, retry_call
 
 ZOHO_DC_HOSTS = {
@@ -62,6 +68,8 @@ _SUPABASE_SELECT_FIELDS = ",".join(
 
 DEFAULT_WORKSHEET_NAME = "Contacts"
 DEFAULT_JOBS_WORKSHEET_NAME = "Job Outreach"
+DEFAULT_PRIORITY_WORKSHEET_NAME = "Priority People"
+_PRIORITY_DATE_COLUMNS = {"Newest Job Date"}
 DEFAULT_DC = "in"
 MAX_BATCH_SIZE = 1000
 JOBS_BATCH_SIZE = 500
@@ -1103,6 +1111,20 @@ def _format_headcount_evidence(headcount_source, discovery):
     return prefix + ", ".join(shown) + tail + suffix
 
 
+def _overlay_review_email_status(row, best_email, review_email, email_statuses):
+    email_status = str(row.get("email_status") or row.get("primary_email_verified") or "unknown").strip().lower()
+    if not best_email and review_email and email_status in _OVERLAYABLE_EMAIL_STATUSES:
+        domain_key = str(row.get("domain") or "").strip().lower()
+        verdict = (
+            (email_statuses.get(domain_key) or {}).get(review_email.lower())
+            if isinstance(email_statuses, dict)
+            else None
+        )
+        if verdict in {"verified", "invalid"}:
+            return verdict
+    return email_status
+
+
 def _prepare_job_rows(raw_rows, synced_at_iso, discoveries=None, email_statuses=None):
     """Dedupe by listing and contact position, classify queues via outreach_exports, and sort."""
     by_key = {}
@@ -1123,16 +1145,7 @@ def _prepare_job_rows(raw_rows, synced_at_iso, discoveries=None, email_statuses=
         emp_parsed = _sanitize_cell(emp_raw, is_int=True, neutralize_formula=False)
         best_email = str(row.get("best_email") or row.get("primary_email") or "").strip()
         review_email = str(row.get("review_email") or "").strip()
-        email_status = str(row.get("email_status") or row.get("primary_email_verified") or "unknown").strip().lower()
-        if not best_email and review_email and email_status in _OVERLAYABLE_EMAIL_STATUSES:
-            domain_key = str(row.get("domain") or "").strip().lower()
-            verdict = (
-                (email_statuses.get(domain_key) or {}).get(review_email.lower())
-                if isinstance(email_statuses, dict)
-                else None
-            )
-            if verdict in {"verified", "invalid"}:
-                email_status = verdict
+        email_status = _overlay_review_email_status(row, best_email, review_email, email_statuses)
         work_rows.append({
             **row,
             "employee_count": emp_parsed if isinstance(emp_parsed, int) else emp_raw,
@@ -1291,14 +1304,20 @@ def _norm_compare(value, is_int=False, is_date=False):
     return text
 
 
-def _job_row_changed(mapped_row, existing_rec):
-    for label, key in JOB_SHEET_COLUMNS:
-        if label in _JOB_VOLATILE_COLUMNS:
+def _row_changed(mapped_row, existing_rec, columns, int_fields, date_columns, volatile_columns=()):
+    for label, key in columns:
+        if label in volatile_columns:
             continue
-        is_int = key in _JOB_INT_FIELDS
-        is_date = label in _JOB_DATE_COLUMNS
+        is_int = key in int_fields
+        is_date = label in date_columns
         left = _norm_compare(mapped_row.get(label), is_int=is_int, is_date=is_date)
         right = _norm_compare(existing_rec.get(label), is_int=is_int, is_date=is_date)
+        if key == "priority_score":
+            try:
+                if round(float(left or 0), 2) == round(float(right or 0), 2):
+                    continue
+            except (TypeError, ValueError):
+                pass
         if isinstance(left, set) and isinstance(right, set):
             if left & right:
                 continue
@@ -1306,6 +1325,12 @@ def _job_row_changed(mapped_row, existing_rec):
         if left != right:
             return True
     return False
+
+
+def _job_row_changed(mapped_row, existing_rec):
+    return _row_changed(
+        mapped_row, existing_rec, JOB_SHEET_COLUMNS, _JOB_INT_FIELDS, _JOB_DATE_COLUMNS, _JOB_VOLATILE_COLUMNS
+    )
 
 
 def load_contacts_from_csv(path):
@@ -1393,12 +1418,144 @@ def _contacts_worksheet_name(cfg):
     return (cfg.get("ZOHO_WORKSHEET_NAME") or DEFAULT_WORKSHEET_NAME).strip()
 
 
-def _validate_tab_separation(jobs_tab, contacts_tab):
+def _priority_worksheet_name(cfg):
+    return (cfg.get("ZOHO_PRIORITY_WORKSHEET_NAME") or DEFAULT_PRIORITY_WORKSHEET_NAME).strip()
+
+
+def _validate_tab_separation(jobs_tab, contacts_tab, priority_tab=None):
     if jobs_tab.casefold() == contacts_tab.casefold():
         raise ValueError(
             f"ZOHO_JOBS_WORKSHEET_NAME ({jobs_tab!r}) must differ from "
             f"ZOHO_WORKSHEET_NAME ({contacts_tab!r}) to keep the Contacts tab intact"
         )
+    if priority_tab is not None:
+        p_low = priority_tab.casefold()
+        if p_low == jobs_tab.casefold() or p_low == contacts_tab.casefold():
+            raise ValueError(
+                f"ZOHO_PRIORITY_WORKSHEET_NAME ({priority_tab!r}) must differ from "
+                f"ZOHO_JOBS_WORKSHEET_NAME ({jobs_tab!r}) and ZOHO_WORKSHEET_NAME ({contacts_tab!r})"
+            )
+
+
+def _prepare_priority_rows(raw_rows, email_statuses=None):
+    overlaid = []
+    for raw in raw_rows or []:
+        if not isinstance(raw, dict):
+            continue
+        row = dict(raw)
+        best_email = str(row.get("best_email") or row.get("primary_email") or "").strip()
+        review_email = str(row.get("review_email") or "").strip()
+        email_status = _overlay_review_email_status(row, best_email, review_email, email_statuses)
+        row["email_status"] = email_status
+        row["primary_email_verified"] = email_status
+        if (
+            not best_email
+            and review_email
+            and email_status == "verified"
+            and str(row.get("confidence") or "").strip().lower() in {"", "none"}
+        ):
+            row["confidence"] = "low"
+        overlaid.append(row)
+    priority_rows = build_priority_queue(overlaid, include_excluded=False)
+    formatted = format_priority_zoho_rows(priority_rows, include_excluded=False)
+    out = []
+    for row in formatted:
+        key_norm = _norm_compare(row.get("Priority Key")).lower()
+        if key_norm:
+            out.append((key_norm, row))
+    return out
+
+
+def _sync_priority_tab(client, sheets, priority_tab, priority_mapped, batch_size, allow_stale=True):
+    """Fail-soft upsert of deduplicated Priority People tab, preserving human columns."""
+    orig_tab = client.worksheet_name
+    client.worksheet_name = priority_tab
+    try:
+        headers = [label for label, _ in PRIORITY_ZOHO_COLUMNS]
+        existing_tab = _find_worksheet(sheets, priority_tab)
+        if existing_tab is None:
+            create_res = client.create_worksheet(priority_tab)
+            if isinstance(create_res, dict) and create_res.get("already_exists"):
+                matched_name = create_res.get("worksheet_name")
+                if matched_name and matched_name != priority_tab:
+                    client.worksheet_name = matched_name
+                hdr = verify_headers(client, columns=PRIORITY_ZOHO_COLUMNS)
+                if hdr["blank"]:
+                    client.set_headers(headers)
+                    existing_records = {}
+                else:
+                    existing_records = client.fetch_existing_records("Priority Key")
+            else:
+                client.set_headers(headers)
+                existing_records = {}
+        else:
+            if existing_tab != priority_tab:
+                client.worksheet_name = existing_tab
+            hdr = verify_headers(client, columns=PRIORITY_ZOHO_COLUMNS)
+            if hdr["blank"]:
+                client.set_headers(headers)
+                existing_records = {}
+            else:
+                existing_records = client.fetch_existing_records("Priority Key")
+
+        # Normalize existing keys in case a key was formula-neutralized with leading apostrophe.
+        norm_existing = {
+            _norm_compare(rec.get("Priority Key") or k).lower(): rec
+            for k, rec in existing_records.items()
+        }
+        to_add = []
+        to_update = []
+        unchanged = 0
+        seen_live = set()
+        for key_low, mapped in priority_mapped:
+            seen_live.add(key_low)
+            existing_rec = norm_existing.get(key_low)
+            if existing_rec is None:
+                to_add.append(mapped)
+            elif _row_changed(
+                mapped, existing_rec, PRIORITY_ZOHO_COLUMNS, _PRIORITY_ZOHO_INT_FIELDS, _PRIORITY_DATE_COLUMNS
+            ):
+                payload = dict(mapped)
+                payload["row_index"] = existing_rec["row_index"]
+                to_update.append(payload)
+            else:
+                unchanged += 1
+
+        if allow_stale and priority_mapped:
+            for key_low, existing_rec in norm_existing.items():
+                if key_low in seen_live:
+                    continue
+                prev_reason = str(existing_rec.get("Reason") or "").strip()
+                prev_jobs = _norm_compare(existing_rec.get("Open Jobs"), is_int=True)
+                if prev_jobs == "0" and prev_reason.startswith("Stale"):
+                    continue
+                raw_key = str(existing_rec.get("Priority Key") or key_low).strip()
+                to_update.append({
+                    "Priority Key": spreadsheet_value(raw_key),
+                    "Rank": "",
+                    "Score": 0.0,
+                    "Reason": "Stale — no longer in live queue",
+                    "Open Jobs": 0,
+                    "row_index": existing_rec["row_index"],
+                })
+
+        synced = 0
+        for payloads, send_fn in (
+            (to_add, client.add_records),
+            (to_update, client.update_records),
+        ):
+            for chunk in _chunked(payloads, batch_size):
+                send_fn(chunk)
+                synced += len(chunk)
+
+        return {
+            "priority_rows_added": len(to_add),
+            "priority_rows_updated": len(to_update),
+            "priority_rows_unchanged": unchanged,
+            "priority_rows_synced": synced,
+        }
+    finally:
+        client.worksheet_name = orig_tab
 
 
 def verify_zoho_setup(client=None, env=None, sleep_fn=time.sleep, target="companies"):
@@ -1480,18 +1637,26 @@ def sync_jobs_to_zoho(
     batch_size=JOBS_BATCH_SIZE,
     env=None,
     sleep_fn=time.sleep,
+    include_priority=False,
+    priority_worksheet_name=None,
 ):
     """Sync live per-job outreach rows from v_job_outreach_contacts to a dedicated Zoho tab.
 
     Leaves the company Contacts tab untouched and marks removed/expired jobs as Live=No
     instead of deleting rows, preserving any human columns to the right of column AA.
+    When include_priority=True, also upserts a deduplicated Priority People companion tab
+    fail-soft (errors are recorded in priority_error without impacting Job Outreach).
     """
     cfg = os.environ if env is None else env
     effective_batch_size = min(max(1, int(batch_size or JOBS_BATCH_SIZE)), MAX_BATCH_SIZE)
     dc, _ = resolve_zoho_hosts(cfg.get("ZOHO_DC") or DEFAULT_DC)
     worksheet_name = _jobs_worksheet_name(cfg)
     contacts_tab = _contacts_worksheet_name(cfg)
-    _validate_tab_separation(worksheet_name, contacts_tab)
+    priority_tab = (
+        (priority_worksheet_name or _priority_worksheet_name(cfg)).strip()
+        if include_priority else None
+    )
+    _validate_tab_separation(worksheet_name, contacts_tab, priority_tab=priority_tab)
 
     missing = [] if client is not None else _missing_zoho_env(cfg)
     if missing and not (dry_run and csv_in):
@@ -1563,6 +1728,17 @@ def sync_jobs_to_zoho(
         "token_refreshes": 0,
         "errors": [],
     }
+
+    priority_mapped = _prepare_priority_rows(raw_rows, email_statuses=email_statuses) if include_priority else []
+    if include_priority:
+        base_summary.update({
+            "priority_worksheet_name": priority_tab,
+            "priority_rows_pending": len(priority_mapped),
+            "priority_rows_added": 0,
+            "priority_rows_updated": 0,
+            "priority_rows_unchanged": 0,
+            "priority_rows_synced": 0,
+        })
 
     if dry_run:
         base_summary["rows_to_add"] = len(live_mapped)
@@ -1691,6 +1867,20 @@ def sync_jobs_to_zoho(
         "token_refreshes": getattr(client, "token_refreshes", 0),
         "errors": errors,
     })
+    if include_priority:
+        try:
+            prio_stats = _sync_priority_tab(
+                client,
+                sheets,
+                priority_tab,
+                priority_mapped,
+                effective_batch_size,
+                allow_stale=(not limit and not csv_in),
+            )
+            base_summary.update(prio_stats)
+            base_summary["token_refreshes"] = getattr(client, "token_refreshes", 0)
+        except Exception as exc:
+            base_summary["priority_error"] = type(exc).__name__
     return base_summary
 
 
@@ -1890,6 +2080,11 @@ def parse_args(argv=None):
     p.add_argument("--summary-out", default="", help="Optional path to write summary JSON")
     p.add_argument("--limit", type=int, default=0, help="Max rows to sync (0 = no cap)")
     p.add_argument(
+        "--include-priority",
+        action="store_true",
+        help="Also upsert deduplicated Priority People companion tab when --mode jobs",
+    )
+    p.add_argument(
         "--batch-size",
         type=int,
         default=0,
@@ -1921,6 +2116,7 @@ def main(argv=None):
                 csv_in=args.csv_in or None,
                 limit=args.limit,
                 batch_size=args.batch_size or JOBS_BATCH_SIZE,
+                include_priority=args.include_priority,
             )
         else:
             summary = sync_to_zoho(

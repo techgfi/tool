@@ -812,6 +812,25 @@ class WindowingCacheBudgetTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(extract_with_llm("Jane Doe CEO jane@acme.com")["status"], "disabled")
 
+    def test_cooldown_skip_counts_rate_limited_once_per_extract(self):
+        import time
+
+        c1 = _make_client(_mock_reply("{}"))
+        c2 = _make_client(_mock_reply("{}"))
+        ext = GroqExtractor(
+            clients=[c1, c2],
+            models=("openai/gpt-oss-20b", "qwen/qwen3.8-27b"),
+            budget=LLMBudget(max_calls=5),
+        )
+        future = time.monotonic() + 60
+        for c in (c1, c2):
+            for m in ext.models:
+                ext.cooldown[(id(c), m)] = future
+        res = ext.extract("Hiring manager Jane Doe jane@acme.io", kind="jd", domain="acme.io")
+        self.assertEqual(res["status"], "rate_limited")
+        self.assertEqual(sum(v for k, v in ext.status_counts.items() if k.endswith(":rate_limited")), 1)
+        self.assertEqual(ext.status_counts["jd:none:rate_limited"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

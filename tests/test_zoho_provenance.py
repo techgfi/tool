@@ -1,6 +1,9 @@
 """Unit tests for Zoho Sheet headcount provenance formatting and discovery loading."""
 
 import io
+import json
+import os
+import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -572,11 +575,18 @@ class ZohoProvenanceTests(unittest.TestCase):
         wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
         # PyYAML 1.1 loads top-level 'on:' as boolean True.
         on_section = wf.get("on") or wf.get(True)
-        self.assertIs(on_section["workflow_dispatch"]["inputs"]["skip_paid"]["default"], False)
-        summary_step = next(s for s in wf["jobs"]["enrich"]["steps"] if s.get("name") == "Write job summary")
+        inputs = on_section["workflow_dispatch"]["inputs"]
+        self.assertIs(inputs["skip_paid"]["default"], False)
+        self.assertEqual(inputs["llm_max_calls"]["default"], "50")
+        steps = wf["jobs"]["enrich"]["steps"]
+        run_step = next(s for s in steps if s.get("name") == "Run contact enrichment")
+        self.assertEqual(run_step["env"]["APOLLO_MAX_ORG_ENRICH"], "10")
+        self.assertIn("--llm-max-calls", run_step["run"])
+        self.assertIn("LLM_MAX_CALLS", run_step["run"])
+        summary_step = next(s for s in steps if s.get("name") == "Write job summary")
         run_script = summary_step["run"]
         py_src = run_script.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-        compile(py_src, "contact-enrichment-summary.py", "exec")
+        code = compile(py_src, "contact-enrichment-summary.py", "exec")
         for key in (
             "Hunter email-verifier checks (cached)",
             "credits_by_endpoint",
@@ -589,8 +599,296 @@ class ZohoProvenanceTests(unittest.TestCase):
             "conflict_rows",
             "email_verified",
             "size_buckets",
+            "jd_email_funnel",
+            "headcount_miss_reasons",
+            "free_headcount_statuses",
+            "web_discovery_statuses",
+            "llm_status",
         ):
             self.assertIn(key, py_src)
+
+        def _render(summary_payload):
+            with tempfile.TemporaryDirectory() as td:
+                art = Path(td) / "artifacts"
+                art.mkdir()
+                (art / "summary.json").write_text(json.dumps(summary_payload), encoding="utf-8")
+                out = Path(td) / "step_summary.md"
+                old_cwd = os.getcwd()
+                with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(out)}):
+                    try:
+                        os.chdir(td)
+                        exec(code, {})
+                    finally:
+                        os.chdir(old_cwd)
+                return out.read_text(encoding="utf-8")
+
+        full_md = _render({
+            "dry_run": False,
+            "companies_processed": 92,
+            "jd_email_funnel": {"recruiter_or_hr": 120, "missing_headcount": 40, "matched": 26},
+            "headcount_miss_reasons": {"no_registry_match": 21, "ambiguous_band": 10},
+            "free_headcount_statuses": {f"src_{i}:not_found": i + 1 for i in range(15)},
+            "web_discovery_statuses": {f"web_{i}:blocked": i + 1 for i in range(14)},
+            "llm_status": {"site:openai/gpt-oss-20b:ok": 12, "jd:openai/gpt-oss-20b:empty": 8},
+        })
+        for token in (
+            "| JD email funnel | matched: 26, missing_headcount: 40, recruiter_or_hr: 120 |",
+            "| Headcount miss reasons | ambiguous_band: 10, no_registry_match: 21 |",
+            "| LLM status | jd:openai/gpt-oss-20b:empty: 8, site:openai/gpt-oss-20b:ok: 12 |",
+            "src_14:not_found: 15",
+            "(+3 more)",
+            "web_13:blocked: 14",
+            "(+2 more)",
+        ):
+            self.assertIn(token, full_md)
+        self.assertNotIn("src_0:not_found", full_md)
+        self.assertNotIn("web_0:blocked", full_md)
+        self.assertNotIn("@", full_md)
+
+        minimal_md = _render({"dry_run": True, "companies_processed": 0})
+        for absent in ("JD email funnel", "Headcount miss reasons", "Free headcount statuses", "Web discovery statuses", "LLM status"):
+            self.assertNotIn(absent, minimal_md)
+
+    def test_priority_people_dedupe_overlay_safety_and_stale_handling(self):
+        self.assertEqual(len(zs.PRIORITY_ZOHO_COLUMNS), 27)
+        self.assertTrue(zs.parse_args(["--mode", "jobs", "--include-priority"]).include_priority)
+        env = {
+            "ZOHO_CLIENT_ID": "id",
+            "ZOHO_CLIENT_SECRET": "sec",
+            "ZOHO_REFRESH_TOKEN": "tok",
+            "ZOHO_WORKBOOK_ID": "wb",
+        }
+        # Worksheet-name collision guard (against Job Outreach and Contacts, case-insensitive).
+        with self.assertRaises(ValueError):
+            zs.sync_jobs_to_zoho(
+                db=_FakeDB({"v_job_outreach_contacts": [], "company_contacts": []}),
+                dry_run=True,
+                env={**env, "ZOHO_PRIORITY_WORKSHEET_NAME": "job outreach"},
+                include_priority=True,
+            )
+        with self.assertRaises(ValueError):
+            zs.sync_jobs_to_zoho(
+                db=_FakeDB({"v_job_outreach_contacts": [], "company_contacts": []}),
+                dry_run=True,
+                env={**env, "ZOHO_PRIORITY_WORKSHEET_NAME": "CONTACTS"},
+                include_priority=True,
+            )
+
+        query_counts = {"v_job_outreach_contacts": 0, "company_contacts": 0}
+
+        class _CountingDB(_FakeDB):
+            def table(self, name):
+                query_counts[name] = query_counts.get(name, 0) + 1
+                return super().table(name)
+
+        db = _CountingDB({
+            "v_job_outreach_contacts": [
+                _raw_job(
+                    job_id=1, employee_count=200, headcount_source="apollo",
+                    company_name="=cmd|' /C calc'!A0",
+                    match_status="department_lead", email_status="unknown",
+                    review_email="vp@acme.com", review_name="Jane VP", review_title="VP Engineering",
+                    job_url="javascript:alert(1)",
+                    published_at="2026-12-30",
+                ),
+                _raw_job(
+                    job_id=2, employee_count=200, headcount_source="apollo",
+                    company_name="=cmd|' /C calc'!A0",
+                    match_status="department_lead", email_status="unknown",
+                    review_email="vp@acme.com", review_name="Jane VP", review_title="VP Engineering",
+                    job_url="https://acme.com/jobs/2",
+                    published_at="2026-12-28",
+                ),
+                _raw_job(
+                    job_id=3, employee_count=200, headcount_source="apollo",
+                    match_status="department_lead", email_status="unknown",
+                    review_email="bad@acme.com", review_name="Bad Lead", review_title="Head of Sales",
+                ),
+                _raw_job(
+                    job_id=4, employee_count=200, headcount_source="apollo",
+                    match_status="matched", email_status="verified",
+                    best_email="restr@acme.com", best_contact_name="No Thanks", best_contact_title="Head of Product",
+                    outreach_restricted=True,
+                ),
+            ],
+            "company_contacts": [
+                {
+                    "domain": "acme.com",
+                    "discovery": {"checks": {"vp@acme.com": "verified", "bad@acme.com": "invalid"}},
+                    "primary_email": "vp@acme.com",
+                    "primary_email_verified": "verified",
+                    "alt_contacts": [],
+                }
+            ],
+        })
+
+        existing_priority = {
+            "gone@acme.com": {
+                "Priority Key": "gone@acme.com",
+                "Open Jobs": "3",
+                "Reason": "Active",
+                "Human Notes": "Keep me!",
+                "row_index": 2,
+            },
+            "already@acme.com": {
+                "Priority Key": "already@acme.com",
+                "Open Jobs": "0",
+                "Reason": "Stale — no longer in live queue",
+                "Human Notes": "Still kept",
+                "row_index": 3,
+            },
+        }
+        ops = {"added": {}, "updated": {}, "created": [], "headers": {}}
+
+        class _MultiTabClient:
+            def __init__(self):
+                self.worksheet_name = "Job Outreach"
+                self.token_refreshes = 0
+
+            def list_worksheets(self):
+                return ["Job Outreach", "Priority People"]
+
+            def fetch_headers(self, end_column=None):
+                cols = zs.PRIORITY_ZOHO_COLUMNS if self.worksheet_name == "Priority People" else zs.JOB_SHEET_COLUMNS
+                return [label for label, _ in cols]
+
+            def create_worksheet(self, name):
+                ops["created"].append(name)
+
+            def set_headers(self, hdrs):
+                ops["headers"][self.worksheet_name] = hdrs
+
+            def fetch_existing_records(self, key_column="Job Key"):
+                return dict(existing_priority) if self.worksheet_name == "Priority People" else {}
+
+            def add_records(self, rows):
+                ops["added"].setdefault(self.worksheet_name, []).extend(rows)
+
+            def update_records(self, rows):
+                ops["updated"].setdefault(self.worksheet_name, []).extend(rows)
+
+        client = _MultiTabClient()
+        summary = zs.sync_jobs_to_zoho(db=db, client=client, env=env, include_priority=True)
+
+        # Zero extra Supabase queries (1 each for view + company_contacts).
+        self.assertEqual(query_counts, {"v_job_outreach_contacts": 1, "company_contacts": 1})
+        self.assertEqual(client.worksheet_name, "Job Outreach")
+        self.assertEqual(summary["priority_worksheet_name"], "Priority People")
+        self.assertEqual(summary["priority_rows_added"], 1)
+        self.assertEqual(summary["priority_rows_updated"], 1)
+        self.assertEqual(summary["priority_rows_unchanged"], 0)
+        self.assertEqual(summary["priority_rows_synced"], 2)
+        self.assertNotIn("priority_error", summary)
+
+        # Deduped to 1 actionable row (invalid & restricted excluded), overlaid verified, formula/URL safe.
+        prio_added = ops["added"]["Priority People"]
+        self.assertEqual(len(prio_added), 1)
+        row = prio_added[0]
+        self.assertEqual(row["Email"], "vp@acme.com")
+        self.assertEqual(row["Open Jobs"], 2)
+        self.assertEqual(row["Email Status"], "verified")
+        self.assertTrue(row["Company"].startswith("'="))
+        self.assertEqual(row["Sample Job URL"], "https://acme.com/jobs/2")
+
+        # Stale row updated via partial payload preserving Human Notes; already-stale row skipped.
+        prio_updated = ops["updated"]["Priority People"]
+        self.assertEqual(len(prio_updated), 1)
+        stale = prio_updated[0]
+        self.assertEqual(stale["Priority Key"], "gone@acme.com")
+        self.assertEqual(stale["Open Jobs"], 0)
+        self.assertEqual(stale["row_index"], 2)
+        self.assertNotIn("Human Notes", stale)
+
+        # Score float tolerance: "420" vs 420.0 counts as unchanged on re-sync.
+        self.assertFalse(
+            zs._row_changed(
+                {**row, "Score": 420.0},
+                {**row, "Score": "420"},
+                zs.PRIORITY_ZOHO_COLUMNS,
+                zs._PRIORITY_ZOHO_INT_FIELDS,
+                zs._PRIORITY_DATE_COLUMNS,
+            )
+        )
+
+    def test_priority_people_fail_soft_and_workflow_summary(self):
+        env = {
+            "ZOHO_CLIENT_ID": "id",
+            "ZOHO_CLIENT_SECRET": "sec",
+            "ZOHO_REFRESH_TOKEN": "tok",
+            "ZOHO_WORKBOOK_ID": "wb",
+        }
+        db = _FakeDB({
+            "v_job_outreach_contacts": [
+                _raw_job(
+                    job_id=1, employee_count=200, headcount_source="apollo",
+                    match_status="matched", email_status="verified",
+                    best_email="hm@acme.com", best_contact_name="Pat HM", best_contact_title="Head of Eng",
+                )
+            ],
+            "company_contacts": [],
+        })
+        jobs_added = []
+
+        class _FailPriorityClient:
+            def __init__(self):
+                self.worksheet_name = "Job Outreach"
+                self.token_refreshes = 0
+
+            def list_worksheets(self):
+                return ["Job Outreach"]
+
+            def fetch_headers(self, end_column=None):
+                return [label for label, _ in zs.JOB_SHEET_COLUMNS]
+
+            def fetch_existing_records(self, key_column="Job Key"):
+                return {}
+
+            def add_records(self, rows):
+                jobs_added.extend(rows)
+
+            def update_records(self, rows):
+                pass
+
+            def create_worksheet(self, name):
+                raise RuntimeError("boom secret@acme.com")
+
+        client = _FailPriorityClient()
+        summary = zs.sync_jobs_to_zoho(db=db, client=client, env=env, include_priority=True)
+        self.assertEqual(client.worksheet_name, "Job Outreach")
+        self.assertEqual(summary["rows_synced"], 1)
+        self.assertEqual(summary["errors"], [])
+        self.assertEqual(summary["priority_error"], "RuntimeError")
+        self.assertNotIn("secret@acme.com", json.dumps(summary))
+
+        # Verify workflow passes --include-priority, sets ZOHO_PRIORITY_WORKSHEET_NAME, and renders summary.
+        wf_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "contact-enrichment.yml"
+        wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        steps = wf["jobs"]["enrich"]["steps"]
+        zoho_step = next(s for s in steps if s.get("name") == "Sync job outreach to Zoho Sheet")
+        self.assertIn("ZOHO_PRIORITY_WORKSHEET_NAME", zoho_step["env"])
+        self.assertEqual(zoho_step["run"].count("--include-priority"), 2)
+
+        summary_step = next(s for s in steps if s.get("name") == "Write job summary")
+        py_src = summary_step["run"].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        code = compile(py_src, "contact-enrichment-summary.py", "exec")
+        with tempfile.TemporaryDirectory() as td:
+            art = Path(td) / "artifacts"
+            art.mkdir()
+            (art / "summary.json").write_text(json.dumps({"dry_run": False}), encoding="utf-8")
+            (art / "zoho_summary.json").write_text(json.dumps(summary), encoding="utf-8")
+            out = Path(td) / "step_summary.md"
+            old_cwd = os.getcwd()
+            with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(out)}):
+                try:
+                    os.chdir(td)
+                    exec(code, {})
+                finally:
+                    os.chdir(old_cwd)
+            md = out.read_text(encoding="utf-8")
+        self.assertIn("| Priority tab | Priority People |", md)
+        self.assertIn("| Priority add / update / unchanged / synced | 0 / 0 / 0 / 0 |", md)
+        self.assertIn("| Priority tab error | RuntimeError |", md)
+        self.assertNotIn("@", md)
 
 
 if __name__ == "__main__":

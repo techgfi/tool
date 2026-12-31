@@ -86,6 +86,11 @@ DEFAULT_REFRESH_DAYS = 90
 DEFAULT_MAX_WORKERS = 6
 DEFAULT_CRAWL_DEADLINE_SEC = 60.0
 DEFAULT_RUN_BUDGET_SEC = 16 * 60
+DEFAULT_APOLLO_MAX_ORG_ENRICH = 10
+_STRICT_LLM_JD_RE = re.compile(
+    r"@|\b(?:report(?:s|ing)?\s+to|hiring\s+manager|founder|co[\s\-]?founder|rekryterande|rekrytoiva)\b",
+    re.I,
+)
 WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
 MAX_PAGE_BYTES = 1536 * 1024
 MAX_ROBOTS_BYTES = 128 * 1024
@@ -2702,7 +2707,7 @@ class ApolloProvider:
     name = "apollo"
     BASE = "https://api.apollo.io/api/v1"
 
-    def __init__(self, api_key, tracker, session=None):
+    def __init__(self, api_key, tracker, session=None, max_org_enrich=None):
         self.api_key = (api_key or "").strip()
         self.tracker = tracker
         self.session = session or requests.Session()
@@ -2712,6 +2717,15 @@ class ApolloProvider:
         self.last_call_attempted = False
         self.last_call_depts = []
         self.last_call_managers = []
+        raw_cap = (
+            os.getenv("APOLLO_MAX_ORG_ENRICH", str(DEFAULT_APOLLO_MAX_ORG_ENRICH))
+            if max_org_enrich is None else max_org_enrich
+        )
+        cap = int(raw_cap if raw_cap not in ("", None) else DEFAULT_APOLLO_MAX_ORG_ENRICH)
+        if cap < 0:
+            raise ValueError("max_org_enrich must be >= 0")
+        self.max_org_enrich = cap
+        self._org_enrich_calls = 0
 
     def _headers(self):
         return {"X-Api-Key": self.api_key, "Content-Type": "application/json"}
@@ -2751,6 +2765,8 @@ class ApolloProvider:
         if self.disabled or (paid and not self.tracker.spend(self.name, endpoint=endpoint)):
             return {}
         get = endpoint == "organizations/enrich"
+        if get:
+            self._org_enrich_calls += 1
         try:
             response = _request_with_retry(
                 "get" if get else "post", f"{self.BASE}/{endpoint}",
@@ -2821,10 +2837,13 @@ class ApolloProvider:
             return None, None, []
         employee_count = company_li = None
         if lookup_company or (lookup_company is None and target_role == "unknown"):
-            org = self._call("organizations/enrich", {"domain": domain}, "org").get("organization") or {}
-            if not org.get("primary_domain") or _host_without_www(org["primary_domain"]) == domain:
-                employee_count = _parse_int_count(org.get("estimated_num_employees"))
-                company_li = org.get("linkedin_url")
+            if self._org_enrich_calls < self.max_org_enrich:
+                org = self._call("organizations/enrich", {"domain": domain}, "org").get("organization") or {}
+                if not org.get("primary_domain") or _host_without_www(org["primary_domain"]) == domain:
+                    employee_count = _parse_int_count(org.get("estimated_num_employees"))
+                    company_li = org.get("linkedin_url")
+            else:
+                self.tracker.record_status(self.name, "org_enrich_capped")
         if employee_count and bounds and not bounds["employee_min"] <= employee_count <= bounds["employee_max"]:
             return employee_count, company_li, []
         role = classify_size(employee_count)[1] if employee_count else target_role
@@ -3764,6 +3783,7 @@ def _enrich_prepare(
     refresh_days=DEFAULT_REFRESH_DAYS,
     now=None,
     llm_extractor=None,
+    precomputed_llm_site=None,
 ):
     """Prepare free signals, headcount routing, candidates, and subdomain MX cache."""
     errors = list(precomputed_errors or [])
@@ -3942,8 +3962,8 @@ def _enrich_prepare(
     weak_reported_bands = set(map(tuple, info.get("llm_size_bands") or ()))
     reported_bands = sorted(auth_reported_bands | weak_reported_bands)
 
-    llm_site_info = None
-    if llm_extractor is not None and getattr(llm_extractor, "enabled", False):
+    llm_site_info = precomputed_llm_site if isinstance(precomputed_llm_site, dict) else None
+    if llm_site_info is None and llm_extractor is not None and getattr(llm_extractor, "enabled", False):
         site_sample = site_info.get("site_text_sample") or ""
         has_prelim_email = _has_free_target_email(
             domain, info, site_info, wikidata_info,
@@ -3965,38 +3985,38 @@ def _enrich_prepare(
                 )
             except Exception as exc:
                 errors.append(f"llm_site:{type(exc).__name__}")
-            if isinstance(llm_site_info, dict):
-                for excl in llm_site_info.get("excluded_people") or ():
-                    if isinstance(excl, dict) and (em := _clean_email(excl.get("email"))):
+    if isinstance(llm_site_info, dict):
+        for excl in llm_site_info.get("excluded_people") or ():
+            if isinstance(excl, dict) and (em := _clean_email(excl.get("email"))):
+                blocked.add(em)
+        llm_counts = sorted({
+            n for v in (llm_site_info.get("headcount_claims") or ()) if (n := _parse_int_count(v))
+        })
+        if llm_counts:
+            claims["llm_site"] = llm_counts
+            distinct.update(llm_counts)
+        for ev in llm_site_info.get("claims") or ():
+            if isinstance(ev, dict) and ev.get("status") == "ok":
+                _record_headcount_evidence(
+                    headcount_evidence, ev.get("source") or "llm_site",
+                    count=ev.get("count"), lo=ev.get("min"), hi=ev.get("max"),
+                    url=ev.get("source_url") or ev.get("url"), raw_text=ev.get("raw_text"),
+                )
+        for b in llm_site_info.get("size_bands") or ():
+            if isinstance(b, (list, tuple)) and len(b) == 2:
+                lo, hi = _parse_int_count(b[0]), _parse_int_count(b[1])
+                if lo and hi and lo <= hi:
+                    weak_reported_bands.add((lo, hi))
+        reported_bands = sorted(auth_reported_bands | weak_reported_bands)
+        for person in llm_site_info.get("people") or ():
+            if isinstance(person, dict):
+                if role_category(person.get("title")) in {"hr", "recruiter"}:
+                    if em := _clean_email(person.get("email")):
                         blocked.add(em)
-                llm_counts = sorted({
-                    n for v in (llm_site_info.get("headcount_claims") or ()) if (n := _parse_int_count(v))
-                })
-                if llm_counts:
-                    claims["llm_site"] = llm_counts
-                    distinct.update(llm_counts)
-                for ev in llm_site_info.get("claims") or ():
-                    if isinstance(ev, dict) and ev.get("status") == "ok":
-                        _record_headcount_evidence(
-                            headcount_evidence, ev.get("source") or "llm_site",
-                            count=ev.get("count"), lo=ev.get("min"), hi=ev.get("max"),
-                            url=ev.get("source_url") or ev.get("url"), raw_text=ev.get("raw_text"),
-                        )
-                for b in llm_site_info.get("size_bands") or ():
-                    if isinstance(b, (list, tuple)) and len(b) == 2:
-                        lo, hi = _parse_int_count(b[0]), _parse_int_count(b[1])
-                        if lo and hi and lo <= hi:
-                            weak_reported_bands.add((lo, hi))
-                reported_bands = sorted(auth_reported_bands | weak_reported_bands)
-                for person in llm_site_info.get("people") or ():
-                    if isinstance(person, dict):
-                        if role_category(person.get("title")) in {"hr", "recruiter"}:
-                            if em := _clean_email(person.get("email")):
-                                blocked.add(em)
-                            continue
-                        candidates.append(person)
-                        if person.get("email") and person.get("source_url"):
-                            merged_email_sources.setdefault(person["email"], person["source_url"])
+                    continue
+                candidates.append(person)
+                if person.get("email") and person.get("source_url"):
+                    merged_email_sources.setdefault(person["email"], person["source_url"])
 
     prior_source = old.get("headcount_source")
     prior = _parse_int_count(old.get("employee_count"))
@@ -4502,6 +4522,7 @@ def enrich_company(
     refresh_days=DEFAULT_REFRESH_DAYS,
     now=None,
     llm_extractor=None,
+    precomputed_llm_site=None,
 ):
     """Run free checks + JD consensus + Wikidata + credit-gated API waterfall."""
     ctx = _enrich_prepare(
@@ -4510,6 +4531,7 @@ def enrich_company(
         precomputed_site=precomputed_site, precomputed_wikidata=precomputed_wikidata,
         jd_candidates=jd_candidates, precomputed_errors=precomputed_errors,
         refresh_days=refresh_days, now=now, llm_extractor=llm_extractor,
+        precomputed_llm_site=precomputed_llm_site,
     )
     _enrich_verify(ctx, hunter)
     return _enrich_finalize(ctx, apollo, hunter, snov)
@@ -4717,69 +4739,16 @@ def _run_enrichment_core(
             llm_extractor = None
     active_llm = llm_extractor if (not skip_llm and llm_extractor is not None and getattr(llm_extractor, "enabled", False)) else None
 
-    # Step 1: JD-first free extraction for all live jobs.
+    # Step 1: JD-first free extraction for all live jobs. Defer LLM calls until
+    # after Step 2 so llm_site on missing-headcount domains is never starved.
     jd_rows = []
+    ambiguous_jd_items = []
+    contactless_jd_items = []
     for j in jobs:
         raw = descs_map.get((j.get("source_table"), j.get("job_id")), "")
         dom = company_domain(j.get("company_website")) or None
         extracted = extract_jd_contacts(raw, comp_domain=dom or "")
         raw_text = _html_to_text_and_links(raw)[0]
-        if active_llm is not None and dom and raw_text and (not extracted or not extracted.get("contact_email")):
-            if re.search(r"@|\b(?:report(?:s|ing)?\s+to|hiring\s+manager|founder|co[\s\-]?founder|contact|reach\s+out|employees?|team\s+of|rekryterande|rekrytoiva)\b", raw_text, re.I):
-                try:
-                    llm_jd = extract_with_llm(
-                        raw,
-                        kind="jd",
-                        domain=dom,
-                        company_name=j.get("company_name") or "",
-                        job_title=j.get("title") or "",
-                        source_url=j.get("job_url"),
-                        client=active_llm,
-                    )
-                except Exception:
-                    llm_jd = None
-                if isinstance(llm_jd, dict):
-                    if not j.get("department") and llm_jd.get("department_hint"):
-                        j["department"] = llm_jd["department_hint"]
-                    if llm_jd.get("headcount_claims"):
-                        groups[dom].setdefault("llm_headcount_claims", defaultdict(list))["llm_jd"].extend(
-                            llm_jd["headcount_claims"]
-                        )
-                    if llm_jd.get("claims"):
-                        groups[dom].setdefault("llm_headcount_evidence", []).extend(llm_jd["claims"])
-                    if llm_jd.get("size_bands"):
-                        groups[dom]["listing_bands"].update(
-                            (int(b[0]), int(b[1])) for b in llm_jd["size_bands"]
-                            if isinstance(b, (list, tuple)) and len(b) == 2
-                        )
-                    llm_cands = list(llm_jd.get("people") or ())
-                    llm_excl = list(llm_jd.get("excluded_people") or ())
-                    if llm_cands or llm_excl:
-                        base_ext = dict(extracted or {
-                            "contact_name": None, "contact_email": None, "contact_linkedin_url": None,
-                            "hiring_clue": None, "emails": [], "linkedin_urls": [], "candidates": [],
-                            "manager_names": [], "reporting_titles": [], "restricted": False,
-                        })
-                        existing_cands = list(base_ext.get("candidates") or ())
-                        existing_emails = {_clean_email(c.get("email")) for c in existing_cands if c.get("email")}
-                        for cand in llm_cands:
-                            if role_category(cand.get("title")) in {"hr", "recruiter"}:
-                                llm_excl.append(cand)
-                                continue
-                            em = _clean_email(cand.get("email"))
-                            if em and em in existing_emails:
-                                continue
-                            existing_cands.append(cand)
-                            if em:
-                                existing_emails.add(em)
-                                base_ext["emails"] = list(dict.fromkeys([*(base_ext.get("emails") or ()), em]))
-                        excl_emails = {
-                            em for ep in llm_excl if isinstance(ep, dict) and (em := _clean_email(ep.get("email")))
-                        }
-                        if excl_emails:
-                            base_ext["blocked_emails"] = set(base_ext.get("blocked_emails") or ()) | excl_emails
-                        base_ext["candidates"] = existing_cands
-                        extracted = base_ext
 
         comp_desc = str(j.get("company_description") or "")
         if "<" in comp_desc and ">" in comp_desc:
@@ -4789,17 +4758,37 @@ def _run_enrichment_core(
             "contact_name": None, "contact_email": None, "contact_linkedin_url": None,
             "hiring_clue": None, "emails": [], "linkedin_urls": [],
         }
-        jd_rows.append({
+        jd_row = {
             "source_table": j["source_table"],
             "job_id": j["job_id"],
             "domain": dom,
             "updated_at": now.isoformat(),
             **row_data,
             "restricted": bool(row_data.get("restricted") or comp_restricted),
-        })
+        }
+        jd_rows.append(jd_row)
+
+        if active_llm is not None and dom and raw_text:
+            cands = jd_row.get("candidates") or ()
+            amb_em = next(
+                (
+                    _clean_email(c.get("email"))
+                    for c in cands
+                    if c.get("provider") == "jd_direct"
+                    and _clean_email(c.get("email"))
+                    and not is_generic_email(_clean_email(c.get("email")))
+                    and role_category(c.get("title")) not in {"hr", "recruiter", "hiring_manager", "founder"}
+                    and (c.get("title") == "Job contact" or str(c.get("title") or "").endswith(" (job listing)"))
+                ),
+                None,
+            )
+            if amb_em:
+                ambiguous_jd_items.append((dom, amb_em, j, jd_row, raw))
+            elif (not extracted or not extracted.get("contact_email")) and _STRICT_LLM_JD_RE.search(raw_text):
+                contactless_jd_items.append((dom, j, jd_row, raw))
 
         if dom:
-            groups[dom]["openings"].append((j, jd_rows[-1]))
+            groups[dom]["openings"].append((j, jd_row))
             groups[dom]["company_description"].update(_headcounts(comp_desc))
             groups[dom]["job_description"].update(_headcounts(raw_text))
             groups[dom]["listing_bands"].update(_size_bands(raw_text))
@@ -4912,9 +4901,205 @@ def _run_enrichment_core(
     job_changes = job_errors = 0
     wikidata_hits = 0
     spa_detected = 0
+    # Step 2.5: Prioritize active_llm budget across (a) llm_site for unresolved headcount,
+    # (b) ambiguous job_lead/Job contact JDs with published non-recruiter work emails on known-size
+    # domains (deduped by email, max 2/domain), (c) llm_site for remaining missing-contact domains,
+    # and (d) strict-trigger contact-less JDs round-robin 1/domain.
+    ready_todo = [(dom, info) for dom, info in todo if dom in free_results]
+    llm_site_cache = {}
+    llm_jd_touched = set()
+    if active_llm is not None:
+        def _llm_budget_left():
+            b = getattr(active_llm, "budget", None)
+            return b.can_call() if (b is not None and hasattr(b, "can_call")) else True
+
+        def _has_any_hc(dom, info):
+            if dom in free_results:
+                _, _, s_info, w_info, _ = free_results[dom]
+                f_info = s_info.get("free_headcount") or {}
+                if (s_info.get("headcount_claims") or _parse_int_count(s_info.get("employee_count"))
+                        or s_info.get("size_bands") or _parse_int_count(w_info.get("employee_count"))
+                        or w_info.get("size_bands") or f_info.get("headcount_claims") or f_info.get("size_bands")):
+                    return True
+            if dom in llm_site_cache and (llm_site_cache[dom].get("headcount_claims") or llm_site_cache[dom].get("size_bands")):
+                return True
+            if info.get("company_description") or info.get("job_description") or info.get("listing_bands"):
+                return True
+            return company_size(existing_map.get(dom) or {})[1] != "unknown"
+
+        def _merge_llm_jd(dom, j, jd_row, llm_jd):
+            if not isinstance(llm_jd, dict):
+                return
+            changed = False
+            if not j.get("department") and llm_jd.get("department_hint"):
+                j["department"] = llm_jd["department_hint"]
+                groups[dom]["departments"].add(j["department"])
+                changed = True
+            if llm_jd.get("headcount_claims"):
+                groups[dom].setdefault("llm_headcount_claims", defaultdict(list))["llm_jd"].extend(
+                    llm_jd["headcount_claims"]
+                )
+                changed = True
+            if llm_jd.get("claims"):
+                groups[dom].setdefault("llm_headcount_evidence", []).extend(llm_jd["claims"])
+                changed = True
+            if llm_jd.get("size_bands"):
+                groups[dom]["listing_bands"].update(
+                    (int(b[0]), int(b[1])) for b in llm_jd["size_bands"]
+                    if isinstance(b, (list, tuple)) and len(b) == 2
+                )
+                changed = True
+            llm_cands = list(llm_jd.get("people") or ())
+            llm_excl = list(llm_jd.get("excluded_people") or ())
+            if llm_cands or llm_excl:
+                strong_roles = {"hiring_manager", "founder", "hr", "recruiter"}
+                existing_cands = list(jd_row.get("candidates") or ())
+                existing_roles_by_em = defaultdict(set)
+                for c in existing_cands:
+                    if cem := _clean_email(c.get("email")):
+                        existing_roles_by_em[cem].add(role_category(c.get("title")))
+                for cand in llm_cands:
+                    cand_role = role_category(cand.get("title"))
+                    if cand_role in {"hr", "recruiter"}:
+                        llm_excl.append(cand)
+                        continue
+                    em = _clean_email(cand.get("email"))
+                    if em and em in existing_roles_by_em:
+                        if existing_roles_by_em[em] & strong_roles or cand_role not in {"hiring_manager", "founder"}:
+                            continue
+                    existing_cands.append(cand)
+                    changed = True
+                    if em:
+                        existing_roles_by_em[em].add(cand_role)
+                        jd_row["emails"] = list(dict.fromkeys([*(jd_row.get("emails") or ()), em]))
+                excl_emails = {
+                    em for ep in llm_excl if isinstance(ep, dict) and (em := _clean_email(ep.get("email")))
+                }
+                if excl_emails:
+                    jd_row["blocked_emails"] = set(jd_row.get("blocked_emails") or ()) | excl_emails
+                    changed = True
+                jd_row["candidates"] = existing_cands
+            if changed:
+                llm_jd_touched.add(dom)
+
+        ready_by_vol = sorted(ready_todo, key=lambda pair: (-pair[1]["jobs_30d"], pair[0]))
+        llm_site_done = set()
+
+        def _try_llm_site(dom, info):
+            if dom in llm_site_done or not _llm_budget_left():
+                return
+            if run_deadline is not None and time.monotonic() >= run_deadline:
+                return
+            _, _, s_info, _, _ = free_results[dom]
+            sample = s_info.get("site_text_sample") or ""
+            if not sample:
+                return
+            llm_site_done.add(dom)
+            try:
+                res = extract_with_llm(
+                    sample, kind="site", domain=dom,
+                    company_name=info.get("company_name", ""),
+                    source_url=info.get("company_website"),
+                    client=active_llm,
+                )
+            except Exception:
+                res = None
+            if isinstance(res, dict):
+                llm_site_cache[dom] = res
+
+        # (a) llm_site for unresolved headcount domains first.
+        for dom, info in ready_by_vol:
+            if not _has_any_hc(dom, info):
+                _try_llm_site(dom, info)
+
+        # (b) Known-size ambiguous job_lead / Job contact JDs with published email (deduped, max 2/domain).
+        amb_seen_email = set()
+        amb_per_dom = Counter()
+        for dom, amb_em, j, jd_row, raw in sorted(
+            ambiguous_jd_items, key=lambda item: (-groups[item[0]]["jobs_30d"], item[0])
+        ):
+            if not _llm_budget_left() or (run_deadline is not None and time.monotonic() >= run_deadline):
+                break
+            if (dom, amb_em) in amb_seen_email or amb_per_dom[dom] >= 2:
+                continue
+            if not _has_any_hc(dom, groups[dom]):
+                continue
+            amb_seen_email.add((dom, amb_em))
+            amb_per_dom[dom] += 1
+            try:
+                res = extract_with_llm(
+                    raw, kind="jd", domain=dom,
+                    company_name=j.get("company_name") or "",
+                    job_title=j.get("title") or "",
+                    source_url=j.get("job_url"),
+                    client=active_llm,
+                )
+            except Exception:
+                res = None
+            _merge_llm_jd(dom, j, jd_row, res)
+
+        # (c) llm_site for remaining missing-contact domains.
+        for dom, info in ready_by_vol:
+            if dom in llm_site_done:
+                continue
+            _, _, s_info, w_info, _ = free_results[dom]
+            f_info = s_info.get("free_headcount") or {}
+            prov_role = _provisional_target_role(info, s_info, w_info, f_info)
+            if not _has_free_target_email(dom, info, s_info, w_info, prov_role) and not (s_info.get("web_discovery") or {}).get("people"):
+                _try_llm_site(dom, info)
+
+        # (d) Strict-trigger contact-less JDs, round-robin 1/domain by volume.
+        cl_by_dom = defaultdict(list)
+        for dom, j, jd_row, raw in contactless_jd_items:
+            cl_by_dom[dom].append((j, jd_row, raw))
+        dom_order = sorted(cl_by_dom, key=lambda d: (-groups[d]["jobs_30d"], d))
+        round_idx = 0
+        while dom_order and _llm_budget_left() and (run_deadline is None or time.monotonic() < run_deadline):
+            next_order = []
+            for dom in dom_order:
+                if not _llm_budget_left() or (run_deadline is not None and time.monotonic() >= run_deadline):
+                    break
+                items = cl_by_dom[dom]
+                if round_idx < len(items):
+                    j, jd_row, raw = items[round_idx]
+                    try:
+                        res = extract_with_llm(
+                            raw, kind="jd", domain=dom,
+                            company_name=j.get("company_name") or "",
+                            job_title=j.get("title") or "",
+                            source_url=j.get("job_url"),
+                            client=active_llm,
+                        )
+                    except Exception:
+                        res = None
+                    _merge_llm_jd(dom, j, jd_row, res)
+                if round_idx + 1 < len(items):
+                    next_order.append(dom)
+            dom_order = next_order
+            round_idx += 1
+
+        if llm_jd_touched:
+            for dom in llm_jd_touched:
+                for _, jd_open in groups[dom]["openings"]:
+                    if jd_open.get("candidates"):
+                        jd_open["candidates"] = [
+                            c for c in jd_open["candidates"] if c.get("provider") != "jd_named_manager"
+                        ]
+                link_listing_contacts(groups[dom]["openings"])
+            jd_by_domain = founders_by_domain(jd_rows)
+            for dom in llm_jd_touched:
+                info = groups[dom]
+                if jd_by_domain.get(dom):
+                    founders = {person["email"]: person for person in jd_by_domain[dom]}
+                    for _, jd in info["openings"]:
+                        existing_f = {c.get("email") for c in jd.get("candidates") or ()}
+                        jd.setdefault("candidates", []).extend(
+                            p for em, p in founders.items() if em not in existing_f
+                        )
+                _prepare_domain(info, existing_map.get(dom))
+
     # Step 3a: Prepare contexts + run cheap Hunter email-verifier across all ready domains
     # before Step 3b spends credits on Apollo / Hunter domain-search / Snov.
-    ready_todo = [(dom, info) for dom, info in todo if dom in free_results]
     prepared_ctxs = []
     for dom, info in ready_todo:
         if run_deadline is not None and time.monotonic() >= run_deadline:
@@ -4941,7 +5126,8 @@ def _run_enrichment_core(
             precomputed_errors=free_errors,
             refresh_days=refresh_days,
             now=now,
-            llm_extractor=active_llm,
+            llm_extractor=None,
+            precomputed_llm_site=llm_site_cache.get(dom),
         )
         _enrich_verify(ctx, hunter)
         prepared_ctxs.append((dom, info, ctx))
@@ -4983,15 +5169,17 @@ def _run_enrichment_core(
     # Recompute cached jobs, but leave saved decisions intact when a required
     # headcount refresh was deferred by the domain or runtime limit.
     remaining_payloads = []
+    jd_meta = {}
     for job, jd in zip(jobs, jd_rows):
         company = companies.get(jd["domain"], {})
         payload = _finalize_job_row(job, jd, company)
+        key = (jd["source_table"], jd["job_id"])
+        jd_meta[key] = (bool(jd.get("restricted")), list(jd.get("candidates") or ()))
         jd.pop("candidates", None)
         jd.pop("blocked_emails", None)
         jd.pop("restricted", None)
         jd.pop("manager_names", None)
         jd.pop("reporting_titles", None)
-        key = (jd["source_table"], jd["job_id"])
         if key not in saved_job_keys and jd["domain"] not in failed_domains and jd["domain"] not in invalidated:
             remaining_payloads.append(payload)
 
@@ -5045,6 +5233,71 @@ def _run_enrichment_core(
         prev = review_email_status.get(rem)
         if prev is None or _status_rank.get(st, 0) > _status_rank.get(prev, 0):
             review_email_status[rem] = st
+
+    # Zero-PII diagnostic funnels explaining JD-email drops, headcount misses, and source statuses.
+    jd_email_funnel = Counter()
+    for jd, pr in zip(jd_rows, primary_rows):
+        em = _clean_email(jd.get("contact_email"))
+        if not em:
+            continue
+        out = jd["outreach"]
+        comp = companies.get(jd["domain"], {})
+        ms = out.get("match_status") or ""
+        key = (jd["source_table"], jd["job_id"])
+        is_restricted, saved_cands = jd_meta.get(key, (False, ()))
+        if is_restricted or pr.get("recipient_restricted"):
+            jd_email_funnel["restricted"] += 1
+        elif _clean_email(out.get("primary_email")) == em:
+            st = out.get("primary_email_verified") or "unknown"
+            jd_email_funnel["matched_verified" if st == "verified" else ("matched_mx_valid" if st == "mx_valid" else "matched_other")] += 1
+        elif comp.get("headcount_source") == "conflict":
+            jd_email_funnel["headcount_conflict"] += 1
+        elif ms == "missing_headcount" or out.get("target_role") == "unknown":
+            jd_email_funnel["missing_headcount"] += 1
+        elif comp.get("mx_valid") is False:
+            jd_email_funnel["invalid_mx"] += 1
+        elif ms == "job_lead":
+            jd_email_funnel["job_lead"] += 1
+        elif ms == "department_lead":
+            jd_email_funnel["department_lead"] += 1
+        elif is_generic_email(em):
+            jd_email_funnel["generic_inbox"] += 1
+        elif any(_clean_email(c.get("email")) == em and role_category(c.get("title")) in {"recruiter", "hr"} for c in saved_cands):
+            jd_email_funnel["recruiter_or_hr"] += 1
+        elif out.get("review_email"):
+            jd_email_funnel["role_unconfirmed"] += 1
+        else:
+            jd_email_funnel["other_dropped"] += 1
+
+    headcount_miss_reasons = Counter()
+    free_hc_status_counts = Counter()
+    web_disc_status_counts = Counter()
+    for r in results:
+        disc = r.get("discovery") or {}
+        f_st = disc.get("free_headcount_statuses") or {}
+        w_st = disc.get("web_discovery_statuses") or {}
+        for k, v in f_st.items():
+            free_hc_status_counts[f"{k}:{v}"] += 1
+        for k, v in w_st.items():
+            web_disc_status_counts[f"{k}:{v}"] += 1
+        if r.get("headcount_source"):
+            continue
+        all_b = [*(disc.get("site_bands") or ()), *(disc.get("listing_bands") or ()), *(disc.get("reported_bands") or ())]
+        if any(len(b) == 2 and b[0] < 30 <= b[1] for b in all_b):
+            headcount_miss_reasons["crossing_30_band"] += 1
+        elif "crawl:" in (r.get("last_error") or ""):
+            headcount_miss_reasons["crawl_error"] += 1
+        elif not f_st and not (disc.get("headcount_claims") or {}) and not all_b:
+            headcount_miss_reasons["no_signals"] += 1
+        elif any(v in {"rate_limited", "blocked"} for v in f_st.values()):
+            headcount_miss_reasons["free_hc_rate_limited"] += 1
+        elif any(v == "ambiguous" for v in f_st.values()):
+            headcount_miss_reasons["free_hc_ambiguous"] += 1
+        elif any(v == "not_found" for v in f_st.values()):
+            headcount_miss_reasons["free_hc_not_found"] += 1
+        else:
+            headcount_miss_reasons["free_hc_skipped_or_error"] += 1
+
     summary = {
         "generated_at": now.isoformat(),
         "dry_run": bool(dry_run),
@@ -5093,6 +5346,11 @@ def _run_enrichment_core(
             getattr(getattr(active_llm, "budget", None), "calls_made", 0)
             if active_llm is not None else 0
         ),
+        "jd_email_funnel": dict(jd_email_funnel),
+        "headcount_miss_reasons": dict(headcount_miss_reasons),
+        "free_headcount_statuses": dict(free_hc_status_counts),
+        "web_discovery_statuses": dict(web_disc_status_counts),
+        "llm_status": dict(getattr(active_llm, "status_counts", {}) or {}) if active_llm is not None else {},
         "priority": priority_summary_metrics(priority_rows, gap_rows),
         "hunter_verifications": sum(len((r.get("discovery") or {}).get("checks", {})) for r in results),
         "confidence": dict(Counter(r["confidence"] for r in results)),
@@ -5238,7 +5496,10 @@ def run_pipeline(args, db=None):
     if not args.dry_run and getattr(args, "skip_paid", True) is False:
         tracker = CreditTracker(db=db, dry_run=False)
         tracker.load()
-        apollo = ApolloProvider(os.getenv("APOLLO_API_KEY"), tracker)
+        apollo = ApolloProvider(
+            os.getenv("APOLLO_API_KEY"), tracker,
+            max_org_enrich=getattr(args, "apollo_max_org_enrich", None),
+        )
         hunter = HunterProvider(os.getenv("HUNTER_API_KEY"), tracker)
         snov = SnovProvider(os.getenv("SNOV_CLIENT_ID"), os.getenv("SNOV_CLIENT_SECRET"), tracker)
 
@@ -5289,6 +5550,10 @@ def parse_args(argv=None):
     p.add_argument("--skip-web-discovery", action="store_true", help="Skip free GitHub/public-web contact discovery")
     p.add_argument("--skip-llm", action="store_true", help="Skip optional grounded Groq extraction fallback")
     p.add_argument("--llm-max-calls", type=int, default=50, help="Per-run cap for optional Groq fallback calls")
+    p.add_argument(
+        "--apollo-max-org-enrich", type=int, default=None,
+        help="Per-run cap for Apollo organizations/enrich calls (env APOLLO_MAX_ORG_ENRICH, default 10)",
+    )
     paid = p.add_mutually_exclusive_group()
     paid.add_argument("--skip-paid", action="store_true", default=True, help="Free signals only (default)")
     paid.add_argument("--use-paid", dest="skip_paid", action="store_false", help="Enable capped provider calls")
