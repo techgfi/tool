@@ -966,7 +966,10 @@ def build_report_html(
         normalized.sort(key=lambda r: (-r["jobs_30d"], r["company_name"].lower(), r["domain"].lower()))
 
     # Charts and provider diagnostics measure distinct companies, never repeated openings.
-    domains = {r["domain"]: r for r in normalized if r["domain"]}
+    domains: dict[str, dict[str, Any]] = {}
+    for r in normalized:
+        if r["domain"] and r["domain"] not in domains:
+            domains[r["domain"]] = r
     metrics = _compute_metrics(list(domains.values()) if job_mode else normalized, summary)
     generated_label = _format_timestamp(summary)
     report_title = _str(title) or DEFAULT_TITLE
@@ -980,7 +983,8 @@ def build_report_html(
         "fields": JOB_FIELDS if job_mode else CSV_FIELDS,
     }
     matches = {r["primary_email"].lower() for r in normalized
-               if r.get("match_status") == "matched" and r["primary_email"] and r["queue"] != "research"}
+               if r.get("match_status") == "matched" and r["primary_email"]
+               and r["queue"] not in {"research", "restricted"}}
     verified = {r["primary_email"].lower() for r in normalized if r["is_actionable"]}
     if job_mode:
         review_verified = {

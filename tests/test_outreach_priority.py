@@ -859,6 +859,90 @@ class OutreachPriorityTests(unittest.TestCase):
         self.assertEqual(queue[0]["source_urls"], ["https://tinygrid.se/team"])
         self.assertEqual(queue[0]["priority_tier"], "P1_startup_verified_founder")
 
+    def test_dept_gap_rejects_wrong_country_lead_and_rollup_merges_linkedin_profile(self):
+        wrong_country = [
+            _job_row(
+                job_id=1,
+                domain="scoped.io",
+                company_name="Scoped IO",
+                mapped_department="Electrical Engineering",
+                location="Stockholm, Sweden",
+                employee_count=200,
+                review_email="hans@scoped.io",
+                review_name="Hans Berg",
+                review_title="Head of Electrical Engineering, Germany",
+                email_status="verified",
+                match_status="department_lead",
+            ),
+            _job_row(
+                job_id=2,
+                domain="scoped.io",
+                company_name="Scoped IO",
+                mapped_department="Civil Engineering",
+                location="Stockholm, Sweden",
+                employee_count=200,
+                best_contact_name="Greta Lind",
+                best_contact_title="Head of Civil Engineering, India",
+                best_linkedin_url="https://www.linkedin.com/in/greta-lind",
+                match_status="missing_contact",
+            ),
+        ]
+        gaps = op.build_company_dept_gaps(wrong_country)
+        self.assertEqual(
+            {(g["domain"], g["department"]) for g in gaps},
+            {("scoped.io", "Electrical Engineering"), ("scoped.io", "Civil Engineering")},
+        )
+
+        # Unique name+domain email row absorbs LinkedIn-only profile row for the same person.
+        pair = [
+            _job_row(
+                job_id=10,
+                domain="merge.io",
+                company_name="Merge IO",
+                mapped_department="Engineering",
+                employee_count=200,
+                review_email="alice@merge.io",
+                review_name="Alice Martin",
+                review_title="Head of Engineering",
+                email_status="verified",
+                match_status="department_lead",
+            ),
+            _job_row(
+                job_id=11,
+                domain="merge.io",
+                company_name="Merge IO",
+                mapped_department="Operations",
+                employee_count=200,
+                best_contact_name="Alice Martin",
+                best_contact_title="VP Engineering",
+                best_linkedin_url="https://www.linkedin.com/in/alice-martin",
+                match_status="missing_contact",
+            ),
+        ]
+        rolled = op.rollup_people(pair)
+        self.assertEqual(len(rolled), 1)
+        self.assertEqual(rolled[0]["email"], "alice@merge.io")
+        self.assertEqual(rolled[0]["linkedin_url"], "https://www.linkedin.com/in/alice-martin")
+        self.assertEqual(rolled[0]["open_jobs_count"], 2)
+        self.assertEqual(rolled[0]["departments"], ["Engineering", "Operations"])
+
+        # Ambiguous (two different emails sharing one name at a domain) must NOT merge.
+        ambig = [
+            *pair,
+            _job_row(
+                job_id=12,
+                domain="merge.io",
+                company_name="Merge IO",
+                employee_count=200,
+                review_email="alice2@merge.io",
+                review_name="Alice Martin",
+                review_title="Head of Sales",
+                email_status="verified",
+                match_status="department_lead",
+            ),
+        ]
+        self.assertEqual(len(op.rollup_people(ambig)), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

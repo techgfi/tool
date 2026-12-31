@@ -10,8 +10,55 @@ from contact_matching import (
 from outreach_exports import safe_http_url, _is_truthy
 
 _NORDIC = {"sweden", "norway", "denmark", "finland", "iceland"}
-_COUNTRIES = _NORDIC | {"germany", "austria", "switzerland", "france", "netherlands",
-                        "poland", "spain", "italy", "belgium", "ireland", "united kingdom"}
+_DACH = {"germany", "austria", "switzerland"}
+_EUROPE = _NORDIC | _DACH | {
+    "france", "netherlands", "poland", "spain", "italy", "belgium", "ireland",
+    "united kingdom", "portugal", "czechia", "estonia", "latvia", "lithuania",
+    "hungary", "romania", "greece", "luxembourg",
+}
+_EMEA = _EUROPE | {
+    "united arab emirates", "saudi arabia", "south africa", "israel", "egypt",
+    "qatar", "nigeria", "kenya", "turkey",
+}
+_COUNTRIES = _EMEA | {
+    "united states", "canada", "india", "australia", "new zealand", "singapore",
+    "japan", "china", "south korea", "brazil", "mexico", "argentina", "chile",
+    "colombia", "malaysia", "indonesia", "philippines", "vietnam", "thailand", "taiwan",
+}
+_MACRO_REGIONS = {
+    "nordic": _NORDIC, "nordics": _NORDIC,
+    "dach": _DACH,
+    "europe": _EUROPE, "eu": _EUROPE,
+    "emea": _EMEA,
+}
+_SAFE_TITLE_ALIASES = {
+    "uk": "united kingdom", "gb": "united kingdom", "great britain": "united kingdom",
+    "britain": "united kingdom", "england": "united kingdom", "scotland": "united kingdom",
+    "usa": "united states", "u s a": "united states", "united states of america": "united states",
+    "sverige": "sweden", "norge": "norway", "danmark": "denmark", "suomi": "finland",
+    "deutschland": "germany", "oesterreich": "austria", "österreich": "austria",
+    "schweiz": "switzerland", "suisse": "switzerland", "holland": "netherlands",
+    "the netherlands": "netherlands", "czech republic": "czechia", "uae": "united arab emirates",
+}
+_LOCATION_ISO_ALIASES = {
+    **_SAFE_TITLE_ALIASES,
+    "us": "united states", "u s": "united states",
+    "se": "sweden", "no": "norway", "dk": "denmark", "fi": "finland", "is": "iceland",
+    "de": "germany", "at": "austria", "ch": "switzerland", "fr": "france", "nl": "netherlands",
+    "be": "belgium", "ie": "ireland", "pl": "poland", "es": "spain", "it": "italy",
+    "pt": "portugal", "cz": "czechia", "in": "india", "ca": "canada", "au": "australia",
+    "nz": "new zealand", "sg": "singapore", "jp": "japan", "cn": "china", "kr": "south korea",
+    "br": "brazil", "mx": "mexico", "ae": "united arab emirates", "za": "south africa",
+    "il": "israel", "sa": "saudi arabia",
+}
+_TITLE_ISO_CODES = {
+    code.upper(): country for code, country in _LOCATION_ISO_ALIASES.items()
+    if len(code) == 2 and code.isalpha() and code != "it"
+}
+_WORK_MODE_SUFFIX_RE = re.compile(
+    r"\s*(?:[-–—]\s*(?:hybrid|remote|onsite|on[- ]site)|\((?:hybrid|remote|onsite|on[- ]site)\))\s*$",
+    re.I,
+)
 
 
 def _words(value):
@@ -22,17 +69,49 @@ def _contains(text, phrase):
     return bool(phrase) and f" {phrase} " in f" {text} "
 
 
+def _extract_title_regions(raw_title, text):
+    regions = {c for c in _COUNTRIES if _contains(text, c)}
+    for alias, country in _SAFE_TITLE_ALIASES.items():
+        if _contains(text, alias):
+            regions.add(country)
+    for label, members in _MACRO_REGIONS.items():
+        if _contains(text, label):
+            regions |= members
+    for seg in re.split(r"[,;/|()]", str(raw_title or "")):
+        token = seg.strip()
+        if token in _TITLE_ISO_CODES:
+            regions.add(_TITLE_ISO_CODES[token])
+    return regions
+
+
 def scope_match(title, location):
     """Return None on explicit country conflict. Never infer location from a query."""
     text = _words(title)
-    places = {_words(p) for p in re.split(r"[,;/|]", str(location or ""))}
-    places -= {"", "remote", "hybrid", "onsite", "on site", "europe", "global", "worldwide"}
-    regions = {c for c in _COUNTRIES if _contains(text, c)}
-    if _contains(text, "nordics") or _contains(text, "nordic"):
-        regions |= _NORDIC
-    if regions and places & _COUNTRIES and not regions & places:
+    places = set()
+    place_regions = set()
+    for raw_part in re.split(r"[,;/|]", str(location or "")):
+        cleaned = _WORK_MODE_SUFFIX_RE.sub("", raw_part)
+        w = _words(cleaned)
+        if not w or w in {"remote", "hybrid", "onsite", "on site", "global", "worldwide"}:
+            continue
+        if w in _MACRO_REGIONS:
+            place_regions |= _MACRO_REGIONS[w]
+        elif w in _COUNTRIES:
+            places.add(w)
+            place_regions.add(w)
+        elif w in _LOCATION_ISO_ALIASES:
+            canon = _LOCATION_ISO_ALIASES[w]
+            places.add(canon)
+            place_regions.add(canon)
+        else:
+            places.add(w)
+    regions = _extract_title_regions(title, text)
+    if regions and place_regions and not regions & place_regions:
         return None
-    return bool(regions & places or any(len(p) >= 3 and _contains(text, p) for p in places))
+    return bool(
+        (regions & place_regions)
+        or any(len(p) >= 3 and _contains(text, p) for p in places)
+    )
 
 
 def inferred_fit(row):
@@ -48,10 +127,10 @@ def inferred_fit(row):
             or row.get("headcount_source") == "conflict" or _EXCLUDED_ROLE_RE.search(evidence)
             or any(_is_truthy(row.get(f)) for f in ("restricted", "outreach_restricted", "recipient_restricted"))):
         return None
-    dept = job_department(row) or row.get("mapped_department")
+    dept = row.get("mapped_department") or job_department(row)
     category = role_category(title)
     founder = small_company_founder(title, row)
-    if not founder and (category != "dept_head" or not department_match(title, [dept])):
+    if not founder and (category != "dept_head" or not department_match(title, [dept], company=row)):
         return None
     scope = scope_match(title, row.get("location"))
     if scope is None:
@@ -62,7 +141,7 @@ def inferred_fit(row):
     reporting = any(_words(title) == _words(t) for t in row.get("reporting_titles", ()))
     points = 45
     reasons = ["verified employer email", "founder" if founder else "management role"]
-    if department_match(title, [dept]):
+    if department_match(title, [dept], company=row):
         points += 25
         reasons.append(dept)
     if scope or unit_match:
@@ -81,18 +160,21 @@ def best_fits(rows):
     names, veto, fits = {}, set(), {}
     for row in rows:
         email = (row.get("review_email") or row.get("best_email") or "").strip().lower()
-        if not email:
+        domain = str(row.get("domain") or "").strip().lower()
+        if not email or not domain:
             continue
+        key = (email, domain)
         name = row.get("review_name") or row.get("best_contact_name")
         if name:
-            names.setdefault(email, set()).add(_name_key(name.strip()))
+            norm_name = re.sub(r"\s+", " ", name.strip())
+            names.setdefault(key, set()).add(_name_key(norm_name))
         if (row.get("email_status") == "invalid" or row.get("headcount_source") == "conflict"
                 or any(_is_truthy(row.get(f)) for f in ("restricted", "outreach_restricted", "recipient_restricted"))):
-            veto.add(email)
+            veto.add(key)
         fit = inferred_fit(row)
-        if fit and (email not in fits or fit[0] > fits[email][0]):
-            fits[email] = (*fit, row)
-    return {k: v for k, v in fits.items() if k not in veto and len(names[k]) == 1}
+        if fit and (key not in fits or fit[0] > fits[key][0]):
+            fits[key] = (*fit, row)
+    return {k: v for k, v in fits.items() if k not in veto and len(names.get(k, ())) == 1}
 
 
 def search_plan(company, openings, count, offset=0, limit=6):
@@ -126,7 +208,10 @@ def search_plan(company, openings, count, offset=0, limit=6):
     pairs = [pair for batch in zip_longest(*offices.values()) for pair in batch if pair]
     if not pairs:
         return []
-    count = int(count or 0)
+    try:
+        count = int(count or 0)
+    except (TypeError, ValueError):
+        count = 0
     rounds = [[], [], []]
     for dept, place in pairs:
         if 0 < count < 30:

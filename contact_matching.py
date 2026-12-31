@@ -61,7 +61,11 @@ _INLINE_ROLE_NAME_RE = re.compile(
     r"(?:\s+(?:[A-Z]\.|van|de|von|da|di|der|bin|al|[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'\-]+)){1,3})\b",
     re.I,
 )
-_PERSON_TOKEN_RE = re.compile(r"^[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'\-]{1,24}$")
+_PERSON_PART = (
+    r"[A-ZÀ-ÖØ-Þ](?:[a-zà-öø-ÿ]+|(?=['’\-]))"
+    r"(?:['’\-][A-ZÀ-ÖØ-Þa-zà-öø-ÿ][a-zà-öø-ÿ]*)*"
+)
+_PERSON_TOKEN_RE = re.compile(rf"^{_PERSON_PART}$")
 _MIDDLE_PARTICLES = {"van", "de", "von", "da", "di", "der", "den", "bin", "al", "la"}
 _NON_NAME_WORDS = {
     "our", "the", "and", "for", "with", "about", "team", "meet", "read", "more",
@@ -84,17 +88,17 @@ _NON_NAME_WORDS = {
     "work", "life", "culture", "mission", "vision", "values", "awards", "story",
     "faq", "support", "help", "impressum", "datenschutz", "karriere", "kontakt",
     "early", "career", "process", "sensible", "federal", "corporate", "development",
-    "united", "states", "middle", "osaka", "gas", "recruitment", "electric", "electro",
+    "united", "states", "middle", "osaka", "gas", "electric", "electro",
     "automotive", "mobility", "robotics", "foundation", "initiative", "institute",
     "academy", "program", "programme", "department", "division", "sector", "region",
     "apac", "emea", "amea", "latam", "usa", "uk", "eu", "finland", "sweden", "germany",
     "france", "vietnam", "japan", "china", "australia", "canada", "ireland", "africa",
     "pacific", "atlantic", "international", "national", "center", "centre", "council",
-    "alliance", "network", "nexus", "forum", "summit", "leadership", "awards", "trust",
+    "alliance", "network", "nexus", "forum", "summit", "leadership", "trust",
     "society", "zero", "waste", "clean", "smart", "digital", "cyber", "cloud", "quantum",
     "enterprise", "commercial", "industrial", "consumer", "retail", "products", "systems",
     "platform", "analytics", "research", "insights", "stories", "events", "projects",
-    "reports", "resources", "opportunities", "overview", "summary", "environment",
+    "reports", "opportunities", "overview", "summary", "environment",
     "battery", "storage", "hydrogen", "nuclear", "thermal", "biomass", "recycling",
     "circular", "rewards", "total", "compensation", "benefits",
 }
@@ -215,7 +219,7 @@ _HR_RE = re.compile(
     re.I,
 )
 _DEPT_HEAD_RE = re.compile(
-    r"\b(?:head|vice\s+president|v[.]?p|director|manager|team lead|cto|coo|cfo|cmo)\b",
+    r"\b(?:head|svp|evp|vice\s+president|v[.]?p|director|manager|team lead|cto|coo|cfo|cmo|cio|cpo|cso|ciso)\b",
     re.I,
 )
 _EXCLUDED_ROLE_RE = re.compile(
@@ -382,7 +386,7 @@ def _looks_like_person_name(raw_name, brand_tokens=()):
             return False
         if idx > 0 and idx < len(tokens) - 1 and (low in _MIDDLE_PARTICLES or re.fullmatch(r"[A-Z]\.", tok)):
             continue
-        if not _PERSON_TOKEN_RE.match(tok):
+        if not (2 <= len(tok) <= 28) or not _PERSON_TOKEN_RE.match(tok):
             return False
     return True
 
@@ -427,13 +431,18 @@ _RESTRICTED_RE = re.compile(
     r"undanber|undanbedes|ei (?:henkilöstö|rekrytointi)palvelu)", re.I,
 )
 _NAME_SEQUENCE_RE = re.compile(
-    r"\b[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'’\-]+(?:\s+(?:[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'’\-]+|"
+    rf"\b{_PERSON_PART}(?:\s+(?:{_PERSON_PART}|"
     r"[A-Z]\.|van|de|von|da|di|der|den|bin|al|la)){1,4}\b"
 )
 _REPORTING_TITLE_RE = re.compile(
     r"(?i:(?:(?:the|our)\s+)?(?:(?:regional|global|group|country|business unit|senior)\s+)?(?:head of|director of|manager of|VP of|VP|chief|associate director|"
     r"director|partner|CTO|CEO|CFO|COO|(?:[A-Z][\w/-]* ){1,3}manager))\b"
-    r"(?:[ ,]+(?:[A-Z][\w/-]*|and|of|&)){0,6}"
+    r"(?:[ ,]+(?:[A-Z][\w/-]*(?:['’][A-Za-z][\w/-]*)*|and|of|&)){0,6}"
+)
+_REPORTING_GEO_TAIL_RE = re.compile(
+    r"\b(?:nordics?|dach|benelux|emea|apac|latam|america|europe|asia|africa|"
+    r"york|zealand|francisco|angeles|kingdom|states)\b",
+    re.I,
 )
 
 
@@ -447,11 +456,56 @@ _FUNCTION_TITLE = re.compile(
 )
 
 
+def _strip_trailing_reports_clause(context, contact_name=None):
+    """Drop a subordinate ', reporting to <Role>' suffix belonging to a preceding titled lead."""
+    match = re.search(r"[,(\s–—\-]+\breport(?:s|ing)?\s+(?:directly\s+)?to\b", context, re.I)
+    if not match:
+        return context
+    before = context[:match.start()].strip(" ,;:–—-")
+    after = context[match.end():].strip(" ,;:–—-")
+    if not before or not (_JOB_LEAD_RE.search(before) or _FOUNDER_RE.search(before) or _DEPT_HEAD_RE.search(before)):
+        return context
+    if contact_name:
+        low_name = contact_name.casefold()
+        if low_name not in before.casefold() or low_name in after.casefold():
+            return context
+    elif _reporting_contacts([context[match.start():]])[0]:
+        return context
+    return before
+
+
+def _split_reporting_title_name(raw_title):
+    """Separate a trailing person name from a captured reporting title."""
+    cleaned = re.sub(r"^(?:the|our)\s+", "", raw_title, flags=re.I).strip(" ,;:–—-")
+    if "," in cleaned:
+        head, tail = (part.strip(" ,;:–—-") for part in cleaned.rsplit(",", 1))
+        if (head and _looks_like_person_name(tail)
+                and not _FUNCTION_TITLE.search(tail)
+                and not _REPORTING_GEO_TAIL_RE.search(tail)):
+            return head, tail
+    tokens = cleaned.split()
+    for size in (3, 2):
+        if len(tokens) <= size:
+            continue
+        prev = tokens[-size - 1].lower().rstrip(",")
+        if prev in {"of", "for", "in", "and", "&"}:
+            continue
+        head = " ".join(tokens[:-size]).strip(" ,;:–—-")
+        tail = " ".join(tokens[-size:]).strip(" ,;:–—-")
+        if (head and (_FUNCTION_TITLE.search(head) or _DEPT_HEAD_RE.fullmatch(head))
+                and _looks_like_person_name(tail)
+                and not _FUNCTION_TITLE.search(tail)
+                and not _REPORTING_GEO_TAIL_RE.search(tail)):
+            return head, tail
+    return cleaned, None
+
+
 def listing_title(context, fallback):
-    if _REPORTS_RE.search(context):
+    cleaned = _strip_trailing_reports_clause(context or "")
+    if _REPORTS_RE.search(cleaned):
         return fallback
     titles = {}
-    for m in _FUNCTION_TITLE.finditer(context):
+    for m in _FUNCTION_TITLE.finditer(cleaned):
         if role_category(m[0]) == "dept_head":
             titles.setdefault(m[0].casefold(), m[0])
     return next(iter(titles.values())) if len(titles) == 1 else fallback
@@ -468,7 +522,11 @@ def _reporting_contacts(lines):
         if not detail and i + 1 < len(lines):
             detail = lines[i + 1]
         if title := _REPORTING_TITLE_RE.match(detail):
-            titles.append(re.sub(r"^(?:the|our)\s+", "", title[0], flags=re.I))
+            clean_title, trailing_name = _split_reporting_title_name(title[0])
+            if clean_title:
+                titles.append(clean_title)
+            if trailing_name:
+                names[trailing_name.casefold()] = trailing_name
         elif name := _NAME_SEQUENCE_RE.match(detail):
             if _looks_like_person_name(name[0]):
                 names[name[0].casefold()] = name[0]
@@ -611,6 +669,54 @@ def _contact_block(lines, index, match):
     return " ".join((left + " " + right).split())
 
 
+def _is_recruiter_text(text):
+    cleaned = _RESTRICTED_RE.sub(" ", text or "")
+    return bool(_JD_RECRUITER_RE.search(cleaned) or _HR_RE.search(cleaned) or _RECRUITER_RE.search(cleaned))
+
+
+def _recruiter_linkedin_urls(raw_description, lines, recruiter_emails):
+    """Return /in/ LinkedIn URLs appearing inside or right below recruiter blocks."""
+    blocked = set()
+
+    def _is_rec_block(text):
+        low = (text or "").lower()
+        if any(em in low for em in recruiter_emails):
+            return True
+        return _is_recruiter_text(text) and not (_MANAGER_RE.search(text) or _FOUNDER_RE.search(text))
+
+    rec_lines = {i for i, line in enumerate(lines) if _is_rec_block(line)}
+    for i, line in enumerate(lines):
+        found = _LINKEDIN_IN_RE.findall(line)
+        if not found:
+            continue
+        if i in rec_lines or (
+            (i - 1) in rec_lines
+            and "@" not in line
+            and not (_MANAGER_RE.search(line) or _FOUNDER_RE.search(line))
+        ):
+            for url in found:
+                if (li := _clean_linkedin(url)) and "/in/" in li:
+                    blocked.add(li)
+    raw = str(raw_description or "")
+    if "<" in raw and ">" in raw:
+        soup = BeautifulSoup(raw, "html.parser")
+        for tag in soup(["script", "style", "noscript", "template"]):
+            tag.decompose()
+        block_tags = ("p", "div", "li", "tr", "section", "dt", "dd", "header", "footer")
+        for anchor in soup.find_all("a", href=True):
+            href = str(anchor["href"]).strip()
+            if "linkedin.com/" not in href.lower():
+                continue
+            li = _clean_linkedin(href)
+            if not li or "/in/" not in li:
+                continue
+            container = anchor.find_parent(block_tags)
+            block_text = container.get_text(" ", strip=True) if container else anchor.get_text(" ", strip=True)
+            if _is_rec_block(block_text):
+                blocked.add(li)
+    return blocked
+
+
 def extract_jd_contacts(raw_description, comp_domain=""):
     """Extract individually attributed contacts and preserve the raw JD audit fields."""
     lines, links = _jd_lines(raw_description)
@@ -644,23 +750,25 @@ def extract_jd_contacts(raw_description, comp_domain=""):
             if _BOILERPLATE_LINE_RE.search(context) or _EXCLUDED_ROLE_RE.search(context):
                 continue
             contact_name = _contact_name(context, email)
+            role_context = _RESTRICTED_RE.sub(" ", context)
+            stripped_context = _strip_trailing_reports_clause(role_context, contact_name=contact_name)
             if is_generic_email(email):
                 title, rank = "Company inbox", 0
-            elif _JD_RECRUITER_RE.search(context) or _HR_RE.search(context) or _RECRUITER_RE.search(context):
+            elif _is_recruiter_text(role_context):
                 recruiter_emails.add(email)
                 title, rank = "Recruiter", 1
-            elif _MANAGER_RE.search(context):
+            elif _MANAGER_RE.search(role_context):
                 title, rank = "Hiring Manager", 5
-            elif _FOUNDER_RE.search(context):
+            elif _FOUNDER_RE.search(role_context):
                 title, rank = "Founder", 4
-            elif _REPORTS_RE.search(context):
+            elif _REPORTS_RE.search(stripped_context):
                 supervisors, _ = _reporting_contacts([context])
                 if contact_name and contact_name in supervisors:
                     title, rank = "Reporting Manager", 5
                 else:
                     title, rank = "Job contact", 2
-            elif lead := _JOB_LEAD_RE.search(context):
-                label = listing_title(context, lead[0])
+            elif lead := _JOB_LEAD_RE.search(stripped_context):
+                label = listing_title(stripped_context, lead[0])
                 title, rank = f"{label} (job listing)", 3
             else:
                 title, rank = "Job contact", 2
@@ -679,8 +787,9 @@ def extract_jd_contacts(raw_description, comp_domain=""):
     # through the company cache. Never export it as the listing's contact.
     visible = [person for person in people if person["email"] not in recruiter_emails]
     first = visible[0] if visible else {}
-    if recruiter_emails:
-        linkedin = []
+    if recruiter_emails and linkedin:
+        rec_linkedin = _recruiter_linkedin_urls(raw_description, lines, recruiter_emails)
+        linkedin = [li for li in linkedin if li not in rec_linkedin]
     return {
         "contact_name": first.get("name"),
         "contact_email": first.get("email"),
@@ -784,42 +893,108 @@ def job_department(job):
 
 
 _FUNCTION_ALIASES = {
-    "structural": "civil", "geotechnical": "civil", "piping": "mechanical", "hseq": "ehs",
-    "esg": "sustainability", "procurement": "supply", "logistics": "supply",
-    "software": "engineering", "analytics": "data", "accounting": "finance",
-    "cto": "engineering", "coo": "operations", "cfo": "finance", "cmo": "marketing",
-    "hse": "ehs", "supply chain": "supply", "human resources": "hr",
-    "information technology": "it", "business development": "sales",
+    "structural": "civil", "geotechnical": "civil", "construction": "civil", "byggnadskonstruktör": "civil",
+    "piping": "mechanical", "stress engineer": "mechanical", "maschinenbau": "mechanical",
+    "ec&i": "electrical", "power systems": "electrical", "substation": "electrical", "elektrotechnik": "electrical",
+    "hseq": "ehs", "hse": "ehs", "occupational safety": "ehs", "health and safety": "ehs",
+    "health & safety": "ehs", "environment": "ehs", "safety": "ehs",
+    "esg": "sustainability", "carbon accounting": "sustainability",
+    "procurement": "supply", "logistics": "supply", "supply chain": "supply",
+    "software": "engineering", "frontend": "engineering", "backend": "engineering",
+    "front-end": "engineering", "back-end": "engineering", "full-stack": "engineering",
+    "devops": "engineering", "developer": "engineering", "sre": "engineering",
+    "platform engineer": "engineering", "cto": "engineering",
+    "analytics": "data", "machine learning": "data",
+    "accounting": "finance", "accountant": "finance", "financial": "finance",
+    "controller": "finance", "treasury": "finance", "fp&a": "finance", "cfo": "finance",
+    "coo": "operations", "cmo": "marketing",
+    "communications": "marketing", "public relations": "marketing", "seo": "marketing",
+    "content writer": "marketing", "growth marketer": "marketing",
+    "business development": "sales", "account executive": "sales", "account manager": "sales",
+    "partnerships": "sales",
+    "ux": "design", "ui": "design", "graphic designer": "design", "product designer": "design",
+    "user experience": "design",
+    "human resources": "hr",
+    "information technology": "it", "cybersecurity": "it", "information security": "it",
+    "cio": "it", "ciso": "it",
+    "counsel": "legal", "lawyer": "legal",
 }
 _WEAK_TERMS = {
     "and", "for", "the", "of", "in", "to", "solutions", "services", "management",
     "technical", "support", "business", "development", "executive", "leadership", "global",
 }
+_DISCIPLINE_TERMS = frozenset({"civil", "mechanical", "electrical"})
 
 
 def _function_terms(value):
     text = (value or "").lower()
     tokens = set(re.findall(r"[a-z]{2,}", text))
     for phrase, alias in _FUNCTION_ALIASES.items():
-        if phrase in tokens or (" " in phrase and phrase in text):
+        if phrase in tokens or (not phrase.isascii() or not phrase.isalpha()) and phrase in text:
             tokens.add(alias)
     return tokens - _WEAK_TERMS
 
 
-def department_match(title, departments):
-    if role_category(title) != "dept_head":
-        return False
-    terms = _function_terms(title)
-    disciplines = {"civil", "mechanical", "electrical"}
-    if terms & disciplines:
+def _clause_terms(value):
+    terms = _function_terms(value)
+    if terms & _DISCIPLINE_TERMS:
         terms.discard("engineering")
     if terms & {"sales", "data", "marketing"}:
         terms.discard("engineering")
     if "marketing" in terms:
         terms.discard("product")
+    return terms
+
+
+def _employee_bounds(company):
+    if not isinstance(company, dict):
+        return None
+    raw = company.get("employee_count")
+    if raw not in (None, ""):
+        if classify_size(raw)[1] == "unknown":
+            return None
+        n = int(raw)
+        return n, n
+    if company.get("manual_override") or company.get("headcount_source") not in {
+        "listing_range", "site_range", "reported_range",
+    }:
+        return None
+    disc = company.get("discovery") if isinstance(company.get("discovery"), dict) else {}
+    lo = company.get("employee_min") if company.get("employee_min") not in (None, "") else disc.get("employee_min")
+    hi = company.get("employee_max") if company.get("employee_max") not in (None, "") else disc.get("employee_max")
+    if classify_size(lo)[1] == "unknown" or classify_size(hi)[1] == "unknown":
+        return None
+    lo, hi = int(lo), int(hi)
+    return (lo, hi) if lo <= hi else None
+
+
+def _is_small_company_30_100(company):
+    bounds = _employee_bounds(company)
+    return bool(bounds and 30 <= bounds[0] and bounds[1] <= 100)
+
+
+def department_match(title, departments, *, company=None):
+    if role_category(title) != "dept_head":
+        return False
+    clauses = re.split(r"\s+(?:&|and|/)\s+|,\s*", title or "", flags=re.I)
+    if len(clauses) > 1:
+        terms = set()
+        for clause in clauses:
+            terms |= _clause_terms(clause)
+        if re.search(r"\bhealth\s+(?:&|and)\s+safety\b", title or "", re.I):
+            terms.add("ehs")
+    else:
+        terms = _clause_terms(title)
+    small_tech = _is_small_company_30_100(company) and (
+        "cto" in terms or (
+            "engineering" in terms and not (terms & (_DISCIPLINE_TERMS | {"sales", "data", "marketing"}))
+        )
+    )
     for dept in departments:
         wanted = _function_terms(dept)
-        if wanted & disciplines:
+        if wanted & _DISCIPLINE_TERMS:
+            if small_tech:
+                return True
             wanted.discard("engineering")
         if terms & wanted:
             return True
@@ -827,7 +1002,7 @@ def department_match(title, departments):
 
 
 def small_company_founder(title, company):
-    return role_category(title) == "founder" and 30 <= int(company.get("employee_count") or 0) <= 100
+    return role_category(title) == "founder" and _is_small_company_30_100(company)
 
 
 def matches_target(title, role, departments=()):
@@ -977,7 +1152,7 @@ def founders_by_domain(jd_rows):
     """Only a founder attribution can legitimately span jobs at the same company."""
     out = defaultdict(list)
     for row in jd_rows:
-        if row.get("domain"):
+        if row.get("domain") and not row.get("restricted"):
             for cand in row.get("candidates", []):
                 if (role_category(cand.get("title")) == "founder"
                         and cand["email"] not in row.get("blocked_emails", ())):
@@ -1051,6 +1226,8 @@ def select_company_contact(
         and (_status_for_host(person, clean, domain, mx_valid, mx_hosts) == "invalid"
              or role_category(person.get("title")) in {"hr", "recruiter"})
     }
+    from outreach_exports import safe_http_url
+
     usable = []
     for person in people:
         email = work_email(person.get("email"), domain, allow_inbox=True)
@@ -1063,12 +1240,19 @@ def select_company_contact(
             continue
         if not (name or linkedin or email) or _EXCLUDED_ROLE_RE.search(title or ""):
             continue
-        usable.append({
+        item = {
             "name": name, "title": title, "email": email,
             "email_status": _status_for_host(person, email, domain, mx_valid, mx_hosts),
             "linkedin_url": linkedin if "/in/" in linkedin else None,
             "provider": person.get("provider") or "site_crawl",
-        })
+        }
+        src_url = safe_http_url(person.get("source_url"))
+        if src_url:
+            item["source_url"] = src_url
+        evidence = str(person.get("evidence") or "").strip()
+        if evidence:
+            item["evidence"] = evidence[:200]
+        usable.append(item)
 
     usable.sort(key=lambda c: _candidate_score(c, target_role, departments), reverse=True)
     primary = {}
@@ -1190,7 +1374,9 @@ def select_job_contact(job, jd, company):
             if role_category(title) != "founder":
                 continue
             kind = "matched"
-        elif source in {"jd_direct", "llm_jd", "manual"} and role_category(title) == "hiring_manager":
+        elif source == "manual" and role_category(title) not in {"hr", "recruiter"} and not _EXCLUDED_ROLE_RE.search(title):
+            kind = "matched"
+        elif source in {"jd_direct", "llm_jd"} and role_category(title) == "hiring_manager":
             kind = "matched"
         elif ((person.get("name") or "").casefold() in manager_names
               and role_category(title) not in {"hr", "recruiter"}):
@@ -1201,7 +1387,7 @@ def select_job_contact(job, jd, company):
             person = {**person, "evidence": evidence}
         elif source == "jd_direct" and title.endswith(" (job listing)"):
             kind = "job_lead"
-        elif department_match(title, [department]) or small_company_founder(title, company):
+        elif department_match(title, [department], company=company) or small_company_founder(title, company):
             kind = "department_lead"
         else:
             continue

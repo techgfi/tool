@@ -17,7 +17,7 @@ from urllib.parse import quote
 import requests
 
 from contact_matching import (
-    company_candidates, department_match, role_category, work_email,
+    company_candidates, department_match, role_category, small_company_founder, work_email,
     _clean_linkedin, _looks_like_person_name,
 )
 from outreach_exports import (
@@ -34,7 +34,7 @@ from outreach_priority import (
     build_company_dept_gaps,
     format_priority_zoho_rows,
 )
-from responsibility import best_fits
+from responsibility import best_fits, scope_match
 from scraper_utils import create_supabase_from_env, retry_call
 
 ZOHO_DC_HOSTS = {
@@ -859,57 +859,69 @@ def _record_email_verdict(bucket, email, status):
             bucket[email_low] = status_low
 
 
-def fetch_company_context(db, page_size=SUPABASE_PAGE_SIZE):
+def fetch_company_context(db, page_size=SUPABASE_PAGE_SIZE, domains=None):
     """Fetch ({domain: discovery}, {domain: {email: 'verified'|'invalid'}}) from company_contacts."""
     if db is None:
         return {}, {}
+    select_fields = (
+        "domain,discovery,primary_email,primary_email_verified,alt_contacts,"
+        "primary_name,primary_title,primary_linkedin_url,source_provider,manual_override"
+    )
     discoveries = {}
     email_statuses = {}
-    offset = 0
+    domain_chunks = None
+    if domains is not None:
+        unique_domains = sorted({str(d or "").strip().lower() for d in domains if str(d or "").strip()})
+        if not unique_domains:
+            return {}, {}
+        domain_chunks = list(_chunked(unique_domains, SUPABASE_UPDATE_CHUNK))
     try:
-        while True:
-            resp = retry_call(
-                lambda o=offset: db.table("company_contacts")
-                .select("domain,discovery,primary_email,primary_email_verified,alt_contacts,primary_name,primary_title,primary_linkedin_url,source_provider,manual_override")
-                .order("domain")
-                .range(o, o + page_size - 1)
-                .execute()
-            )
-            batch = getattr(resp, "data", None) or []
-            for row in batch:
-                if not isinstance(row, dict):
-                    continue
-                domain = str(row.get("domain") or "").strip().lower()
-                if not domain:
-                    continue
-                discovery = row.get("discovery")
-                verdicts = {}
-                if isinstance(discovery, dict):
-                    profiles = [p for p in company_candidates(row) if not p.get("email")
-                                and "/in/" in _clean_linkedin(p.get("linkedin_url"))
-                                and _looks_like_person_name(p.get("name"))]
-                    discoveries[domain] = dict(discovery, profiles=profiles) if profiles else discovery
-                    checks = discovery.get("checks")
-                    if isinstance(checks, dict):
-                        for email_key, verdict in checks.items():
-                            _record_email_verdict(verdicts, email_key, verdict)
-                _record_email_verdict(
-                    verdicts, row.get("primary_email"), row.get("primary_email_verified")
-                )
-                alts = row.get("alt_contacts")
-                if isinstance(alts, list):
-                    for alt in alts:
-                        if isinstance(alt, dict):
-                            _record_email_verdict(
-                                verdicts,
-                                alt.get("email"),
-                                alt.get("email_status") or alt.get("verified"),
-                            )
-                if verdicts:
-                    email_statuses[domain] = verdicts
-            if len(batch) < page_size:
-                break
-            offset += page_size
+        chunks = [None] if domain_chunks is None else domain_chunks
+        for chunk in chunks:
+            offset = 0
+            while True:
+                def _run(o=offset, c=chunk):
+                    query = db.table("company_contacts").select(select_fields)
+                    if c is not None:
+                        query = query.in_("domain", c)
+                    return query.order("domain").range(o, o + page_size - 1).execute()
+
+                resp = retry_call(_run)
+                batch = getattr(resp, "data", None) or []
+                for row in batch:
+                    if not isinstance(row, dict):
+                        continue
+                    domain = str(row.get("domain") or "").strip().lower()
+                    if not domain:
+                        continue
+                    discovery = row.get("discovery")
+                    verdicts = {}
+                    if isinstance(discovery, dict):
+                        profiles = [p for p in company_candidates(row) if not p.get("email")
+                                    and "/in/" in _clean_linkedin(p.get("linkedin_url"))
+                                    and _looks_like_person_name(p.get("name"))]
+                        discoveries[domain] = dict(discovery, profiles=profiles) if profiles else discovery
+                        checks = discovery.get("checks")
+                        if isinstance(checks, dict):
+                            for email_key, verdict in checks.items():
+                                _record_email_verdict(verdicts, email_key, verdict)
+                    _record_email_verdict(
+                        verdicts, row.get("primary_email"), row.get("primary_email_verified")
+                    )
+                    alts = row.get("alt_contacts")
+                    if isinstance(alts, list):
+                        for alt in alts:
+                            if isinstance(alt, dict):
+                                _record_email_verdict(
+                                    verdicts,
+                                    alt.get("email"),
+                                    alt.get("email_status") or alt.get("verified"),
+                                )
+                    if verdicts:
+                        email_statuses[domain] = verdicts
+                if len(batch) < page_size:
+                    break
+                offset += page_size
     except Exception as exc:
         print(
             f"Warning: fetch_company_context failed ({type(exc).__name__}); "
@@ -1124,10 +1136,13 @@ def _format_headcount_evidence(headcount_source, discovery):
 
 def _overlay_review_email_status(row, best_email, review_email, email_statuses):
     email_status = str(row.get("email_status") or row.get("primary_email_verified") or "unknown").strip().lower()
-    if not best_email and review_email and email_status in _OVERLAYABLE_EMAIL_STATUSES:
+    target_email = best_email or review_email
+    if target_email and email_status in _OVERLAYABLE_EMAIL_STATUSES:
         domain_key = str(row.get("domain") or "").strip().lower()
+        if best_email and not work_email(best_email, domain_key):
+            return email_status
         verdict = (
-            (email_statuses.get(domain_key) or {}).get(review_email.lower())
+            (email_statuses.get(domain_key) or {}).get(target_email.lower())
             if isinstance(email_statuses, dict)
             else None
         )
@@ -1458,8 +1473,13 @@ def _profile_rows(rows, discoveries):
             title = person.get("title") or ""
             role = row.get("target_role")
             department = row.get("mapped_department") or row.get("department") or ""
+            if scope_match(title, row.get("location")) is None:
+                continue
             if ((role == "founder" and role_category(title) == "founder")
-                    or (role == "hiring_manager" and department_match(title, [department]))):
+                    or (role == "hiring_manager" and (
+                        department_match(title, [department], company=row)
+                        or small_company_founder(title, row)
+                    ))):
                 yield {**row, "primary_name": person["name"], "primary_title": title,
                        "primary_linkedin_url": _clean_linkedin(person["linkedin_url"]),
                        "source_provider": person.get("provider")}
@@ -1503,6 +1523,14 @@ GAP_FIELDS = ("Gap Key", "Company", "Domain", "Department", "Open Jobs", "Unrest
               "Reason", "Target Role", "Employees", "Score", "Sample Job")
 VERIFIED_FIELDS = ("Email", "Contact Name", "Contact Title", "Company", "Department", "Live Role",
                    "Job URL", "Open Jobs", "LinkedIn", "Evidence", "Source", "First Verified", "Domain")
+_VIEW_INT_FIELDS = {
+    GAPS: frozenset({"Open Jobs", "Unrestricted Jobs", "Score"}),
+    VERIFIED: frozenset({"Open Jobs"}),
+}
+_VIEW_DATE_COLUMNS = {
+    TRACKER: frozenset({"First Seen", "First Verified", "Last Contacted", "Next Follow-up"}),
+    VERIFIED: frozenset({"First Verified"}),
+}
 
 
 def _confirmed_jobs(raw):
@@ -1544,8 +1572,19 @@ def _sheet_index(client, sheets, tab, fields):
         client.worksheet_name = original
 
 
-def _write_view(client, sheets, tab, fields, existing, rows, batch_size, archive=True):
+def _cell_differs(left_val, right_val, *, is_int=False, is_date=False):
+    left = _norm_compare(left_val, is_int=is_int, is_date=is_date)
+    right = _norm_compare(right_val, is_int=is_int, is_date=is_date)
+    if isinstance(left, set) and isinstance(right, set):
+        return not bool(left & right)
+    return left != right
+
+
+def _write_view(client, sheets, tab, fields, existing, rows, batch_size, archive=True,
+                int_fields=None, date_columns=None):
     """Patch only managed values. Never replace human notes, owners or dates."""
+    ints = _VIEW_INT_FIELDS.get(tab, ()) if int_fields is None else int_fields
+    dates = _VIEW_DATE_COLUMNS.get(tab, ()) if date_columns is None else date_columns
     original = client.worksheet_name
     try:
         client.worksheet_name = _find_worksheet(sheets, tab) or tab
@@ -1554,14 +1593,14 @@ def _write_view(client, sheets, tab, fields, existing, rows, batch_size, archive
             old = existing.get(key)
             if old is None:
                 additions.append(row)
-            elif any(_norm_compare(old.get(k)) != _norm_compare(v) for k, v in row.items()):
+            elif any(_cell_differs(old.get(k), v, is_int=(k in ints), is_date=(k in dates)) for k, v in row.items()):
                 updates.append(dict(row, row_index=old["row_index"]))
         if archive:
             for key in existing.keys() - rows.keys():
                 old = existing[key]
                 if tab == VERIFIED:
                     updates.append({**dict.fromkeys(fields, ""), "row_index": old["row_index"]})
-                elif str(old.get("Open Jobs")) != "0":
+                elif _norm_compare(old.get("Open Jobs"), is_int=True) != "0":
                     updates.append({"row_index": old["row_index"], "Open Jobs": 0, "Reason": "Inactive"})
         for chunk in _chunked(additions, batch_size):
             client.add_records(chunk)
@@ -1619,6 +1658,10 @@ def _review_evidence(db, raw, email_statuses):
             row["review_title"] = listing_title(row.get("match_evidence") or "", row.get("review_title"))
 
 
+def _norm_person_name(value):
+    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+
 def _rank_person(row, confirmed_job, fit):
     job = confirmed_job
     if job:
@@ -1628,7 +1671,7 @@ def _rank_person(row, confirmed_job, fit):
                    else "Hiring responsibility documented for the linked opening.")
     elif (fit and row["Email Status"] == "verified" and row["Restricted"] == "No"
           and row["Domain"].lower() == fit[2]["domain"].lower()
-          and row["Contact Name"].strip().casefold() == fit[2]["review_name"].strip().casefold()):
+          and _norm_person_name(row["Contact Name"]) == _norm_person_name(fit[2]["review_name"])):
         score, reason, job = fit
         row.update(Tier="B · Inferred decision-maker" if score >= 80 else "C · Inferred influencer",
                    Score=score, Reason=spreadsheet_value(reason))
@@ -1664,7 +1707,11 @@ def _sync_workspace(client, sheets, raw, priority, records, batch_size, today):
             fresh += 1
         if str(row.get("Domain") or "").lower() in held:
             continue
-        _rank_person(row, confirmed[email][0] if eligible else None, fits.get(email))
+        _rank_person(
+            row,
+            confirmed[email][0] if eligible else None,
+            fits.get((email, str(row.get("Domain") or "").strip().lower())),
+        )
         keep.append((key, row))
         if eligible:
             jobs = confirmed[email]
@@ -1914,13 +1961,18 @@ def sync_jobs_to_zoho(
         if db is None:
             db = _create_supabase_client(cfg)
         raw_rows = fetch_live_job_outreach(db)
-        discoveries, email_statuses = fetch_company_context(db)
+        live_domains = {
+            str(r.get("domain") or "").strip().lower()
+            for r in raw_rows if str(r.get("domain") or "").strip()
+        }
+        discoveries, email_statuses = fetch_company_context(db, domains=live_domains)
 
     workspace = include_priority and not (csv_in or limit or dry_run) and _is_truthy(cfg.get("ZOHO_OUTREACH_VIEWS"))
     if workspace and not discoveries:
         raise ZohoAPIError("Missing company context for live outreach")
     if workspace and not raw_rows:
         raise ZohoAPIError("Refusing empty workspace refresh")
+    sheets = None
     if workspace:
         tabs = [worksheet_name, contacts_tab, priority_tab, TRACKER, VERIFIED, GAPS]
         if len({v.casefold() for v in tabs}) != len(tabs):
@@ -1930,7 +1982,8 @@ def sync_jobs_to_zoho(
                 client_id=cfg["ZOHO_CLIENT_ID"].strip(), client_secret=cfg["ZOHO_CLIENT_SECRET"].strip(),
                 refresh_token=cfg["ZOHO_REFRESH_TOKEN"].strip(), workbook_id=cfg["ZOHO_WORKBOOK_ID"].strip(),
                 worksheet_name=worksheet_name, dc=dc, sleep_fn=sleep_fn)
-        records = _sheet_index(client, client.list_worksheets(), TRACKER, TRACK_FIELDS)
+        sheets = client.list_worksheets()
+        records = _sheet_index(client, sheets, TRACKER, TRACK_FIELDS)
         today = datetime.now(timezone.utc).date()
         blocked, held = _holds(records, today)
         for row in raw_rows:
@@ -1941,6 +1994,7 @@ def sync_jobs_to_zoho(
             if address in blocked or domain in held:
                 row["outreach_restricted"] = True
                 row["match_evidence"] = "Outreach hold from tracker"
+        _review_evidence(db, raw_rows, email_statuses)
 
     sync_ts = datetime.now(timezone.utc).isoformat()
     prepared = _prepare_job_rows(
@@ -1994,8 +2048,6 @@ def sync_jobs_to_zoho(
         "errors": [],
     }
 
-    if workspace:
-        _review_evidence(db, raw_rows, email_statuses)
     priority_input = [*raw_rows, *_profile_rows(raw_rows, discoveries)] if include_priority else []
     priority_mapped = _prepare_priority_rows(priority_input, email_statuses=email_statuses) if include_priority else []
     if include_priority:
@@ -2027,7 +2079,8 @@ def sync_jobs_to_zoho(
         )
 
     expected_headers = [label for label, _ in JOB_SHEET_COLUMNS]
-    sheets = client.list_worksheets()
+    if sheets is None:
+        sheets = client.list_worksheets()
     existing_tab = _find_worksheet(sheets, worksheet_name)
     created_worksheet = False
     initialized_headers = False

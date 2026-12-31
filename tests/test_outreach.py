@@ -1569,3 +1569,111 @@ class MatchingFixesTests(unittest.TestCase):
         self.assertEqual(metrics["email_status_counts"]["verified"], 3)
         self.assertEqual(metrics["verified_matched_count"], 1)
         self.assertEqual(metrics["verified_review_count"], 2)
+
+    def test_hyphenated_apostrophe_names_provenance_restricted_and_aliases(self):
+        from contact_matching import (
+            _JOB_FUNCTIONS, _contact_name, _looks_like_person_name,
+            department_match, extract_jd_contacts, founders_by_domain,
+            select_company_contact, select_job_contact,
+        )
+        import enrichment_report as report
+
+        # Segmented hyphenated and apostrophe names (<= 28 chars per token).
+        for nm in ("Anne-Marie Dupont", "Liam O'Connor", "Jean-Luc Picard", "Mara Al-Mansoor", "Elena O’Brien"):
+            self.assertTrue(_looks_like_person_name(nm), nm)
+        self.assertFalse(_looks_like_person_name("A" * 29 + " Smith"))
+        self.assertFalse(_looks_like_person_name("Alice- Smith"))
+        self.assertEqual(_contact_name("Contact Anne-Marie Dupont, am@northgrid.io", "am@northgrid.io"), "Anne-Marie Dupont")
+
+        # select_company_contact preserves validated source_url and truncated evidence on alt_contacts.
+        picked = select_company_contact(
+            "mid_30_300", "hiring_manager", False,
+            [
+                {"name": "Alice Martin", "title": "Head of Engineering", "email": "alice@northgrid.io",
+                 "provider": "site_crawl", "source_url": f"https://{DOMAIN}/team", "evidence": "Leads grid eng"},
+                {"name": "Bob Lee", "title": "Head of Sales", "email": "bob@northgrid.io",
+                 "provider": "site_crawl", "source_url": f"https://{DOMAIN}/sales", "evidence": "E" * 250},
+                {"name": "Bad Url", "title": "Head of Legal", "email": "bad@northgrid.io",
+                 "provider": "site_crawl", "source_url": "javascript:alert(1)"},
+            ],
+            site_info={"departments": ["Engineering"]}, mx_valid=True, domain=DOMAIN,
+        )
+        alts = {a["email"]: a for a in picked["alt_contacts"]}
+        self.assertEqual(alts["bob@northgrid.io"]["source_url"], f"https://{DOMAIN}/sales")
+        self.assertEqual(len(alts["bob@northgrid.io"]["evidence"]), 200)
+        self.assertNotIn("source_url", alts["bad@northgrid.io"])
+
+        # Restricted clause does not poison HM as recruiter; only recruiter-adjacent LinkedIn dropped.
+        jd = extract_jd_contacts(
+            "Hiring manager: Alice Martin, no recruitment agencies, alice@northgrid.io\n"
+            "https://www.linkedin.com/in/alice-martin\n"
+            "Recruiter: Jo Lin, jo@northgrid.io\n"
+            "https://www.linkedin.com/in/jo-lin",
+            DOMAIN,
+        )
+        self.assertTrue(jd["restricted"])
+        self.assertEqual(jd["candidates"][0]["title"], "Hiring Manager")
+        self.assertEqual(jd["linkedin_urls"], ["https://www.linkedin.com/in/alice-martin"])
+
+        # HTML recruiter block drops only recruiter's anchor.
+        jd_html = extract_jd_contacts(
+            '<p>Recruiter: Jo Lin jo@northgrid.io <a href="https://www.linkedin.com/in/jo-lin">LI</a></p>'
+            '<p>Hiring Manager: Maya Sen maya@northgrid.io <a href="https://www.linkedin.com/in/maya-sen">LI</a></p>',
+            DOMAIN,
+        )
+        self.assertEqual(jd_html["linkedin_urls"], ["https://www.linkedin.com/in/maya-sen"])
+
+        # founders_by_domain skips restricted JD rows.
+        found = founders_by_domain([
+            {"domain": DOMAIN, "restricted": True, "candidates": [{"email": "f1@northgrid.io", "title": "Founder"}]},
+            {"domain": DOMAIN, "restricted": False, "candidates": [{"email": "f2@northgrid.io", "title": "Founder"}]},
+        ])
+        self.assertEqual([c["email"] for c in found[DOMAIN]], ["f2@northgrid.io"])
+
+        # _JOB_FUNCTIONS canonical tokens + extended executive titles + dual-hat VP.
+        for dept_name, _ in _JOB_FUNCTIONS:
+            self.assertTrue(department_match(f"Head of {dept_name}", [dept_name]), dept_name)
+        for title, wanted in [
+            ("Head of Cybersecurity", ["IT"]),
+            ("Head of DevOps", ["Engineering"]),
+            ("Head of Machine Learning", ["Data"]),
+            ("Head of Construction", ["Civil Engineering"]),
+            ("Head of Environment", ["EHS"]),
+            ("SVP Engineering", ["Engineering"]),
+            ("EVP Sales", ["Sales"]),
+            ("CIO", ["IT"]),
+            ("CISO", ["IT"]),
+            ("CPO", ["Product"]),
+            ("CSO", ["Sales"]),
+            ("VP Engineering & Sales", ["Engineering"]),
+            ("VP Engineering & Sales", ["Sales"]),
+        ]:
+            if title not in {"CPO", "CSO"}:
+                self.assertTrue(department_match(title, wanted), (title, wanted))
+        from contact_matching import role_category
+        for exec_t in ("SVP Engineering", "EVP Sales", "CIO", "CPO", "CSO", "CISO"):
+            self.assertEqual(role_category(exec_t), "dept_head", exec_t)
+        self.assertFalse(department_match("Data Engineering Manager", ["Engineering"]))
+
+        # manual_override matches non-"Hiring Manager" leadership titles.
+        manual_head = select_job_contact(
+            listing(), {"domain": DOMAIN},
+            cached(80, manual_override=True, primary_name="Alice Martin",
+                   primary_title="Head of Engineering", primary_email="alice@northgrid.io",
+                   primary_email_verified="verified"),
+        )
+        self.assertEqual(manual_head["match_status"], "matched")
+        self.assertEqual(manual_head["primary_email"], "alice@northgrid.io")
+
+        # enrichment_report keeps highest-priority row per domain and excludes restricted from matches.
+        doc = report.build_report_html([
+            {"source_table": "jobs", "job_id": "1", "domain": DOMAIN, "employee_count": "80",
+             "target_role": "hiring_manager", "match_status": "matched", "primary_email": "alice@northgrid.io",
+             "primary_email_verified": "verified", "primary_email_type": "hiring_manager_jd", "mx_valid": "True"},
+            {"source_table": "jobs", "job_id": "2", "domain": DOMAIN, "employee_count": "80",
+             "target_role": "hiring_manager", "match_status": "matched", "primary_email": "bob@northgrid.io",
+             "primary_email_verified": "verified", "primary_email_type": "hiring_manager_jd",
+             "restricted": "true", "mx_valid": "False"},
+        ])
+        self.assertIn("1 distinct target addresses", doc)
+        self.assertIn("1 verified and unrestricted", doc)

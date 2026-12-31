@@ -135,3 +135,100 @@ def test_web_only_refresh_does_not_stamp_rediscovered_when_no_queries_ran():
         )
     assert mock_web.called
     assert rows[0]["discovery"]["rediscovered_at"] == "2026-01-01T00:00:00+00:00"
+
+
+def test_named_supervisor_and_trailing_reporting_clause_preserved():
+    jd_sup = extract_jd_contacts(
+        "You will report to the VP of Engineering, Alice Martin (alice@northgrid.io)",
+        "northgrid.io",
+    )
+    assert jd_sup["manager_names"] == ["Alice Martin"]
+    assert jd_sup["reporting_titles"] == ["VP of Engineering"]
+    assert jd_sup["candidates"][0]["title"] == "Reporting Manager"
+
+    jd_lead = extract_jd_contacts(
+        "Alice Martin, Head of Electrical Engineering, reporting to VP Operations, alice@northgrid.io",
+        "northgrid.io",
+    )
+    assert jd_lead["candidates"][0]["title"] == "Head of Electrical Engineering (job listing)"
+
+    from contact_matching import listing_title
+    assert listing_title(
+        "Alice Martin, Head of Electrical Engineering, reporting to VP Operations",
+        "Head of",
+    ) == "Head of Electrical Engineering"
+
+    jd_apos = extract_jd_contacts(
+        "Report to the VP of Engineering, Liam O'Connor (liam@northgrid.io)",
+        "northgrid.io",
+    )
+    assert jd_apos["manager_names"] == ["Liam O'Connor"]
+    assert jd_apos["reporting_titles"] == ["VP of Engineering"]
+
+
+def test_small_company_founder_ranges_and_cto_discipline_round_trip():
+    from contact_matching import department_match, small_company_founder
+    range_co = dict(domain="northgrid.io", employee_count=None, employee_min=40, employee_max=80,
+                    headcount_source="reported_range", mx_valid=True,
+                    primary_name="Alice Martin", primary_title="Founder",
+                    primary_email="alice@northgrid.io", primary_email_verified="verified",
+                    source_provider="site_crawl")
+    assert small_company_founder("Founder", range_co) is True
+    assert small_company_founder("Founder", {"employee_count": "30-100"}) is False
+    assert small_company_founder("Founder", dict(range_co, employee_min=20, employee_max=80)) is False
+    decision = select_job_contact(review(), {"domain": range_co["domain"]}, range_co)
+    assert decision["match_status"] == "department_lead"
+    fit = inferred_fit(review(
+        employee_count=None, employee_min=40, employee_max=80,
+        headcount_source="reported_range", review_title="Founder, Nordics",
+    ))
+    assert fit and fit[0] == 60
+
+    co_60 = {"employee_count": 60}
+    co_500 = {"employee_count": 500}
+    assert department_match("CTO", ["Electrical Engineering"], company=co_60) is True
+    assert department_match("Head of Engineering", ["Electrical Engineering"], company=co_60) is True
+    assert department_match("CTO", ["Electrical Engineering"], company=co_500) is False
+    assert department_match("CTO", ["Electrical Engineering"]) is False
+    assert department_match("Head of Mechanical Engineering", ["Electrical Engineering"], company=co_60) is False
+    assert search_plan("Northgrid", [(review(location="Oslo"), {})], "30-100")
+
+
+def test_scope_match_aliases_suffixes_regions_and_conflicts():
+    from responsibility import scope_match
+    cases = [
+        ("Head of Engineering, UK", "London, United Kingdom", True),
+        ("Head of Engineering, United Kingdom", "Manchester, UK", True),
+        ("Head of Engineering, US", "Austin, United States", True),
+        ("Head of Engineering, SE", "Stockholm, Sweden", True),
+        ("Head of Engineering, Deutschland", "Berlin, Germany", True),
+        ("Head of Engineering, Copenhagen", "Copenhagen - Hybrid", True),
+        ("Head of Engineering, Stockholm", "Stockholm (Remote)", True),
+        ("Head of Engineering, DACH", "Munich, Germany", True),
+        ("Head of Engineering, Europe", "Paris, France", True),
+        ("Head of Engineering, EMEA", "Dubai, UAE", True),
+        ("Head of Engineering, India", "Berlin, Germany", None),
+        ("Head of Engineering, DACH", "Stockholm, Sweden", None),
+        ("Head of Engineering, United States", "London, UK", None),
+        ("Head of IT", "Berlin, Germany", False),
+        ("Head of Engineering in Sweden", "Berlin, Germany", None),
+    ]
+    for title, location, expected in cases:
+        assert scope_match(title, location) is expected, (title, location, expected)
+
+
+def test_best_fits_keyed_by_email_and_domain_and_prefers_mapped_department():
+    r_a = review(domain="alpha.io", review_email="lead@shared.io", review_name="Alice Martin",
+                 email_status="verified", title="Technical Specialist", department="Operations",
+                 mapped_department="Electrical Engineering")
+    r_b = review(domain="beta.io", review_email="lead@shared.io", review_name="Bob Smith",
+                 email_status="invalid", restricted=True)
+    # Use domain-valid emails so inferred_fit accepts alpha.io while beta.io shares the email string.
+    r_a["review_email"] = "alice@alpha.io"
+    r_b["review_email"] = "alice@alpha.io"
+    assert inferred_fit(r_a)[0] == 70
+    fits = best_fits([r_a, r_b])
+    assert ("alice@alpha.io", "alpha.io") in fits
+    assert ("alice@alpha.io", "beta.io") not in fits
+    assert "alice@alpha.io" not in fits
+
