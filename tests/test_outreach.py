@@ -455,7 +455,7 @@ class CacheAndCostTests(unittest.TestCase):
             )
         self.assertEqual(
             [r["domain"] for r in results],
-            ["named.io", "tiny.io", "mid.io", "nosize.io", "mega.io"],
+            ["named.io", "tiny.io", "mid.io", "mega.io", "nosize.io"],
         )
 
 
@@ -1444,3 +1444,128 @@ class MatchingFixesTests(unittest.TestCase):
         by_email = {c["primary_email"]: c for c in [ev_res, *ev_res["additional_contacts"]]}
         self.assertIn(f"https://{DOMAIN}/team", by_email[f"maya@{DOMAIN}"]["match_evidence"])
         self.assertNotIn(f"https://{DOMAIN}/other", by_email[f"sam@{DOMAIN}"]["match_evidence"])
+
+    def test_select_job_contact_merges_trusted_provider_verdicts_across_duplicates(self):
+        from contact_matching import select_job_contact
+
+        # Trusted provider "verified" upgrades jd_direct mx_valid without displacing jd_direct priority/type.
+        upgraded = select_job_contact(
+            listing(),
+            {"domain": DOMAIN, "candidates": [{
+                "name": "Maya Sen", "title": "Hiring Manager",
+                "email": f"maya@{DOMAIN}", "provider": "jd_direct",
+            }]},
+            cached(80, alt_contacts=[{
+                "name": "Maya Sen", "title": "VP Sales",
+                "email": f"maya@{DOMAIN}", "email_status": "verified", "provider": "hunter",
+            }]),
+        )
+        self.assertEqual(upgraded["match_status"], "matched")
+        self.assertEqual(upgraded["source_provider"], "jd_direct")
+        self.assertEqual(upgraded["primary_email_type"], "hiring_manager_jd")
+        self.assertEqual(upgraded["primary_email_verified"], "verified")
+        self.assertEqual(upgraded["confidence"], "high")
+
+        # Any trusted provider "invalid" overrides both jd_direct and another provider's "verified".
+        rejected = select_job_contact(
+            listing(),
+            {"domain": DOMAIN, "candidates": [{
+                "name": "Maya Sen", "title": "Hiring Manager",
+                "email": f"maya@{DOMAIN}", "provider": "jd_direct",
+            }]},
+            cached(80, alt_contacts=[
+                {"name": "Maya Sen", "title": "Head of Engineering",
+                 "email": f"maya@{DOMAIN}", "email_status": "verified", "provider": "apollo"},
+                {"name": "Maya Sen", "title": "VP Sales",
+                 "email": f"maya@{DOMAIN}", "email_status": "invalid", "provider": "hunter"},
+            ]),
+        )
+        self.assertEqual(rejected["match_status"], "missing_contact")
+        self.assertIsNone(rejected["primary_email"])
+
+    def test_select_job_contact_manual_override_hiring_manager_and_safety_guards(self):
+        from contact_matching import select_job_contact
+
+        manual = select_job_contact(
+            listing(),
+            {"domain": DOMAIN},
+            cached(
+                80, manual_override=True,
+                primary_name="Maya Sen", primary_title="Hiring Manager",
+                primary_email=f"maya@{DOMAIN}", primary_email_verified="verified",
+                source_provider="apollo",
+            ),
+        )
+        self.assertEqual(manual["match_status"], "matched")
+        self.assertEqual(manual["source_provider"], "manual")
+        self.assertEqual(manual["primary_email_type"], "direct_named")
+        self.assertEqual(manual["primary_email"], f"maya@{DOMAIN}")
+
+        # Unknown role still suppresses both primary_email and review_email even with jd_direct HM.
+        unknown_role = select_job_contact(
+            listing(),
+            {"domain": DOMAIN, "candidates": [{
+                "name": "Maya Sen", "title": "Hiring Manager",
+                "email": f"maya@{DOMAIN}", "email_status": "verified", "provider": "jd_direct",
+            }]},
+            cached(None),
+        )
+        self.assertEqual(unknown_role["match_status"], "missing_headcount")
+        self.assertIsNone(unknown_role["primary_email"])
+        self.assertIsNone(unknown_role["review_email"])
+
+        # Non-dict discovery.checks / email_sources and mixed-case domain do not break matching.
+        robust = select_job_contact(
+            listing(),
+            {"domain": DOMAIN.upper(), "candidates": [{
+                "name": "Maya Sen", "title": "Hiring Manager",
+                "email": f"maya@careers.{DOMAIN}", "provider": "jd_direct",
+            }]},
+            cached(80, mx_valid=False, discovery={
+                "checks": None, "email_sources": "bad",
+                "mx_hosts": {f"careers.{DOMAIN}": True},
+            }),
+        )
+        self.assertEqual(robust["match_status"], "matched")
+        self.assertEqual(robust["primary_email_verified"], "mx_valid")
+
+    def test_select_company_contact_uses_subdomain_mx_hosts(self):
+        from contact_matching import select_company_contact
+
+        cands = [
+            {"name": "Dead Sub", "title": "Head of Engineering",
+             "email": f"dead@bad.{DOMAIN}", "provider": "apollo"},
+            {"name": "Live Sub", "title": "Head of Engineering",
+             "email": f"live@careers.{DOMAIN}", "provider": "apollo"},
+        ]
+        out = select_company_contact(
+            "mid_30_300", "hiring_manager", False, cands,
+            site_info={"departments": ["Engineering"]},
+            mx_valid=False, domain=DOMAIN,
+            mx_hosts={f"bad.{DOMAIN}": False, f"careers.{DOMAIN}": True},
+        )
+        self.assertEqual(out["primary_email"], f"live@careers.{DOMAIN}")
+        self.assertEqual(out["primary_email_verified"], "mx_valid")
+        self.assertIsNone(next(a for a in out["alt_contacts"] if a["name"] == "Dead Sub")["email"])
+
+    def test_priority_summary_metrics_reconciles_verified_matched_vs_review(self):
+        import outreach_priority as op
+
+        rows = [
+            {"source_table": "jobs", "job_id": 1, "domain": "tiny.io", "company_name": "Tiny",
+             "employee_count": 10, "size_bucket": "startup_lt30", "target_role": "founder",
+             "match_status": "matched", "primary_email": "f@tiny.io",
+             "primary_title": "Co-Founder", "primary_email_verified": "verified", "confidence": "high"},
+            {"source_table": "jobs", "job_id": 2, "domain": "big.io", "company_name": "Big",
+             "employee_count": 200, "size_bucket": "mid_30_300", "target_role": "hiring_manager",
+             "match_status": "department_lead", "review_email": "d@big.io",
+             "primary_title": "Head of Engineering", "primary_email_verified": "verified", "confidence": "low"},
+            {"source_table": "jobs", "job_id": 3, "domain": "big.io", "company_name": "Big",
+             "employee_count": 200, "size_bucket": "mid_30_300", "target_role": "hiring_manager",
+             "match_status": "job_lead", "review_email": "j@big.io",
+             "primary_title": "Section Manager", "primary_email_verified": "verified", "confidence": "low"},
+        ]
+        metrics = op.priority_summary_metrics(op.build_priority_queue(rows))
+        self.assertEqual(metrics["email_status_counts"]["verified"], 3)
+        self.assertEqual(metrics["verified_matched_count"], 1)
+        self.assertEqual(metrics["verified_review_count"], 2)

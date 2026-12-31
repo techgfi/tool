@@ -54,6 +54,7 @@ _SOURCE_ALIASES = {
     "jd_consensus": "jd_consensus",
     "jd_direct": "jd_consensus",
     "jd_founder": "jd_consensus",
+    "jd_named_manager": "jd_consensus",
     "jd": "jd_consensus",
     "job_description": "jd_consensus",
     "site_crawl": "site_crawl",
@@ -469,12 +470,33 @@ def _compute_metrics(rows: list[dict[str, Any]], summary: dict[str, Any] | None)
                 key = r["headcount_source"].lower() or "unspecified"
                 headcount_sources[key] += 1
 
+    conflict_domains = headcount_sources.get("conflict", 0) or sum(
+        1 for r in rows if r["headcount_source"].lower() == "conflict"
+    )
+    review_checks = summary_dict.get("review_email_checks")
+    if isinstance(review_checks, dict) and "verified" in review_checks:
+        verified_review_emails = _parse_int(review_checks.get("verified"), 0) or 0
+    else:
+        verified_review_emails = len({
+            r["review_email"].lower() for r in rows
+            if r.get("review_email") and r["primary_email_verified"] == "verified"
+            and r.get("match_status") in {"job_lead", "department_lead"}
+        })
+    priority_dict = summary_dict.get("priority") if isinstance(summary_dict.get("priority"), dict) else {}
+    raw_credits_ep = summary_dict.get("credits_by_endpoint")
+    credits_by_endpoint = (
+        [(str(k), v) for k, v in sorted(raw_credits_ep.items()) if v]
+        if isinstance(raw_credits_ep, dict) else []
+    )
+    companies_processed = _parse_int(summary_dict.get("companies_processed"), None)
+
     return {
         "total_domains": total_domains,
         "jobs_covered": jobs_covered,
         "live_jobs_summary": live_jobs_summary,
         "skipped_no_domain": skipped_no_domain,
         "skipped_fresh": skipped_fresh,
+        "companies_processed": companies_processed,
         "actionable": actionable,
         "direct_emails": direct_emails,
         "any_emails": any_emails,
@@ -485,6 +507,22 @@ def _compute_metrics(rows: list[dict[str, Any]], summary: dict[str, Any] | None)
         "high_conf": high_conf,
         "needs_review": needs_review,
         "missing_headcount": missing_headcount,
+        "conflict_domains": conflict_domains,
+        "verified_review_emails": verified_review_emails,
+        "free_headcount_hits": _parse_int(summary_dict.get("free_headcount_hits"), None),
+        "wikidata_hits": _parse_int(summary_dict.get("wikidata_hits"), None),
+        "spa_cms_hits": _parse_int(summary_dict.get("spa_cms_hits"), None),
+        "web_discovery_hits": _parse_int(summary_dict.get("web_discovery_hits"), None),
+        "hunter_verifications": _parse_int(summary_dict.get("hunter_verifications"), None),
+        "credits_by_endpoint": credits_by_endpoint,
+        "priority_tiers": (
+            dict(sorted(priority_dict["tier_counts"].items()))
+            if isinstance(priority_dict.get("tier_counts"), dict) else {}
+        ),
+        "priority_email_statuses": (
+            dict(sorted(priority_dict["email_status_counts"].items()))
+            if isinstance(priority_dict.get("email_status_counts"), dict) else {}
+        ),
         "error_domains": error_domains,
         "conf_counts": {k: conf_counts.get(k, 0) for k in CONFIDENCE_ORDER},
         "size_counts": {k: size_counts.get(k, 0) for k in SIZE_ORDER},
@@ -743,11 +781,46 @@ def _render_diagnostics(metrics: dict[str, Any], summary: dict[str, Any] | None)
             )
         prov_html = f'<div class="prov-grid">{"".join(items)}</div>'
 
+    if metrics["credits_by_endpoint"]:
+        ep_chips = "".join(
+            f'<span class="hc-chip">{_esc(ep)} <strong>{_esc(val)}</strong></span>'
+            for ep, val in metrics["credits_by_endpoint"]
+        )
+        prov_html += f'<div class="hc-row">{ep_chips}</div>'
+
+    source_chips: list[str] = []
+    denom = metrics.get("companies_processed")
+    for label, key in (
+        ("Free headcount", "free_headcount_hits"),
+        ("Wikidata", "wikidata_hits"),
+        ("SPA/CMS", "spa_cms_hits"),
+        ("Web discovery", "web_discovery_hits"),
+    ):
+        val = metrics.get(key)
+        if val is not None:
+            txt = f"{val}/{denom}" if denom else str(val)
+            source_chips.append(f'<span class="hc-chip">{_esc(label)} <strong>{_esc(txt)}</strong></span>')
+    if metrics.get("hunter_verifications") is not None:
+        source_chips.append(
+            f'<span class="hc-chip">Hunter email-verifier checks <strong>{metrics["hunter_verifications"]}</strong></span>'
+        )
+    for k, v in metrics.get("priority_tiers", {}).items():
+        source_chips.append(f'<span class="hc-chip">{_esc(k)} <strong>{_esc(v)}</strong></span>')
+    for k, v in metrics.get("priority_email_statuses", {}).items():
+        source_chips.append(f'<span class="hc-chip">priority:{_esc(k)} <strong>{_esc(v)}</strong></span>')
+    if source_chips:
+        hc_pills += f'<div class="hc-row">{"".join(source_chips)}</div>'
+
     health_cells = [
         ("Missing headcount", f"{metrics['missing_headcount']:,}", _pct(metrics["missing_headcount"], total), metrics["missing_headcount"] > 0),
+        ("Headcount conflicts", f"{metrics['conflict_domains']:,}", "role conflict", metrics["conflict_domains"] > 0),
         ("Domains with errors", f"{metrics['error_domains']:,}", _pct(metrics["error_domains"], total), metrics["error_domains"] > 0),
         ("MX valid domains", f"{metrics['domains_mx_valid']:,}", _pct(metrics["domains_mx_valid"], total), False),
     ]
+    if metrics["verified_review_emails"] > 0 or isinstance(summary_dict.get("review_email_checks"), dict):
+        health_cells.append(
+            ("Verified review emails", f"{metrics['verified_review_emails']:,}", "role unconfirmed", False)
+        )
     if upsert_errors is not None:
         health_cells.append(("Upsert errors", f"{upsert_errors:,}", "DB write", upsert_errors > 0))
 
@@ -910,8 +983,18 @@ def build_report_html(
                if r.get("match_status") == "matched" and r["primary_email"] and r["queue"] != "research"}
     verified = {r["primary_email"].lower() for r in normalized if r["is_actionable"]}
     if job_mode:
+        review_verified = {
+            r["review_email"].lower() for r in normalized
+            if r.get("queue") == "review_role"
+            and r.get("review_email")
+            and r["primary_email_verified"] == "verified"
+        }
+        conflict_jobs = sum(1 for r in normalized if r["headcount_source"].lower() == "conflict")
         intro = (f'{len(normalized):,} live jobs across {len(domains):,} domains. '
-                 f'{len(matches):,} distinct target addresses, {len(verified):,} verified and unrestricted.')
+                 f'{len(matches):,} distinct target addresses, {len(verified):,} verified and unrestricted, '
+                 f'{len(review_verified):,} verified in review (role unconfirmed).')
+        if conflict_jobs:
+            intro += f' {conflict_jobs:,} headcount-conflict rows.'
     else:
         intro = "Company contacts may cover multiple openings. Check the individual listing before outreach."
 

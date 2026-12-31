@@ -770,7 +770,8 @@ class TestBudgetFallbackAndExports(unittest.TestCase):
 
                 self.assertTrue(apollo.disabled)
                 self.assertEqual(tracker.last_status["apollo"], expected_status)
-                self.assertEqual(tracker.run_spend["hunter"], 1.0)
+                # Unknown role (health failed before org lookup) skips blind Hunter domain-search.
+                self.assertEqual(tracker.run_spend["hunter"], 0.0 if fail_stage == "health" else 1.0)
                 self.assertIsNone(row["primary_email"])
                 self.assertEqual(row["alt_contacts"], [])
                 self.assertEqual(row["confidence"], "none")
@@ -2099,7 +2100,8 @@ class TestEnrichmentHardening(unittest.TestCase):
         self.assertIsNone(ce.extract_headcount_from_text("Join our marketing team of 5 people."))
         self.assertIsNone(ce.extract_headcount_from_text("We work with partners with 15 employees."))
 
-        # Conflicting evidence must leave the count unresolved.
+        # Authoritative counts beat weak prose/JD outliers across the 30 boundary
+        # while keeping the weak claim in discovery.headcount_claims.
         for src in ("wikidata", "snov"):
             with self.subTest(src=src):
                 row = ce.enrich_company(
@@ -2117,7 +2119,8 @@ class TestEnrichmentHardening(unittest.TestCase):
                     precomputed_site={"employee_count": 5, "headcount_source": "site_text"},
                     precomputed_wikidata={},
                 )
-                self.assertEqual((row["employee_count"], row["headcount_source"]), (None, "conflict"))
+                self.assertEqual((row["employee_count"], row["headcount_source"]), (2000, src))
+                self.assertEqual(row["discovery"]["headcount_claims"]["site_text"], [5])
 
         row_wd = ce.enrich_company(
             "wd.io",
@@ -2134,7 +2137,8 @@ class TestEnrichmentHardening(unittest.TestCase):
             precomputed_site={},
             precomputed_wikidata={"qid": "Q1", "employee_count": 5000},
         )
-        self.assertEqual((row_wd["employee_count"], row_wd["headcount_source"]), (None, "conflict"))
+        self.assertEqual((row_wd["employee_count"], row_wd["headcount_source"]), (5000, "wikidata"))
+        self.assertEqual(row_wd["discovery"]["headcount_claims"]["job_description"], [8])
 
         # Subdomain MX False still verifies allowed parent-domain email via parent MX check, capped at 3.
         hunter = MagicMock(disabled=False)
@@ -2368,7 +2372,7 @@ class TestEnrichmentProvenanceGaps(unittest.TestCase):
             self._base_info(existing={"employee_count": 420, "headcount_source": "sec_edgar", "discovery": {"headcount_evidence": prior_ev}}),
             None, None, None,
             precomputed_mx=(True, None),
-            precomputed_site={"employee_count": 8, "headcount_source": "site_text"},
+            precomputed_site={"employee_count": 8, "headcount_source": "site_text", "structured_size_bands": [(1, 10)]},
             precomputed_wikidata={},
         )
         self.assertEqual(conflicted["headcount_source"], "conflict")
@@ -2581,6 +2585,423 @@ class TestEnrichmentProvenanceGaps(unittest.TestCase):
             )
         self.assertEqual([c.args[0] for c in mx_mock.call_args_list], ["careers.acme.io", "broken.acme.io"])
         self.assertEqual(row["discovery"]["mx_hosts"], {"acme.io": False, "careers.acme.io": True})
+
+
+class TestPhase2AuditFixes(unittest.TestCase):
+    def _info(self, **overrides):
+        base = {
+            "company_name": "Acme",
+            "company_website": "https://acme.io",
+            "source_table": "jobs",
+            "jobs_30d": 1,
+            "departments": {"Engineering"},
+        }
+        base.update(overrides)
+        return base
+
+    def test_authoritative_conflict_resilience_and_bounds_preservation(self):
+        # Authoritative >=30 beats weak <30 point & weak llm_size_bands; weak stays in discovery.
+        site_ent = {
+            "employee_count": 12, "headcount_source": "site_text",
+            "free_headcount": {
+                "claims": [
+                    {"source": "nordic_registry", "status": "ok", "count": 19000, "source_url": "https://allabolag.se/1", "raw_text": "19000"},
+                    {"source": "open_role_floor", "status": "ok", "count": None, "min": 35, "max": 5_000_000, "raw_text": "35 roles"},
+                ],
+                "source_statuses": {"nordic_registry": "ok", "open_role_floor": "ok"},
+            },
+        }
+        row = ce.enrich_company(
+            "acme.io", self._info(llm_size_bands={(5, 15)}), None, None, None,
+            precomputed_mx=(True, None), precomputed_site=site_ent, precomputed_wikidata={},
+        )
+        self.assertEqual((row["employee_count"], row["headcount_source"]), (19000, "nordic_registry"))
+        self.assertEqual(row["target_role"], "hiring_manager")
+        self.assertEqual(row["discovery"]["headcount_claims"]["site_text"], [12])
+
+        # Same-side exact count vs open_role_floor sentinel becomes reported_range (no 5_000_000 inflation).
+        site_floor = {
+            "employee_count": 500, "headcount_source": "site_text",
+            "free_headcount": {
+                "claims": [{"source": "open_role_floor", "status": "ok", "count": None, "min": 800, "max": 5_000_000, "raw_text": "800 roles"}],
+                "source_statuses": {"open_role_floor": "ok"},
+            },
+        }
+        r_floor = ce.enrich_company(
+            "acme.io", self._info(), None, None, None,
+            precomputed_mx=(True, None), precomputed_site=site_floor, precomputed_wikidata={},
+        )
+        self.assertEqual(r_floor["headcount_source"], "reported_range")
+        self.assertEqual((r_floor["discovery"]["employee_min"], r_floor["discovery"]["employee_max"]), (500, 800))
+        self.assertEqual(r_floor["size_bucket"], "enterprise_gt300")
+
+        # Genuine authoritative <30 vs >=30 stays conflict, preserves bounds, and blocks paid calls.
+        apollo = MagicMock(disabled=False)
+        site_conf = {
+            "free_headcount": {
+                "claims": [{"source": "companies_house", "status": "ok", "count": 12, "raw_text": "12"}],
+                "source_statuses": {"companies_house": "ok"},
+            },
+        }
+        r_conf = ce.enrich_company(
+            "acme.io", self._info(), apollo, None, None,
+            precomputed_mx=(True, None), precomputed_site=site_conf,
+            precomputed_wikidata={"qid": "Q7", "employee_count": 200},
+        )
+        self.assertEqual(r_conf["headcount_source"], "conflict")
+        self.assertEqual((r_conf["discovery"]["employee_min"], r_conf["discovery"]["employee_max"]), (12, 200))
+        apollo.enrich.assert_not_called()
+
+        # Apollo count outside same-side bounds yields reported_range (not conflict); crossing 30 preserves bounds.
+        ap_same = MagicMock(disabled=False, last_call_attempted=True, last_call_depts=[], last_call_managers=[])
+        ap_same.name = "apollo"
+        ap_same.enrich.return_value = (120, None, [])
+        r_ap = ce.enrich_company(
+            "acme.io", self._info(), ap_same, None, None,
+            precomputed_mx=(True, None),
+            precomputed_site={"free_headcount": {"claims": [{"source": "open_role_floor", "status": "ok", "min": 200, "max": 5_000_000, "raw_text": "200"}]}},
+            precomputed_wikidata={},
+        )
+        self.assertEqual(r_ap["headcount_source"], "reported_range")
+        self.assertEqual((r_ap["discovery"]["employee_min"], r_ap["discovery"]["employee_max"]), (120, 200))
+
+    def test_two_pass_hunter_verify_before_domain_search_and_inline_checks(self):
+        jobs = [
+            {
+                "source_table": "jobs", "job_id": 1, "company_name": "Alpha",
+                "company_website": "https://alpha.io", "title": "Sales Manager",
+                "department": "Sales", "published_at": "2026-12-20", "is_synced": True,
+            },
+            {
+                "source_table": "jobs", "job_id": 2, "company_name": "Beta",
+                "company_website": "https://beta.io", "title": "Engineering Manager",
+                "department": "Engineering", "published_at": "2026-12-20", "is_synced": True,
+            },
+        ]
+        descs = {
+            ("jobs", 2): "For questions contact Engineering Director lead@beta.io.",
+        }
+        existing = {
+            "alpha.io": {
+                "domain": "alpha.io", "employee_count": 80, "headcount_source": "jsonld",
+                "enriched_at": "2026-11-01T00:00:00+00:00",
+                "discovery": {"version": 3, "headcount_claims": {"jsonld": [80]}},
+            },
+            "beta.io": {
+                "domain": "beta.io", "employee_count": 500, "headcount_source": "jsonld",
+                "enriched_at": "2026-11-01T00:00:00+00:00",
+                "discovery": {"version": 3, "headcount_claims": {"jsonld": [500]}},
+            },
+        }
+        tracker = ce.CreditTracker(dry_run=True, limits={"hunter": 1.0})
+        hu_sess = MagicMock()
+
+        def _hu_get(url, params=None, **kw):
+            if url.endswith("/email-verifier"):
+                return _fake_resp(200, {"data": {"status": "valid"}})
+            return _fake_resp(200, {"data": {"emails": [
+                {"first_name": "Pat", "last_name": "Head", "position": "VP Sales",
+                 "value": "pat@alpha.io", "verification": {"status": "valid"}},
+                {"first_name": "Bad", "last_name": "Mail", "position": "Sales Director",
+                 "value": "bad@alpha.io", "verification": {"status": "invalid"}},
+            ]}})
+
+        hu_sess.get.side_effect = _hu_get
+        hunter = ce.HunterProvider("hk", tracker, session=hu_sess)
+        with patch.object(ce, "check_mx_details", return_value=(True, "Google", [])):
+            results, _, summary = ce._run_enrichment_core(
+                jobs, descs, existing,
+                dry_run=True, skip_site_crawl=True, skip_wikidata=True,
+                skip_free_headcount=True, skip_web_discovery=True, skip_llm=True,
+                max_workers=1, hunter=hunter, tracker=tracker,
+                now=datetime(2026, 12, 30, 12, tzinfo=timezone.utc),
+            )
+        # Verify ran on beta.io job_lead BEFORE alpha.io could spend 1.0 cr on domain-search.
+        by_dom = {r["domain"]: r for r in results}
+        self.assertEqual(by_dom["beta.io"]["discovery"]["checks"], {"lead@beta.io": "valid"})
+        self.assertEqual(summary["credits_by_endpoint"], {"hunter:email-verifier": 0.5})
+        self.assertEqual(summary["hunter_verifications"], 1)
+        self.assertIn("review_email_checks", summary)
+        self.assertIn("restricted_review_emails", summary)
+        self.assertIn("job_queues_expanded", summary)
+
+        # Inline Hunter domain-search verdicts populate discovery.checks without overwriting existing.
+        h_inline = MagicMock(disabled=False, last_call_attempted=True, last_call_depts=["Sales"], last_call_managers=[])
+        h_inline.name = "hunter"
+        h_inline.verify_email.return_value = None
+        h_inline.enrich.return_value = [
+            {"name": "Pat", "title": "VP Sales", "email": "pat@alpha.io", "email_status": "valid", "provider": "hunter"},
+            {"name": "Bad", "title": "Sales Director", "email": "bad@alpha.io", "email_status": "invalid", "provider": "hunter"},
+            {"name": "Keep", "title": "Head of Sales", "email": "keep@alpha.io", "email_status": "valid", "provider": "hunter"},
+        ]
+        r_inline = ce.enrich_company(
+            "alpha.io",
+            self._info(departments={"Sales"}, search_departments=["Sales"],
+                       existing={"discovery": {"checks": {"keep@alpha.io": "invalid"}}}),
+            None, h_inline, None,
+            precomputed_mx=(True, None),
+            precomputed_site={"employee_count": 80, "headcount_source": "jsonld"},
+            precomputed_wikidata={},
+        )
+        self.assertEqual(r_inline["discovery"]["checks"], {
+            "keep@alpha.io": "invalid", "pat@alpha.io": "verified", "bad@alpha.io": "invalid",
+        })
+
+        # Verifier uses full info["departments"] (not search_departments) and skips domain-search on unknown role.
+        h_unk = MagicMock(disabled=False)
+        h_unk.name = "hunter"
+        ce.enrich_company(
+            "unk.io", self._info(), None, h_unk, None,
+            precomputed_mx=(True, None), precomputed_site={}, precomputed_wikidata={},
+        )
+        h_unk.enrich.assert_not_called()
+
+        h_full = MagicMock(disabled=False, last_call_attempted=False, last_call_depts=[], last_call_managers=[])
+        h_full.name = "hunter"
+        h_full.verify_email.return_value = "valid"
+        h_full.enrich.return_value = []
+        ce.enrich_company(
+            "full.io",
+            self._info(departments={"Engineering", "Sales"}, search_departments=["Sales"]),
+            None, h_full, None,
+            precomputed_mx=(True, None),
+            precomputed_site={
+                "employee_count": 80, "headcount_source": "jsonld",
+                "people": [{"name": "Eng Lead", "title": "Head of Engineering", "email": "eng@full.io", "provider": "site_crawl"}],
+            },
+            precomputed_wikidata={},
+        )
+        h_full.verify_email.assert_called_once_with("eng@full.io")
+
+    def test_paid_gates_priority_apollo_retry_name_matching_and_telemetry(self):
+        # Dead MX blocks Apollo, Hunter domain-search, and Snov.
+        ap, hu, sn = MagicMock(disabled=False), MagicMock(disabled=False), MagicMock(disabled=False)
+        ce.enrich_company(
+            "dead.io", self._info(), ap, hu, sn,
+            precomputed_mx=(False, None), precomputed_site={}, precomputed_wikidata={},
+        )
+        ap.enrich.assert_not_called()
+        hu.enrich.assert_not_called()
+        sn.enrich.assert_not_called()
+
+        # Priority order places enterprise_gt300 ahead of unknown.
+        ent_item = ("ent.io", {"jobs_30d": 1, "manager_names": [], "existing": {"employee_count": 500}})
+        unk_item = ("unk.io", {"jobs_30d": 9, "manager_names": [], "existing": {}})
+        self.assertEqual([d for d, _ in sorted([unk_item, ent_item], key=ce._domain_priority_key)], ["ent.io", "unk.io"])
+
+        # Apollo _call leaves last_call_attempted=False on 500/422 and True on 404 (org) / 200; tracks endpoint spend.
+        tracker = ce.CreditTracker(dry_run=True, limits={"apollo": 10})
+        sess = MagicMock()
+        sess.get.side_effect = [
+            _fake_resp(200, {"is_logged_in": True}),
+            _fake_resp(404, {}),
+        ]
+        sess.post.side_effect = [
+            _fake_resp(500, {}),
+            _fake_resp(422, {}),
+            _fake_resp(404, {}),
+            _fake_resp(200, {"match_confidence": "high", "person": {
+                "name": "María J. García", "title": "VP Sales", "email": "maria@acme.io",
+                "email_status": "verified", "organization": {"primary_domain": "acme.io"},
+            }}),
+        ]
+        provider = ce.ApolloProvider("ak", tracker, session=sess)
+        provider._call("people/match", {"name": "Maria Garcia"}, "match")
+        self.assertFalse(provider.last_call_attempted)
+        provider._call("people/match", {"name": "Maria Garcia"}, "match")
+        self.assertFalse(provider.last_call_attempted)
+        provider._call("people/match", {"name": "Maria Garcia"}, "match")
+        self.assertFalse(provider.last_call_attempted)
+        provider._call("organizations/enrich", {"domain": "acme.io"}, "org")
+        self.assertTrue(provider.last_call_attempted)
+        cand = provider._reveal("acme.io", name="Maria Garcia")
+        self.assertIsNotNone(cand)
+        self.assertEqual(cand["email"], "maria@acme.io")
+        self.assertEqual(tracker.run_spend_detail["apollo:people/match"], 4.0)
+        self.assertEqual(tracker.run_spend_detail["apollo:organizations/enrich"], 1.0)
+        self.assertFalse(ce._same_person_name("John Smith", "John Doe"))
+        self.assertFalse(ce._same_person_name("John Smith Jr", "John Davis Jr"))
+        self.assertTrue(ce._same_person_name("John Smith Jr.", "John Smith"))
+        self.assertFalse(ce._same_person_name("Mary-Jane Watson", "Mary Watson"))
+        self.assertFalse(ce._same_person_name("Anna Marie Lee", "Anna Grace Lee"))
+        self.assertTrue(ce._same_person_name("Anna Marie Lee", "Anna M. Lee"))
+
+    def test_preserves_discovery_statuses_and_guards_skip_free_headcount(self):
+        prior_disc = {
+            "version": 3,
+            "free_headcount_statuses": {"wikipedia": "ok"},
+            "web_discovery_statuses": {"github": "ok"},
+            "cms_hints": ["nextjs"],
+            "spa_payload_types": ["next_data"],
+        }
+        row = ce.enrich_company(
+            "wiki.io",
+            self._info(existing={"employee_count": 400, "headcount_source": "wikipedia", "discovery": prior_disc}),
+            None, None, None,
+            precomputed_mx=(True, None), precomputed_site={}, precomputed_wikidata={},
+        )
+        self.assertEqual(row["discovery"]["free_headcount_statuses"], {"wikipedia": "ok"})
+        self.assertEqual(row["discovery"]["web_discovery_statuses"], {"github": "ok"})
+        self.assertEqual(row["discovery"]["cms_hints"], ["nextjs"])
+        self.assertEqual(row["discovery"]["spa_payload_types"], ["next_data"])
+
+        # --skip-free-headcount does NOT invalidate apollo <= 2 rows.
+        jobs = [{
+            "source_table": "jobs", "job_id": 1, "company_name": "Beco",
+            "company_website": "https://letsbeco.com", "title": "Brand Manager",
+            "published_at": "2026-12-20", "is_synced": True,
+        }]
+        stale_row = {
+            "domain": "letsbeco.com", "employee_count": 1, "headcount_source": "apollo",
+            "manual_override": False, "enriched_at": "2026-12-28T00:00:00+00:00",
+            "discovery": {"version": 3, "paid_attempted_at": "2026-12-28T00:00:00+00:00"},
+        }
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])):
+            res, _, _ = ce._run_enrichment_core(
+                jobs, {}, {"letsbeco.com": stale_row},
+                dry_run=True, skip_site_crawl=True, skip_wikidata=True,
+                skip_free_headcount=True, skip_web_discovery=True, skip_llm=True, max_workers=1,
+                now=datetime(2026, 12, 29, 12, tzinfo=timezone.utc),
+            )
+        self.assertEqual(res, [])
+
+    def test_subdomain_mx_used_by_has_direct_and_prepare_domain(self):
+        # _has_direct honors subdomain mx_hosts (zero paid calls).
+        ap = MagicMock(disabled=False)
+        with patch.object(ce, "check_mx_details", return_value=(True, "Google", [])):
+            row = ce.enrich_company(
+                "acme.io",
+                self._info(), ap, None, None,
+                precomputed_mx=(None, None),
+                precomputed_site={
+                    "employee_count": 10, "headcount_source": "jsonld",
+                    "people": [{"name": "Sam", "title": "Founder", "email": "sam@careers.acme.io", "provider": "site_crawl"}],
+                },
+                precomputed_wikidata={},
+            )
+        ap.enrich.assert_not_called()
+        self.assertEqual(row["discovery"]["mx_hosts"], {"careers.acme.io": True})
+
+        # _prepare_domain honors discovery.mx_hosts when computing covered departments.
+        info = self._info(
+            departments={"Engineering"},
+            openings=[({"department": "Engineering"}, {"candidates": []})],
+        )
+        ce._prepare_domain(info, {
+            "domain": "acme.io", "mx_valid": False,
+            "primary_name": "Eng Head", "primary_title": "Head of Engineering",
+            "primary_email": "eng@careers.acme.io", "primary_email_verified": "mx_valid",
+            "discovery": {"mx_hosts": {"careers.acme.io": True}},
+        })
+        self.assertEqual(info["search_departments"], [])
+
+    def test_phase4_weak_site_bands_step3a_flush_and_restricted_propagation(self):
+        # Prose/unsplit site_bands=(1,20) + weak jd=12 + weak llm_jd=(1,15) + weak prose 50
+        # never veto or widen authoritative nordic_registry=19000 + open_role_floor=(30, 5M).
+        site_3a = {
+            "employee_count": 12, "headcount_source": "site_text",
+            "size_bands": [(1, 20)],
+            "free_headcount": {
+                "claims": [
+                    {"source": "nordic_registry", "status": "ok", "count": 19000, "raw_text": "19000"},
+                    {"source": "open_role_floor", "status": "ok", "min": 30, "max": 5_000_000, "raw_text": "30"},
+                ],
+            },
+        }
+        r_3a = ce.enrich_company(
+            "ent.io",
+            self._info(job_description={12, 50}, listing_bands={(1, 15)}),
+            None, None, None,
+            precomputed_mx=(True, None), precomputed_site=site_3a, precomputed_wikidata={},
+        )
+        self.assertEqual((r_3a["employee_count"], r_3a["headcount_source"]), (19000, "nordic_registry"))
+        self.assertEqual((r_3a["size_bucket"], r_3a["target_role"]), ("enterprise_gt300", "hiring_manager"))
+
+        # crawl_company_site keeps jsonld structured_size_bands separate from prose weak_site_bands.
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Organization","name":"Acme","url":"https://acme.io",'
+            '"numberOfEmployees":{"@type":"QuantitativeValue","minValue":50,"maxValue":200}}'
+            '</script></head><body><p>Company size: 10-20 employees.</p></body></html>'
+        )
+        with patch.object(ce, "_safe_get", side_effect=lambda s, u, **o: (u, html if u.rstrip("/") == "https://acme.io" else "")), \
+             patch.object(ce, "is_safe_public_url", return_value=True):
+            crawled = ce.crawl_company_site("acme.io", "https://acme.io", company_name="Acme")
+        self.assertEqual(crawled["structured_size_bands"], [(50, 200)])
+        self.assertEqual(crawled["weak_site_bands"], [(10, 20)])
+
+        # Step 3b persists ctx rows that gained paid Hunter verdicts in Step 3a even after run_deadline.
+        clock = _FakeClock(start=100.0)
+        saved_domains = []
+        jobs = [{
+            "source_table": "jobs", "job_id": 1, "company_name": "Beta",
+            "company_website": "https://beta.io", "title": "Engineering Manager",
+            "department": "Engineering", "published_at": "2026-12-20", "is_synced": True,
+        }]
+        descs = {("jobs", 1): "Contact Engineering Director lead@beta.io."}
+        existing = {
+            "beta.io": {
+                "domain": "beta.io", "employee_count": 500, "headcount_source": "jsonld",
+                "enriched_at": "2026-11-01T00:00:00+00:00",
+                "discovery": {"version": 3, "headcount_claims": {"jsonld": [500]}},
+            },
+        }
+        tracker = ce.CreditTracker(dry_run=True, limits={"hunter": 2.0})
+        hu_sess = MagicMock()
+
+        def _hu_timeout(url, **kw):
+            clock.advance(20.0)
+            return _fake_resp(200, {"data": {"status": "valid"}})
+
+        hu_sess.get.side_effect = _hu_timeout
+        hunter = ce.HunterProvider("hk", tracker, session=hu_sess)
+        with patch.object(ce, "check_mx_details", return_value=(True, "Google", [])), \
+             patch.object(ce.time, "monotonic", side_effect=clock), \
+             patch.object(ce, "_save_company", side_effect=lambda _d, r, _e: (saved_domains.append(r["domain"]), {**r, "updated_at": "2026-12-30T12:00:00+00:00"})[1]), \
+             patch.object(ce, "_save_jobs", return_value=(1, 0)):
+            res_t, _, sum_t = ce._run_enrichment_core(
+                jobs, descs, existing,
+                dry_run=False, skip_site_crawl=True, skip_wikidata=True,
+                skip_free_headcount=True, skip_web_discovery=True, skip_llm=True,
+                max_workers=1, runtime_budget_sec=10.0, hunter=hunter, tracker=tracker, db=MagicMock(),
+                now=datetime(2026, 12, 30, 12, tzinfo=timezone.utc),
+            )
+        self.assertTrue(sum_t["budget_stopped"])
+        self.assertEqual(saved_domains, ["beta.io"])
+        self.assertEqual(res_t[0]["discovery"]["checks"], {"lead@beta.io": "valid"})
+        self.assertEqual(sum_t["restricted_review_emails"], 0)
+
+        # Propagated recipient_restricted counts toward restricted_review_emails.
+        r_jobs = [
+            {
+                "source_table": "jobs", "job_id": 1, "company_name": "Acme",
+                "company_website": "https://acme.io", "title": "Sales Manager",
+                "department": "Sales", "published_at": "2026-12-20", "is_synced": True,
+            },
+            {
+                "source_table": "jobs", "job_id": 2, "company_name": "Acme",
+                "company_website": "https://acme.io", "title": "Sales Lead",
+                "department": "Sales", "published_at": "2026-12-20", "is_synced": True,
+            },
+        ]
+        r_descs = {("jobs", 1): "No recruitment agencies. Contact VP Sales pat@acme.io."}
+        r_ex = {
+            "acme.io": {
+                "domain": "acme.io", "employee_count": 500, "headcount_source": "jsonld",
+                "mx_valid": True, "enriched_at": "2026-12-29T00:00:00+00:00",
+                "primary_name": "Pat", "primary_title": "VP Sales",
+                "primary_email": "pat@acme.io", "primary_email_verified": "verified",
+                "discovery": {"version": 3, "headcount_claims": {"jsonld": [500]}},
+            },
+        }
+        with patch.object(ce, "check_mx_details", return_value=(True, "Google", [])):
+            _, _, r_sum = ce._run_enrichment_core(
+                r_jobs, r_descs, r_ex,
+                dry_run=True, skip_site_crawl=True, skip_wikidata=True,
+                skip_free_headcount=True, skip_web_discovery=True, skip_llm=True, max_workers=1,
+                now=datetime(2026, 12, 30, 12, tzinfo=timezone.utc),
+            )
+        self.assertEqual(r_sum["restricted_review_emails"], 1)
 
 
 if __name__ == "__main__":

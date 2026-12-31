@@ -3,9 +3,13 @@
 import io
 import unittest
 from contextlib import redirect_stderr
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import yaml
+
+import enrichment_report as er
 import zoho_sync as zs
 
 
@@ -107,7 +111,7 @@ class ZohoProvenanceTests(unittest.TestCase):
         )[0]
         self.assertEqual(
             prepared["evidence"],
-            "Headcount [conflict: apollo=150, site_text=12]",
+            "Headcount [conflict (<30 vs 30+): apollo=150, site_text=12]",
         )
 
     def test_site_and_listing_bands_compact_formatting(self):
@@ -129,6 +133,8 @@ class ZohoProvenanceTests(unittest.TestCase):
         disc = {
             "acme.com": {
                 "reported_bands": [[30, 5_000_000]],
+                "listing_bands": [[30, 5_000_000]],
+                "site_bands": [[10, 20]],
                 "headcount_evidence": {
                     "wikidata": [{"count": None, "min": 30, "max": 5_000_000, "url": None, "raw_text": "2021: 250"}],
                 },
@@ -139,7 +145,92 @@ class ZohoProvenanceTests(unittest.TestCase):
             "2026-12-30T13:00:00+00:00",
             discoveries=disc,
         )[0]
-        self.assertEqual(prepared["evidence"], "Headcount [reported_range: wikidata=30+]")
+        self.assertEqual(
+            prepared["evidence"],
+            "Headcount [reported_range: listing=30+, site=10-20, wikidata=30+]",
+        )
+        site_only_ev = {
+            "acme.com": {
+                "reported_bands": [[30, 5_000_000]],
+                "headcount_evidence": {
+                    "site_text": [{"count": None, "min": 30, "max": 5_000_000, "url": None, "raw_text": None}],
+                },
+            }
+        }
+        self.assertEqual(
+            zs._prepare_job_rows(
+                [_raw_job(headcount_source="reported_range", match_evidence="")],
+                "2026-12-30T13:00:00+00:00",
+                discoveries=site_only_ev,
+            )[0]["evidence"],
+            "Headcount [reported_range: reported=30+, site_text=30+]",
+        )
+
+    def test_conflict_straddles_30_prioritizes_outliers_and_preserves_value(self):
+        disc = {
+            "acme.com": {
+                "headcount_claims": {
+                    "job_description": [12],
+                    "nordic_registry": [19000],
+                    "alpha_mid": [200],
+                    "beta_mid": [300],
+                    "gamma_mid": [400],
+                    "delta_mid": [500],
+                    "epsilon_mid": [600],
+                },
+                "headcount_evidence": {
+                    "job_description": [{"count": 12, "raw_text": "noisy scraped snippet"}],
+                },
+            }
+        }
+        ev = zs._format_headcount_evidence("conflict", disc["acme.com"])
+        self.assertLessEqual(len(ev), 180)
+        self.assertTrue(ev.startswith("Headcount [conflict (<30 vs 30+): "))
+        self.assertIn("nordic_registry=19000", ev)
+        self.assertIn("job_description=12", ev)
+        self.assertTrue(ev.endswith("+2]"))
+        self.assertNotIn("noisy scraped snippet", ev)
+
+        same_side = zs._format_headcount_evidence("conflict", {"headcount_claims": {"a": [100], "b": [500]}})
+        self.assertEqual(same_side, "Headcount [conflict: a=100, b=500]")
+
+        huge_key = "x" * 220
+        trimmed = zs._format_headcount_evidence("conflict", {"headcount_claims": {huge_key: [42]}})
+        self.assertLessEqual(len(trimmed), 180)
+        self.assertIn("=42]", trimmed)
+
+    def test_exact_source_short_raw_text_note_safe(self):
+        row = _raw_job(headcount_source="wikidata", employee_count=120, match_evidence="")
+        disc = {
+            "acme.com": {
+                "headcount_evidence": {
+                    "wikidata": [
+                        {
+                            "count": 120,
+                            "url": "https://www.wikidata.org/wiki/Q123",
+                            "raw_text": "P1128=120 (2024)",
+                        }
+                    ]
+                }
+            }
+        }
+        self.assertEqual(
+            zs._prepare_job_rows([row], "2026-12-30T13:00:00+00:00", discoveries=disc)[0]["evidence"],
+            "Headcount [wikidata · https://www.wikidata.org/wiki/Q123 (2024)]",
+        )
+        for bad_note in ("=HYPERLINK('bad')", "user@acme.com", "tag [foo]", "break]here"):
+            with self.subTest(bad_note=bad_note):
+                unsafe = {
+                    "acme.com": {
+                        "headcount_evidence": {
+                            "wikidata": [{"count": 120, "url": None, "raw_text": bad_note}]
+                        }
+                    }
+                }
+                self.assertEqual(
+                    zs._prepare_job_rows([row], "2026-12-30T13:00:00+00:00", discoveries=unsafe)[0]["evidence"],
+                    "Headcount [wikidata]",
+                )
 
     def test_exact_source_appends_valid_url_and_rejects_invalid_urls(self):
         row = _raw_job(headcount_source="sec_edgar", employee_count=4200, match_evidence="")
@@ -273,6 +364,233 @@ class ZohoProvenanceTests(unittest.TestCase):
             summary = zs.sync_jobs_to_zoho(db=db_err, dry_run=True, env=env)
         self.assertEqual(summary["pending_rows"], 1)
         self.assertIn("Warning:", stderr.getvalue())
+
+    def test_fetch_company_context_merges_verdicts_invalid_wins_and_fails_soft(self):
+        db = _FakeDB({
+            "company_contacts": [
+                {
+                    "domain": "Acme.COM",
+                    "discovery": {"checks": {"a@acme.com": "verified", "b@acme.com": "verified", "c@acme.com": "mx_valid"}},
+                    "primary_email": "b@acme.com",
+                    "primary_email_verified": "invalid",
+                    "alt_contacts": [
+                        {"email": "d@acme.com", "email_status": "verified"},
+                        {"email": "e@acme.com", "verified": "invalid"},
+                        {"email": "f@acme.com", "email_status": "unverified"},
+                    ],
+                }
+            ]
+        })
+        discoveries, statuses = zs.fetch_company_context(db)
+        self.assertIn("acme.com", discoveries)
+        self.assertEqual(
+            statuses["acme.com"],
+            {
+                "a@acme.com": "verified",
+                "b@acme.com": "invalid",
+                "d@acme.com": "verified",
+                "e@acme.com": "invalid",
+            },
+        )
+        broken_db = _FakeDB({"company_contacts": RuntimeError("secret@acme.com boom")})
+        stderr = io.StringIO()
+        with patch.object(zs, "retry_call", side_effect=lambda fn: fn()), redirect_stderr(stderr):
+            self.assertEqual(zs.fetch_company_context(broken_db), ({}, {}))
+        self.assertNotIn("secret@acme.com", stderr.getvalue())
+
+    def test_review_email_overlay_and_sort_order(self):
+        statuses = {
+            "acme.com": {
+                "dept_ok@acme.com": "verified",
+                "bad@acme.com": "invalid",
+                "lead_ok@acme.com": "verified",
+            }
+        }
+        rows = [
+            _raw_job(
+                job_id=1, employee_count=200, headcount_source="apollo",
+                match_status="department_lead", email_status="unknown",
+                review_email="dept_unk@acme.com", published_at="2026-12-30", match_evidence="Eng lead",
+            ),
+            _raw_job(
+                job_id=2, employee_count=200, headcount_source="apollo",
+                match_status="department_lead", email_status="unknown",
+                review_email="dept_ok@acme.com", published_at="2026-12-01", match_evidence="Sales lead",
+            ),
+            _raw_job(
+                job_id=3, employee_count=200, headcount_source="apollo",
+                match_status="job_lead", email_status="mx_valid",
+                review_email="lead_mx@acme.com", published_at="2026-12-05", match_evidence="JD lead",
+            ),
+            _raw_job(
+                job_id=4, employee_count=200, headcount_source="apollo",
+                match_status="job_lead", email_status="unknown",
+                review_email="lead_ok@acme.com", published_at="2026-12-01", match_evidence="JD lead",
+            ),
+            _raw_job(
+                job_id=5, employee_count=200, headcount_source="apollo",
+                match_status="department_lead", email_status="unknown",
+                review_email="bad@acme.com", published_at="2026-12-30", match_evidence="Bad",
+            ),
+            _raw_job(
+                job_id=6, employee_count=None, headcount_source="conflict",
+                match_status="missing_headcount", published_at="2026-12-01", match_evidence="Conflict",
+            ),
+            _raw_job(
+                job_id=7, employee_count=200, headcount_source="apollo",
+                match_status="department_lead", email_status="unknown",
+                review_email="dept_ok@acme.com", outreach_restricted=True, published_at="2026-12-20",
+            ),
+        ]
+        # Exclude job 7 from triggering cross-job restriction on dept_ok@acme.com in this test.
+        rows[6]["review_email"] = "restricted_ok@acme.com"
+        statuses["acme.com"]["restricted_ok@acme.com"] = "verified"
+        prepared = zs._prepare_job_rows(rows, "2026-12-30T13:00:00+00:00", email_statuses=statuses)
+        by_id = {r["job_key"]: r for r in prepared}
+
+        # Check role verified dept lead stays honest (never promoted to Target Email / Verified).
+        dept = by_id["jobs/2"]
+        self.assertEqual(dept["queue"], "Check role")
+        self.assertEqual(dept["best_email"], "")
+        self.assertEqual(dept["review_email"], "dept_ok@acme.com")
+        self.assertEqual(dept["email_status"], "verified")
+        self.assertEqual(dept["confidence"], "low")
+        self.assertTrue(dept["evidence"].startswith("[Verified mailbox — role unconfirmed] "))
+
+        # Invalid verdict moves review row to Needs research.
+        self.assertEqual(by_id["jobs/5"]["queue"], "Needs research")
+        self.assertEqual(by_id["jobs/5"]["email_status"], "invalid")
+
+        # Restricted stays Restricted.
+        self.assertEqual(by_id["jobs/7"]["queue"], "Restricted")
+
+        # Sort order inside Check role: job_lead(verified) -> job_lead(mx_valid) -> dept(verified) -> dept(unknown).
+        check_role_keys = [r["job_key"] for r in prepared if r["queue"] == "Check role"]
+        self.assertEqual(check_role_keys, ["jobs/4", "jobs/3", "jobs/2", "jobs/1"])
+
+        # Inside Needs research: conflict sorts ahead of newer non-conflict rows.
+        research_keys = [r["job_key"] for r in prepared if r["queue"] == "Needs research"]
+        self.assertEqual(research_keys[0], "jobs/6")
+
+    def test_sync_jobs_to_zoho_reports_verified_review_and_conflict_counts(self):
+        env = {
+            "ZOHO_CLIENT_ID": "id",
+            "ZOHO_CLIENT_SECRET": "sec",
+            "ZOHO_REFRESH_TOKEN": "tok",
+            "ZOHO_WORKBOOK_ID": "wb",
+        }
+        db = _FakeDB({
+            "v_job_outreach_contacts": [
+                _raw_job(
+                    job_id=1, employee_count=200, headcount_source="apollo",
+                    match_status="department_lead", email_status="unknown",
+                    review_email="vp@acme.com",
+                ),
+                _raw_job(
+                    job_id=2, employee_count=200, headcount_source="apollo",
+                    match_status="department_lead", email_status="unknown",
+                    review_email="vp@acme.com",
+                ),
+                _raw_job(
+                    job_id=3, employee_count=None, headcount_source="conflict",
+                    match_status="missing_headcount",
+                ),
+            ],
+            "company_contacts": [
+                {
+                    "domain": "acme.com",
+                    "discovery": {"checks": {"vp@acme.com": "verified"}},
+                    "primary_email": "vp@acme.com",
+                    "primary_email_verified": "verified",
+                    "alt_contacts": [],
+                }
+            ],
+        })
+        summary = zs.sync_jobs_to_zoho(db=db, dry_run=True, env=env)
+        self.assertEqual(summary["verified_review_emails"], 1)
+        self.assertEqual(summary["conflict_rows"], 1)
+
+    def test_enrichment_report_aliases_diagnostics_and_job_mode_intro(self):
+        self.assertEqual(er._normalize_source("jd_named_manager"), "jd_consensus")
+        rows = [
+            {
+                "source_table": "jobs",
+                "job_id": "1",
+                "domain": "acme.com",
+                "company_name": "Acme",
+                "employee_count": "200",
+                "target_role": "hiring_manager",
+                "match_status": "department_lead",
+                "review_email": "vp@acme.com",
+                "primary_email_verified": "verified",
+                "headcount_source": "apollo",
+                "mx_valid": "True",
+            },
+            {
+                "source_table": "jobs",
+                "job_id": "2",
+                "domain": "beta.com",
+                "company_name": "Beta",
+                "employee_count": "",
+                "target_role": "unknown",
+                "match_status": "missing_headcount",
+                "headcount_source": "conflict",
+                "mx_valid": "True",
+            },
+        ]
+        summary = {
+            "dry_run": False,
+            "companies_processed": 92,
+            "headcount_sources": {"conflict": 1, "apollo": 36},
+            "review_email_checks": {"verified": 3},
+            "free_headcount_hits": 14,
+            "wikidata_hits": 42,
+            "spa_cms_hits": 45,
+            "web_discovery_hits": 0,
+            "hunter_verifications": 0,
+            "credits_by_endpoint": {"hunter:domain-search": 50.0},
+            "priority": {
+                "tier_counts": {"P7_dept_lead_review": 32},
+                "email_status_counts": {"verified": 24},
+            },
+        }
+        html_doc = er.build_report_html(rows, summary=summary)
+        for token in (
+            "1 verified in review (role unconfirmed)",
+            "1 headcount-conflict rows.",
+            "Headcount conflicts",
+            "Verified review emails",
+            "Hunter email-verifier checks",
+            "hunter:domain-search",
+            "P7_dept_lead_review",
+            "14/92",
+        ):
+            self.assertIn(token, html_doc)
+
+    def test_workflow_yaml_valid_and_has_zero_pii_summary_fields(self):
+        wf_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "contact-enrichment.yml"
+        wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        # PyYAML 1.1 loads top-level 'on:' as boolean True.
+        on_section = wf.get("on") or wf.get(True)
+        self.assertIs(on_section["workflow_dispatch"]["inputs"]["skip_paid"]["default"], False)
+        summary_step = next(s for s in wf["jobs"]["enrich"]["steps"] if s.get("name") == "Write job summary")
+        run_script = summary_step["run"]
+        py_src = run_script.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        compile(py_src, "contact-enrichment-summary.py", "exec")
+        for key in (
+            "Hunter email-verifier checks (cached)",
+            "credits_by_endpoint",
+            "review_email_checks",
+            "restricted_review_emails",
+            "job_queues_expanded",
+            "tier_counts",
+            "email_status_counts",
+            "verified_review_emails",
+            "conflict_rows",
+            "email_verified",
+            "size_buckets",
+        ):
+            self.assertIn(key, py_src)
 
 
 if __name__ == "__main__":

@@ -995,9 +995,17 @@ def published_name_matches(domain, people, emails, manager_names, *, allow_found
             yield {**person, "email": email, "email_status": "unverified", "provider": "site_name_match"}
 
 
+def _status_for_host(person, email, domain, mx_valid, mx_hosts):
+    dom = (domain or "").strip().lower()
+    email_host = email.partition("@")[2] if email else ""
+    if email_host and email_host != dom and isinstance(mx_hosts, dict) and isinstance(mx_hosts.get(email_host), bool):
+        return candidate_status({**person, "email": email}, email_host, mx_hosts[email_host])
+    return candidate_status({**person, "email": email}, dom, mx_valid)
+
+
 def select_company_contact(
     size_bucket, target_role, is_fuzzy, candidates, site_info=None,
-    mx_valid=None, mail_provider=None, domain=None,
+    mx_valid=None, mail_provider=None, domain=None, mx_hosts=None,
 ):
     """Cache complete people. A department-level lead still needs job-level evidence."""
     site_info = site_info or {}
@@ -1009,9 +1017,10 @@ def select_company_contact(
             people.append({"email": raw, "title": "Company inbox", "provider": "site_crawl"})
 
     invalid = {
-        _clean_email(person.get("email")) for person in people
-        if person.get("email") and (candidate_status(person, domain, mx_valid) == "invalid"
-                                    or role_category(person.get("title")) in {"hr", "recruiter"})
+        clean for person in people
+        if (clean := _clean_email(person.get("email")))
+        and (_status_for_host(person, clean, domain, mx_valid, mx_hosts) == "invalid"
+             or role_category(person.get("title")) in {"hr", "recruiter"})
     }
     usable = []
     for person in people:
@@ -1027,7 +1036,7 @@ def select_company_contact(
             continue
         usable.append({
             "name": name, "title": title, "email": email,
-            "email_status": candidate_status({**person, "email": email}, domain, mx_valid),
+            "email_status": _status_for_host(person, email, domain, mx_valid, mx_hosts),
             "linkedin_url": linkedin if "/in/" in linkedin else None,
             "provider": person.get("provider") or "site_crawl",
         })
@@ -1119,9 +1128,24 @@ def select_job_contact(job, jd, company):
         outcome["match_status"] = "missing_domain" if not domain else "missing_headcount"
         return outcome
 
+    domain_norm = domain.strip().lower()
     discovery = company.get("discovery") if isinstance(company.get("discovery"), dict) else {}
     mx_hosts = discovery.get("mx_hosts") if isinstance(discovery.get("mx_hosts"), dict) else {}
+    checks = discovery.get("checks") if isinstance(discovery.get("checks"), dict) else {}
+    email_sources = discovery.get("email_sources") if isinstance(discovery.get("email_sources"), dict) else {}
     people = list(jd.get("candidates", ())) + company_candidates(company)
+    provider_verdicts = {}
+    for cand in people:
+        if cand.get("provider") not in {"apollo", "hunter", "snov"}:
+            continue
+        em = work_email(cand.get("email"), domain_norm)
+        if not em:
+            continue
+        s = (checks.get(em) or cand.get("email_status") or "").strip().lower()
+        if s in {"invalid", "bounced", "undeliverable"}:
+            provider_verdicts[em] = "invalid"
+        elif s in {"verified", "valid"} and provider_verdicts.get(em) != "invalid":
+            provider_verdicts[em] = "verified"
     manager_names = {name.casefold() for name in jd.get("manager_names", ())}
     blocked = {
         _clean_email(c.get("email")) for c in people
@@ -1137,7 +1161,7 @@ def select_job_contact(job, jd, company):
             if role_category(title) != "founder":
                 continue
             kind = "matched"
-        elif source in {"jd_direct", "llm_jd"} and role_category(title) == "hiring_manager":
+        elif source in {"jd_direct", "llm_jd", "manual"} and role_category(title) == "hiring_manager":
             kind = "matched"
         elif ((person.get("name") or "").casefold() in manager_names
               and role_category(title) not in {"hr", "recruiter"}):
@@ -1152,17 +1176,17 @@ def select_job_contact(job, jd, company):
             kind = "department_lead"
         else:
             continue
-        email = work_email(person.get("email"), domain)
+        email = work_email(person.get("email"), domain_norm)
         if not email or email in blocked or email in jd.get("blocked_emails", ()):
             continue
-        verdict = discovery.get("checks", {}).get(email)
+        verdict = checks.get(email)
+        pv = provider_verdicts.get(email)
+        own_status = (person.get("email_status") or "").strip().lower()
         if verdict:
             person = {**person, "email_status": verdict}
-        email_host = email.partition("@")[2]
-        if email_host != domain and isinstance(mx_hosts.get(email_host), bool):
-            status = candidate_status({**person, "email": email}, email_host, mx_hosts[email_host])
-        else:
-            status = candidate_status({**person, "email": email}, domain, company.get("mx_valid"))
+        elif pv == "invalid" or (pv == "verified" and own_status not in {"invalid", "bounced", "undeliverable"}):
+            person = {**person, "email_status": pv}
+        status = _status_for_host(person, email, domain_norm, company.get("mx_valid"), mx_hosts)
         if status == "invalid":
             continue
         if source == "site_name_match" and status != "verified":
@@ -1206,7 +1230,7 @@ def select_job_contact(job, jd, company):
             }
             or provider.startswith("spa_")
         ):
-            page = discovery.get("email_sources", {}).get(email) or person.get("source_url")
+            page = email_sources.get(email) or person.get("source_url")
             if page and page not in str(contact["match_evidence"] or ""):
                 contact["match_evidence"] = f"{contact['match_evidence']} · {page}"
         contacts.append(contact)

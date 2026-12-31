@@ -11,6 +11,7 @@ import socket
 import sys
 import threading
 import time
+import unicodedata
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urljoin, urlparse, urlunparse
@@ -1827,6 +1828,45 @@ def _wikidata_entity_claims(claims, prop):
     return [st for st in (claims.get(prop) or []) if st.get("rank") != "deprecated"]
 
 
+_AUTH_HC_SOURCES = frozenset({
+    "wikidata", "snov", "apollo", "jsonld",
+    "sec_edgar", "companies_house", "nordic_registry", "wikipedia",
+})
+_WEAK_HC_SOURCES = frozenset({
+    "site_text", "spa", "company_description", "job_description", "llm_site", "llm_jd",
+})
+
+
+def _same_person_name(a, b):
+    def _tokens(val):
+        norm = unicodedata.normalize("NFKD", str(val or ""))
+        ascii_txt = "".join(ch for ch in norm if not unicodedata.combining(ch)).lower()
+        toks = re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", ascii_txt)
+        if len(toks) >= 2 and toks[0] in {"dr", "prof", "mr", "mrs", "ms", "mx"}:
+            toks = toks[1:]
+        while len(toks) >= 2 and toks[-1] in {"jr", "sr", "ii", "iii", "iv", "v", "phd", "md", "mba"}:
+            toks.pop()
+        return toks
+    ta, tb = _tokens(a), _tokens(b)
+    if not ta or not tb:
+        return False
+    if len(ta) >= 2 and len(tb) >= 2:
+        if ta[0] != tb[0] or ta[-1] != tb[-1]:
+            return False
+        ma, mb = ta[1:-1], tb[1:-1]
+        if ma and mb:
+            if len(ma) != len(mb):
+                return False
+            for x, y in zip(ma, mb):
+                if x == y:
+                    continue
+                if (len(x) == 1 and y.startswith(x)) or (len(y) == 1 and x.startswith(y)):
+                    continue
+                return False
+        return True
+    return ta == tb
+
+
 def _record_headcount_evidence(store, source, *, count=None, lo=None, hi=None, url=None, raw_text=None):
     """Append one bounded, non-empty headcount evidence entry (max 5 per source)."""
     if not source:
@@ -2199,7 +2239,8 @@ def crawl_company_site(
         sources = {}
         structured_counts = set()
         spa_counts = set()
-        bands = set()
+        structured_bands = set()
+        weak_site_bands = set()
         text_counts = set()
         hc_evidence = {}
         pages_fetched = 0
@@ -2241,7 +2282,7 @@ def crawl_company_site(
                 _record_headcount_evidence(hc_evidence, "spa", count=n, url=fallback_url)
             for band in spa_res.get("size_bands") or ():
                 if isinstance(band, (list, tuple)) and len(band) == 2:
-                    bands.add((int(band[0]), int(band[1])))
+                    weak_site_bands.add((int(band[0]), int(band[1])))
             spa_sources = spa_res.get("email_sources") or {}
             for em in spa_res.get("emails") or ():
                 if em not in seen_emails and _matches_company_email_domain(em.split("@", 1)[1], domain):
@@ -2284,7 +2325,7 @@ def crawl_company_site(
             structured_counts.update(jld["headcount_claims"])
             for n in jld["headcount_claims"]:
                 _record_headcount_evidence(hc_evidence, "jsonld", count=n, url=public_url)
-            bands.update(jld["size_bands"])
+            structured_bands.update(jld["size_bands"])
             for li in jld.get("company_linkedin_urls") or ():
                 _add_company_li(li, src="jsonld")
             for em in jld["emails"]:
@@ -2320,8 +2361,8 @@ def crawl_company_site(
                 text_counts.update(page_text_counts)
                 for n in sorted(page_text_counts):
                     _record_headcount_evidence(hc_evidence, "site_text", count=n, url=public_url)
-                bands.update(_size_bands(text))
-                bands.update(_size_bands(jld["meta_text"]))
+                weak_site_bands.update(_size_bands(text))
+                weak_site_bands.update(_size_bands(jld["meta_text"]))
 
             if len(site_excerpt_parts) < 3 and (
                 _HEADCOUNT_ALLOWED_PATH_RE.match(path) or _DISCOVERY_TIER1_RE.search(path)
@@ -2526,7 +2567,9 @@ def crawl_company_site(
             "spa_counts": sorted(spa_counts),
             "text_counts": sorted(text_counts),
             "headcount_evidence": hc_evidence,
-            "size_bands": sorted(bands),
+            "size_bands": sorted(structured_bands | weak_site_bands),
+            "structured_size_bands": sorted(structured_bands),
+            "weak_site_bands": sorted(weak_site_bands),
             "employee_count": emp_count,
             "headcount_source": hc_source,
             "pages_fetched": pages_fetched,
@@ -2556,6 +2599,7 @@ class CreditTracker:
         self.used = {k: 0.0 for k in self.limits}
         self.last_status = {}
         self.run_spend = defaultdict(float)
+        self.run_spend_detail = defaultdict(float)
         self._status_months = {}
         self.available = True
 
@@ -2599,7 +2643,7 @@ class CreditTracker:
     def can_spend(self, provider, cost=1.0):
         return self.available and 0 < cost <= self.remaining(provider)
 
-    def spend(self, provider, cost=1.0, status="reserved"):
+    def spend(self, provider, cost=1.0, status="reserved", endpoint=None):
         """Reserve the worst-case charge before a single billable request.
 
         A lost response may have been charged. Never retry the reservation or
@@ -2631,6 +2675,8 @@ class CreditTracker:
                 return False
         self.used[provider] = total
         self.run_spend[provider] += cost
+        if endpoint:
+            self.run_spend_detail[f"{provider}:{endpoint}"] += cost
         self._status_months[provider] = month
         self.last_status[provider] = status
         return True
@@ -2702,10 +2748,8 @@ class ApolloProvider:
 
     def _call(self, endpoint, payload, stage, *, paid=True):
         self._last_call_ok = False
-        if self.disabled or (paid and not self.tracker.spend(self.name)):
+        if self.disabled or (paid and not self.tracker.spend(self.name, endpoint=endpoint)):
             return {}
-        if paid:
-            self.last_call_attempted = True
         get = endpoint == "organizations/enrich"
         try:
             response = _request_with_retry(
@@ -2714,6 +2758,8 @@ class ApolloProvider:
                 max_retries=0 if paid else 2, allow_redirects=False,
                 **({"params": payload} if get else {"json": payload}),
             )
+            if paid and (response.status_code == 200 or (response.status_code == 404 and stage == "org")):
+                self.last_call_attempted = True
             if response.status_code != 200:
                 if response.status_code in {401, 402, 403, 429}:
                     self.disabled = True
@@ -2741,7 +2787,7 @@ class ApolloProvider:
             return None
         if person_id and person.get("id") and person["id"] != person_id:
             return None
-        if name and (person.get("name") or "").casefold() != name.casefold():
+        if name and not _same_person_name(person.get("name"), name):
             return None
         return self._candidate(person, domain)
 
@@ -2861,7 +2907,7 @@ class HunterProvider:
 
     def _lookup(self, endpoint, cost, params):
         self._last_call_ok = False
-        if self.disabled or not self.tracker.spend(self.name, cost):
+        if self.disabled or not self.tracker.spend(self.name, cost, endpoint=endpoint):
             return {}
         try:
             resp = self.session.get(
@@ -2978,7 +3024,7 @@ class SnovProvider:
     def _task(self, resource, params, prospect_id=""):
         """Start once, then poll the task on Snov's own origin only."""
         self._last_task_ok = False
-        if not self.tracker.spend(self.name):
+        if not self.tracker.spend(self.name, endpoint=f"domain-search{resource}"):
             return {}
         self.last_call_attempted = True
         headers = {"Authorization": f"Bearer {self._token}"}
@@ -3366,7 +3412,7 @@ def _should_process_domain(
 
 
 def _domain_priority_key(item):
-    """Spend limited credits where they convert best: named JD -> <30 -> 30-300 -> unknown -> >300."""
+    """Spend limited credits where they convert best: named JD -> <30 -> 30-300 -> >300 -> unknown."""
     dom, info = item
     existing = info.get("existing") or {}
     bucket = company_size(existing)[0]
@@ -3374,7 +3420,7 @@ def _domain_priority_key(item):
         0 if info.get("manager_names") else
         1 if bucket == "startup_lt30" else
         2 if bucket == "mid_30_300" else
-        3 if bucket == "unknown" else
+        3 if bucket == "enterprise_gt300" else
         4
     )
     return (tier, -info["jobs_30d"], dom)
@@ -3703,12 +3749,9 @@ def _provider_attempt_details(provider, target_role, search_depts, search_manage
     return True, depts, mgrs
 
 
-def enrich_company(
+def _enrich_prepare(
     domain,
     info,
-    apollo,
-    hunter,
-    snov,
     skip_site_crawl=False,
     session=None,
     *,
@@ -3722,7 +3765,7 @@ def enrich_company(
     now=None,
     llm_extractor=None,
 ):
-    """Run free checks + JD consensus + Wikidata + credit-gated API waterfall."""
+    """Prepare free signals, headcount routing, candidates, and subdomain MX cache."""
     errors = list(precomputed_errors or [])
     candidates = list(jd_candidates or [])
 
@@ -3889,12 +3932,15 @@ def enrich_company(
     distinct = {n for counts in claims.values() for n in counts}
     employee_count, headcount_source = None, None
     listing_bands = sorted(set(map(tuple, info.get("listing_bands", ()))) | set(free_hc_listing_bands))
+    weak_listing_bands = set(map(tuple, info.get("listing_bands", ())))
+    auth_listing_bands = set(free_hc_listing_bands)
     site_bands = sorted(set(map(tuple, site_info.get("size_bands") or ())))
-    reported_bands = sorted(
-        set(map(tuple, wikidata_info.get("size_bands") or ()))
-        | set(free_hc_reported_bands)
-        | set(map(tuple, info.get("llm_size_bands") or ()))
-    )
+    auth_site_bands = set(map(tuple, site_info.get("structured_size_bands") or ()))
+    weak_site_bands = set(map(tuple, site_info.get("weak_site_bands") or ())) | (set(site_bands) - auth_site_bands)
+    site_bands = sorted(set(site_bands) | auth_site_bands | weak_site_bands)
+    auth_reported_bands = set(map(tuple, wikidata_info.get("size_bands") or ())) | set(free_hc_reported_bands)
+    weak_reported_bands = set(map(tuple, info.get("llm_size_bands") or ()))
+    reported_bands = sorted(auth_reported_bands | weak_reported_bands)
 
     llm_site_info = None
     if llm_extractor is not None and getattr(llm_extractor, "enabled", False):
@@ -3940,8 +3986,8 @@ def enrich_company(
                     if isinstance(b, (list, tuple)) and len(b) == 2:
                         lo, hi = _parse_int_count(b[0]), _parse_int_count(b[1])
                         if lo and hi and lo <= hi:
-                            reported_bands.append((lo, hi))
-                reported_bands = sorted(set(reported_bands))
+                            weak_reported_bands.add((lo, hi))
+                reported_bands = sorted(auth_reported_bands | weak_reported_bands)
                 for person in llm_site_info.get("people") or ():
                     if isinstance(person, dict):
                         if role_category(person.get("title")) in {"hr", "recruiter"}:
@@ -3954,15 +4000,51 @@ def enrich_company(
 
     prior_source = old.get("headcount_source")
     prior = _parse_int_count(old.get("employee_count"))
-    if (prior and prior_source in {"wikidata", "snov", "apollo", "jsonld", "sec_edgar", "companies_house", "nordic_registry", "wikipedia"}
-            and set(claims) <= {"site_text", "spa", "company_description", "job_description", "llm_site", "llm_jd"}):
+    used_cached_prior = False
+    if (prior and prior_source in _AUTH_HC_SOURCES
+            and set(claims) <= _WEAK_HC_SOURCES):
+        used_cached_prior = True
         if distinct or listing_bands or site_bands or reported_bands:
             claims["cached"] = [prior]
         distinct.add(prior)
         if distinct == {prior}:
             headcount_source = prior_source
+
+    # Authoritative claims/bands decide routing when they agree on one side of 30;
+    # weak prose/LLM/JD claims stay in discovery for auditability without vetoing them.
+    auth_distinct = {
+        n for src, vals in claims.items()
+        if src in _AUTH_HC_SOURCES or src == "cached"
+        for n in vals
+    }
+    auth_bands = [*auth_site_bands, *auth_listing_bands, *auth_reported_bands]
+    auth_band_ok = not auth_bands or max(b[0] for b in auth_bands) <= min(b[1] for b in auth_bands)
+    auth_mins = [*auth_distinct, *(b[0] for b in auth_bands)]
+    auth_maxs = [*auth_distinct, *(b[1] for b in auth_bands)]
+    auth_side = (
+        ("<30" if max(auth_maxs) < 30 else (">=30" if min(auth_mins) >= 30 else None))
+        if (auth_mins and auth_band_ok) else None
+    )
+    if auth_side:
+        if auth_distinct:
+            route_distinct = set(auth_distinct)
+        else:
+            route_distinct = set()
+            for src, vals in claims.items():
+                if src in _WEAK_HC_SOURCES:
+                    route_distinct.update(n for n in vals if (n >= 30 if auth_side == ">=30" else n < 30))
+        eff_bands = [
+            *auth_bands,
+            *(b for b in (weak_site_bands | weak_listing_bands | weak_reported_bands)
+              if (b[0] >= 30 if auth_side == ">=30" else b[1] < 30)),
+        ]
+    else:
+        route_distinct = set(distinct)
+        eff_bands = [*site_bands, *listing_bands, *reported_bands]
+
+    if used_cached_prior:
         prior_ev = prior_discovery.get("headcount_evidence")
-        ev_target = prior_source if distinct == {prior} else "cached"
+        ev_target = prior_source if route_distinct == {prior} else "cached"
         if isinstance(prior_ev, dict) and prior_ev.get(prior_source):
             for ev in prior_ev[prior_source]:
                 if isinstance(ev, dict):
@@ -3973,30 +4055,54 @@ def enrich_company(
                     )
         elif ev_target == "cached":
             _record_headcount_evidence(headcount_evidence, "cached", count=prior)
+
+    def _safe_hi(vals, lo_bound, hi_bound):
+        if hi_bound == 5_000_000 and vals:
+            return max(max(vals), lo_bound)
+        return max(hi_bound, *vals) if vals else hi_bound
+
     bounds = {}
-    if len(distinct) == 1:
-        employee_count, headcount_source = next(iter(distinct)), headcount_source or next(iter(claims))
-    elif distinct and (max(distinct) < 30 or min(distinct) >= 30):
+    if len(route_distinct) == 1:
+        single = next(iter(route_distinct))
+        if used_cached_prior and single == prior:
+            single_src = prior_source
+        else:
+            single_src = next((s for s, vals in claims.items() if single in vals and s in _AUTH_HC_SOURCES), None)
+        employee_count = single
+        headcount_source = headcount_source or single_src or next(s for s, vals in claims.items() if single in vals)
+    elif route_distinct and (max(route_distinct) < 30 or min(route_distinct) >= 30):
         # Different snapshots can still agree on routing. Surface the spread.
         headcount_source = "reported_range"
-        bounds = {"employee_min": min(distinct), "employee_max": max(distinct)}
-    elif distinct:
+        bounds = {"employee_min": min(route_distinct), "employee_max": max(route_distinct)}
+    elif route_distinct:
         headcount_source = "conflict"
-    if all_bands := [*site_bands, *listing_bands, *reported_bands]:
-        lo, hi = max(b[0] for b in all_bands), min(b[1] for b in all_bands)
-        if lo > hi or any(not lo <= n <= hi for n in distinct):
-            bounds = {}
+        bounds = {"employee_min": min(route_distinct), "employee_max": max(route_distinct)}
+    if eff_bands:
+        lo, hi = max(b[0] for b in eff_bands), min(b[1] for b in eff_bands)
+        all_pts = sorted(route_distinct)
+        same_side = bool(
+            (lo >= 30 and (not all_pts or all_pts[0] >= 30))
+            or (hi < 30 and (not all_pts or all_pts[-1] < 30))
+        )
+        if lo > hi:
             employee_count, headcount_source = None, "conflict"
+            b_min = min([*(b[0] for b in eff_bands), *all_pts])
+            bounds = {"employee_min": b_min, "employee_max": _safe_hi(all_pts, max(b[0] for b in eff_bands), max(b[1] for b in eff_bands))}
+        elif any(not lo <= n <= hi for n in route_distinct):
+            employee_count = None
+            headcount_source = "reported_range" if (same_side and headcount_source != "conflict") else "conflict"
+            bounds = {"employee_min": min([lo, *all_pts]), "employee_max": _safe_hi(all_pts, lo, hi)}
         elif not headcount_source:
             bounds = {"employee_min": lo, "employee_max": hi}
             headcount_source = (
-                "site_range" if site_bands else ("reported_range" if reported_bands else "listing_range")
+                "site_range" if site_bands else ("reported_range" if (auth_reported_bands or weak_reported_bands) else "listing_range")
             )
     size_bucket, target_role, is_fuzzy = company_size({
         "employee_count": employee_count, "headcount_source": headcount_source, **bounds,
     })
 
     departments = info.get("search_departments", sorted(info["departments"]))
+    all_depts = sorted(info["departments"])
     manager_names = info.get("manager_names", ())
     reporting_titles = info.get("reporting_titles", ())
 
@@ -4006,12 +4112,10 @@ def enrich_company(
     prior_paid_managers = set(prior_discovery.get("paid_manager_names") or ())
     paid_cooldown_active = _is_recent_iso(prior_paid_at, refresh_days, now)
     is_hm = target_role == "hiring_manager"
-    apollo_ready = bool(apollo and not apollo.disabled)
     new_paid_work = is_hm and (
         bool(set(departments) - prior_paid_depts)
-        or (apollo_ready and bool(set(manager_names) - prior_paid_managers))
+        or bool(set(manager_names) - prior_paid_managers)
     )
-    paid_allowed = headcount_source != "conflict" and (not paid_cooldown_active or new_paid_work)
     search_depts = (
         [d for d in departments if d not in prior_paid_depts]
         if paid_cooldown_active and new_paid_work
@@ -4022,7 +4126,6 @@ def enrich_company(
         if paid_cooldown_active and new_paid_work
         else list(manager_names)
     )
-    hunter_snov_allowed = paid_allowed and not (paid_cooldown_active and new_paid_work and not search_depts)
 
     # A failed verification must make the next provider eligible. Reuse prior
     # verdicts so we never pay twice to verify the same address — and apply them
@@ -4053,13 +4156,12 @@ def enrich_company(
     ))
     candidates = eligible(candidates)
     job_managers = eligible(info.get("job_managers", ()))
+    job_leads = eligible(info.get("job_leads", ()))
     site_info["people"] = site_people
     site_info["email_sources"] = merged_email_sources
 
     email_host_mx_cache = {domain: mx_valid}
-    hunter_ready = bool(hunter and not hunter.disabled)
-    verify_attempts = 0
-    for bucket in (candidates, site_people, job_managers):
+    for bucket in (candidates, site_people, job_managers, job_leads):
         for person in bucket:
             email = work_email(person.get("email"), domain)
             if not email:
@@ -4077,18 +4179,63 @@ def enrich_company(
                         email_host_mx_cache[email_host] = None
                 else:
                     email_host_mx_cache[email_host] = None
-            if not hunter_ready:
+
+    return {
+        "domain": domain, "info": info, "old": old, "prior_discovery": prior_discovery,
+        "errors": errors, "mx_valid": mx_valid, "mail_provider": mail_provider,
+        "site_info": site_info, "free_hc_info": free_hc_info, "web_info": web_info,
+        "company_li_source": company_li_source, "merged_email_sources": merged_email_sources,
+        "blocked": blocked, "claims": claims, "headcount_evidence": headcount_evidence,
+        "employee_count": employee_count, "headcount_source": headcount_source,
+        "listing_bands": listing_bands, "site_bands": site_bands, "reported_bands": reported_bands,
+        "bounds": bounds, "size_bucket": size_bucket, "target_role": target_role, "is_fuzzy": is_fuzzy,
+        "all_depts": all_depts, "manager_names": manager_names, "reporting_titles": reporting_titles,
+        "now": now, "prior_paid_at": prior_paid_at, "prior_paid_depts": prior_paid_depts,
+        "prior_paid_managers": prior_paid_managers, "paid_cooldown_active": paid_cooldown_active,
+        "is_hm": is_hm, "departments": departments, "search_depts": search_depts,
+        "search_managers": search_managers, "checks": checks,
+        "candidates": candidates, "site_people": site_people, "job_managers": job_managers,
+        "job_leads": job_leads, "email_host_mx_cache": email_host_mx_cache,
+        "skip_site_crawl": skip_site_crawl,
+    }
+
+
+def _enrich_verify(ctx, hunter):
+    ctx["verified_this_run"] = False
+    if not hunter or hunter.disabled:
+        return
+    tracker = getattr(hunter, "tracker", None)
+    domain = ctx["domain"]
+    checks = ctx["checks"]
+    email_host_mx_cache = ctx["email_host_mx_cache"]
+    target_role = ctx["target_role"]
+    all_depts = ctx["all_depts"]
+    verify_attempts = 0
+    for bucket in (ctx["candidates"], ctx["site_people"], ctx["job_managers"], ctx["job_leads"]):
+        for person in bucket:
+            if hunter.disabled or (
+                tracker is not None and hasattr(tracker, "can_spend") and not tracker.can_spend("hunter", 0.5)
+            ):
+                return
+            email = work_email(person.get("email"), domain)
+            if not email:
                 continue
             if email in checks:
                 person["email_status"] = checks[email]
                 continue
-            host_mx = email_host_mx_cache[email_host]
+            email_host = email.partition("@")[2]
+            host_mx = email_host_mx_cache.get(email_host)
             if host_mx is not True:
                 continue
+            is_job_lead = (
+                target_role == "hiring_manager"
+                and person.get("provider") == "jd_direct"
+                and str(person.get("title") or "").endswith(" (job listing)")
+            )
             # Check raw normalized status so Hunter can also verify the 6 free
             # routes that candidate_status() caps at "unverified" until checked.
             if (normalize_email_status(person.get("email_status"), email, host_mx) != "mx_valid"
-                    or not matches_target(person.get("title"), target_role, departments)):
+                    or (not is_job_lead and not matches_target(person.get("title"), target_role, all_depts))):
                 continue
             if verify_attempts >= MAX_HUNTER_VERIFICATIONS_PER_DOMAIN:
                 continue
@@ -4097,19 +4244,100 @@ def enrich_company(
             if verdict:
                 checks[email] = verdict
                 person["email_status"] = verdict
+                ctx["verified_this_run"] = True
+
+
+def _enrich_finalize(ctx, apollo, hunter, snov):
+    domain = ctx["domain"]
+    info = ctx["info"]
+    old = ctx["old"]
+    prior_discovery = ctx["prior_discovery"]
+    errors = ctx["errors"]
+    mx_valid = ctx["mx_valid"]
+    mail_provider = ctx["mail_provider"]
+    site_info = ctx["site_info"]
+    free_hc_info = ctx["free_hc_info"]
+    web_info = ctx["web_info"]
+    company_li_source = ctx["company_li_source"]
+    merged_email_sources = ctx["merged_email_sources"]
+    blocked = ctx["blocked"]
+    claims = ctx["claims"]
+    headcount_evidence = ctx["headcount_evidence"]
+    employee_count = ctx["employee_count"]
+    headcount_source = ctx["headcount_source"]
+    listing_bands = ctx["listing_bands"]
+    site_bands = ctx["site_bands"]
+    reported_bands = ctx["reported_bands"]
+    bounds = dict(ctx["bounds"])
+    size_bucket, target_role, is_fuzzy = ctx["size_bucket"], ctx["target_role"], ctx["is_fuzzy"]
+    all_depts = ctx["all_depts"]
+    departments = ctx["departments"]
+    manager_names = ctx["manager_names"]
+    reporting_titles = ctx["reporting_titles"]
+    now = ctx["now"]
+    prior_paid_at = ctx["prior_paid_at"]
+    prior_paid_depts = ctx["prior_paid_depts"]
+    prior_paid_managers = ctx["prior_paid_managers"]
+    paid_cooldown_active = ctx["paid_cooldown_active"]
+    search_depts = ctx["search_depts"]
+    search_managers = ctx["search_managers"]
+    checks = ctx["checks"]
+    candidates = ctx["candidates"]
+    site_people = ctx["site_people"]
+    job_managers = ctx["job_managers"]
+    email_host_mx_cache = ctx["email_host_mx_cache"]
+    skip_site_crawl = ctx["skip_site_crawl"]
+
+    apollo_ready = bool(apollo and not apollo.disabled)
+    new_paid_work = ctx["is_hm"] and (
+        bool(set(departments) - prior_paid_depts)
+        or (apollo_ready and bool(set(manager_names) - prior_paid_managers))
+    )
+    paid_allowed = headcount_source != "conflict" and mx_valid is not False and (not paid_cooldown_active or new_paid_work)
+    hunter_snov_allowed = paid_allowed and not (paid_cooldown_active and new_paid_work and not search_depts)
+
+    def eligible(people):
+        return _apply_email_checks([p for p in people if _clean_email(p.get("email")) not in blocked], checks)
+
+    def _host_mx(email):
+        host = email.partition("@")[2]
+        return email_host_mx_cache.get(host, mx_valid if host == domain else None)
 
     def _has_direct():
-        if (target_role == "hiring_manager" and info.get("all_jobs_have_manager") and mx_valid is True
-                and all(candidate_status(c, domain, mx_valid) in {"verified", "mx_valid"}
+        if (target_role == "hiring_manager" and info.get("all_jobs_have_manager")
+                and all((em := work_email(c.get("email"), domain))
+                        and candidate_status(c, em.partition("@")[2], _host_mx(em)) in {"verified", "mx_valid"}
                         for c in job_managers)):
             return True
-        people = candidates + site_people
+        people = candidates + site_people + eligible(company_candidates(old))
         return any(
             matches_target(c.get("title"), target_role, departments)
-            and work_email(c.get("email"), domain)
-            and candidate_status(c, domain, mx_valid) in {"verified", "mx_valid"}
+            and (em := work_email(c.get("email"), domain))
+            and candidate_status(c, em.partition("@")[2], _host_mx(em)) in {"verified", "mx_valid"}
             for c in people
         )
+
+    def _merge_hc_bounds(count, prov_name):
+        nonlocal employee_count, headcount_source, bounds, hunter_snov_allowed
+        if bounds:
+            b_lo, b_hi = bounds["employee_min"], bounds["employee_max"]
+            same_side = (count >= 30 and b_lo >= 30) or (count < 30 and b_hi < 30)
+            if b_lo <= count <= b_hi:
+                employee_count, headcount_source = count, prov_name
+                bounds = {}
+            elif same_side:
+                hi_cap = max(count, b_lo) if b_hi == 5_000_000 else max(count, b_hi)
+                employee_count, headcount_source = None, "reported_range"
+                bounds = {"employee_min": min(count, b_lo), "employee_max": hi_cap}
+            else:
+                hi_cap = max(count, b_lo) if b_hi == 5_000_000 else max(count, b_hi)
+                employee_count, headcount_source = None, "conflict"
+                bounds = {"employee_min": min(count, b_lo), "employee_max": hi_cap}
+                if prov_name == "apollo":
+                    hunter_snov_allowed = False
+        else:
+            employee_count, headcount_source = count, prov_name
+            bounds = {}
 
     paid_attempted = False
     attempted_depts = set()
@@ -4124,12 +4352,7 @@ def enrich_company(
             if count := _parse_int_count(emp):
                 claims["apollo"] = [count]
                 _record_headcount_evidence(headcount_evidence, "apollo", count=count, raw_text="organizations/enrich")
-                if bounds and not bounds["employee_min"] <= count <= bounds["employee_max"]:
-                    employee_count, headcount_source = None, "conflict"
-                    hunter_snov_allowed = False
-                else:
-                    employee_count, headcount_source = count, "apollo"
-                bounds = {}
+                _merge_hc_bounds(count, "apollo")
             ap_role = classify_size(employee_count)[1]
             ok, d_used, m_used = _provider_attempt_details(apollo, ap_role, search_depts, search_managers)
             if ok:
@@ -4146,9 +4369,18 @@ def enrich_company(
     size_bucket, target_role, is_fuzzy = company_size({
         "employee_count": employee_count, "headcount_source": headcount_source, **bounds,
     })
-    if hunter_snov_allowed and not _has_direct() and hunter and not hunter.disabled:
+    if hunter_snov_allowed and target_role != "unknown" and not _has_direct() and hunter and not hunter.disabled:
         try:
-            candidates.extend(hunter.enrich(domain, target_role, departments=search_depts))
+            hunter_cands = hunter.enrich(domain, target_role, departments=search_depts)
+            for hc in hunter_cands:
+                em = work_email(hc.get("email"), domain)
+                st = (hc.get("email_status") or "").strip().lower()
+                if em and em not in checks:
+                    if st in {"valid", "verified"}:
+                        checks[em] = "verified"
+                    elif st in {"invalid", "bounced", "undeliverable"}:
+                        checks[em] = "invalid"
+            candidates.extend(hunter_cands)
             ok, d_used, m_used = _provider_attempt_details(hunter, target_role, search_depts, ())
             if ok:
                 paid_attempted = True
@@ -4165,12 +4397,10 @@ def enrich_company(
             if target_role == "unknown" and (count := _parse_int_count(snov_emp)):
                 claims["snov"] = [count]
                 _record_headcount_evidence(headcount_evidence, "snov", count=count, raw_text="v2/domain-search")
-                if bounds and not bounds["employee_min"] <= count <= bounds["employee_max"]:
-                    employee_count, headcount_source = None, "conflict"
-                else:
-                    employee_count, headcount_source = count, "snov"
-                bounds = {}
-                size_bucket, target_role, is_fuzzy = classify_size(employee_count)
+                _merge_hc_bounds(count, "snov")
+                size_bucket, target_role, is_fuzzy = company_size({
+                    "employee_count": employee_count, "headcount_source": headcount_source, **bounds,
+                })
             ok, d_used, m_used = _provider_attempt_details(snov, target_role, search_depts, ())
             if ok:
                 paid_attempted = True
@@ -4195,6 +4425,7 @@ def enrich_company(
         mx_valid=mx_valid,
         mail_provider=mail_provider,
         domain=domain,
+        mx_hosts=email_host_mx_cache,
     )
 
     if checks:
@@ -4230,10 +4461,16 @@ def enrich_company(
             "blocked_emails": sorted(blocked),
             "listing_bands": listing_bands, "site_bands": site_bands,
             "reported_bands": reported_bands, **bounds,
-            "free_headcount_statuses": dict(free_hc_info.get("source_statuses") or {}),
-            "web_discovery_statuses": dict(web_info.get("statuses") or {}),
-            "cms_hints": list(site_info.get("cms_hints") or ()),
-            "spa_payload_types": list(site_info.get("spa_payload_types") or ()),
+            "free_headcount_statuses": {
+                **(prior_discovery.get("free_headcount_statuses") or {}),
+                **(free_hc_info.get("source_statuses") or {}),
+            },
+            "web_discovery_statuses": (
+                dict(web_info["statuses"]) if web_info.get("statuses")
+                else dict(prior_discovery.get("web_discovery_statuses") or {})
+            ),
+            "cms_hints": list(site_info.get("cms_hints") or prior_discovery.get("cms_hints") or ()),
+            "spa_payload_types": list(site_info.get("spa_payload_types") or prior_discovery.get("spa_payload_types") or ()),
             "checks": checks,
             "departments": sorted(info["departments"]),
             "manager_names": list(manager_names),
@@ -4245,6 +4482,37 @@ def enrich_company(
         "updated_at": now_iso,
         **picked,
     }
+
+
+def enrich_company(
+    domain,
+    info,
+    apollo,
+    hunter,
+    snov,
+    skip_site_crawl=False,
+    session=None,
+    *,
+    skip_wikidata=False,
+    precomputed_mx=None,
+    precomputed_site=None,
+    precomputed_wikidata=None,
+    jd_candidates=None,
+    precomputed_errors=None,
+    refresh_days=DEFAULT_REFRESH_DAYS,
+    now=None,
+    llm_extractor=None,
+):
+    """Run free checks + JD consensus + Wikidata + credit-gated API waterfall."""
+    ctx = _enrich_prepare(
+        domain, info, skip_site_crawl=skip_site_crawl, session=session,
+        skip_wikidata=skip_wikidata, precomputed_mx=precomputed_mx,
+        precomputed_site=precomputed_site, precomputed_wikidata=precomputed_wikidata,
+        jd_candidates=jd_candidates, precomputed_errors=precomputed_errors,
+        refresh_days=refresh_days, now=now, llm_extractor=llm_extractor,
+    )
+    _enrich_verify(ctx, hunter)
+    return _enrich_finalize(ctx, apollo, hunter, snov)
 
 
 def group_jobs_by_domain(jobs, today=None):
@@ -4316,12 +4584,16 @@ def _normalize_existing(existing):
 def _prepare_domain(info, existing):
     """Plan provider work only for the positions that still need a contact."""
     info["existing"] = existing or {}
-    covered, names, titles, managers = set(), Counter(), Counter(), []
+    covered, names, titles, managers, job_leads = set(), Counter(), Counter(), [], []
     pending = Counter()
     all_covered = True
     for job, jd in info["openings"]:
         direct = [c for c in jd.get("candidates", []) if role_category(c["title"]) == "hiring_manager"]
         managers.extend(direct)
+        job_leads.extend(
+            c for c in jd.get("candidates", [])
+            if c.get("provider") == "jd_direct" and str(c.get("title") or "").endswith(" (job listing)")
+        )
         if direct:
             continue
         all_covered = False
@@ -4329,12 +4601,21 @@ def _prepare_domain(info, existing):
             pending[job["department"]] += 1
         names.update(jd.get("manager_names", []))
         titles.update(jd.get("reporting_titles", []))
+    mx_hosts = (info["existing"].get("discovery") or {}).get("mx_hosts")
+    mx_hosts = mx_hosts if isinstance(mx_hosts, dict) else {}
+    ex_domain = (info["existing"].get("domain") or "").lower()
     for c in company_candidates(info["existing"]):
-        if work_email(c.get("email"), info["existing"].get("domain")) and c.get("email_status") in {"verified", "mx_valid"}:
+        em = work_email(c.get("email"), info["existing"].get("domain"))
+        if not em:
+            continue
+        em_host = em.partition("@")[2]
+        host_mx = mx_hosts.get(em_host) if em_host != ex_domain and isinstance(mx_hosts.get(em_host), bool) else info["existing"].get("mx_valid")
+        status = candidate_status(c, em_host, host_mx) if em_host != ex_domain and isinstance(mx_hosts.get(em_host), bool) else c.get("email_status")
+        if status in {"verified", "mx_valid"}:
             covered.update(d for d in pending if department_match(c.get("title"), [d]))
     info.update(
         blocked_emails=info["openings"][0][1].get("blocked_emails", set()) if info["openings"] else set(),
-        job_managers=managers, all_jobs_have_manager=all_covered,
+        job_managers=managers, job_leads=job_leads, all_jobs_have_manager=all_covered,
         search_departments=[d for d, _ in pending.most_common() if d not in covered],
         manager_names=list(names), reporting_titles=[t for t, _ in titles.most_common()],
     )
@@ -4423,7 +4704,7 @@ def _run_enrichment_core(
         count = _parse_int_count(row.get("employee_count"))
         prior_discovery = row.get("discovery") if isinstance(row.get("discovery"), dict) else {}
         if (not row.get("manual_override") and row.get("headcount_source") == "apollo" and count
-                and ((count <= 2 and not prior_discovery.get("free_headcount_statuses"))
+                and ((count <= 2 and not skip_free_headcount and not prior_discovery.get("free_headcount_statuses"))
                      or (count < 30 and len(info["job_titles"]) > count))):
             invalidated.add(domain)
             existing_map[domain] = {**row, "employee_count": None, "headcount_source": None,
@@ -4631,11 +4912,14 @@ def _run_enrichment_core(
     job_changes = job_errors = 0
     wikidata_hits = 0
     spa_detected = 0
+    # Step 3a: Prepare contexts + run cheap Hunter email-verifier across all ready domains
+    # before Step 3b spends credits on Apollo / Hunter domain-search / Snov.
     ready_todo = [(dom, info) for dom, info in todo if dom in free_results]
-    for idx, (dom, info) in enumerate(ready_todo):
+    prepared_ctxs = []
+    for dom, info in ready_todo:
         if run_deadline is not None and time.monotonic() >= run_deadline:
             budget_stopped = True
-            deferred_domains = len(todo) - len(results) - len(failed_domains)
+            deferred_domains = len(todo) - len(prepared_ctxs)
             print(f"::warning::Soft runtime budget reached; deferring {deferred_domains} remaining domains")
             break
         mx_valid, mail_provider, site_info, wikidata_info, free_errors = free_results[dom]
@@ -4645,12 +4929,9 @@ def _run_enrichment_core(
             wikidata_hits += 1
         if site_info.get("spa_likely"):
             spa_detected += 1
-        row = enrich_company(
+        ctx = _enrich_prepare(
             dom,
             info,
-            apollo=apollo,
-            hunter=hunter,
-            snov=snov,
             skip_site_crawl=skip_site_crawl,
             skip_wikidata=skip_wikidata,
             precomputed_mx=(mx_valid, mail_provider),
@@ -4662,6 +4943,24 @@ def _run_enrichment_core(
             now=now,
             llm_extractor=active_llm,
         )
+        _enrich_verify(ctx, hunter)
+        prepared_ctxs.append((dom, info, ctx))
+
+    # Step 3b: Sequential paid discovery + incremental DB flush per domain.
+    # If the deadline hits mid-run, still persist any ctx that gained paid Hunter verdicts in 3a.
+    for dom, info, ctx in prepared_ctxs:
+        timed_out = run_deadline is not None and time.monotonic() >= run_deadline
+        if timed_out and not ctx.get("verified_this_run"):
+            if not budget_stopped:
+                budget_stopped = True
+                deferred_domains = len(todo) - len(results) - len(failed_domains)
+                print(f"::warning::Soft runtime budget reached; deferring {deferred_domains} remaining domains")
+            continue
+        if timed_out and not budget_stopped:
+            budget_stopped = True
+            deferred_domains = len(todo) - len(results) - len(failed_domains)
+            print(f"::warning::Soft runtime budget reached; flushing remaining verified checks")
+        row = _enrich_finalize(ctx, None, None, None) if timed_out else _enrich_finalize(ctx, apollo, hunter, snov)
         if not dry_run and db is not None:
             try:
                 saved_row = _save_company(db, row, existing_map.get(dom))
@@ -4733,6 +5032,19 @@ def _run_enrichment_core(
         write_priority_gaps_csv(gap_rows, priority_gaps_csv_out)
 
     direct_types = {"founder_or_exec", "hiring_manager_jd", "recruiting_hr", "direct_named"}
+    _status_rank = {"verified": 4, "mx_valid": 3, "unverified": 2, "unknown": 1, "invalid": 0}
+    review_email_status = {}
+    restricted_review_emails = set()
+    for r in job_rows:
+        rem = r.get("review_email")
+        if not rem:
+            continue
+        if r.get("restricted") or r.get("recipient_restricted"):
+            restricted_review_emails.add(rem)
+        st = r.get("primary_email_verified") or "unknown"
+        prev = review_email_status.get(rem)
+        if prev is None or _status_rank.get(st, 0) > _status_rank.get(prev, 0):
+            review_email_status[rem] = st
     summary = {
         "generated_at": now.isoformat(),
         "dry_run": bool(dry_run),
@@ -4746,11 +5058,14 @@ def _run_enrichment_core(
         "matched_by_role": dict(Counter(r["target_role"] for r in primary_rows if r["primary_email"])),
         "job_statuses": dict(Counter(r["match_status"] for r in primary_rows)),
         "job_queues": dict(Counter(r["queue"] for r in primary_rows)),
+        "job_queues_expanded": dict(Counter(r["queue"] for r in job_rows)),
         "verified_unrestricted_emails": sum(r["queue"] == "verified" for r in recipients),
         "restricted_emails": sum(r["restricted"] for r in recipients),
         "restricted_jobs": sum(r["restricted"] for r in primary_rows),
+        "restricted_review_emails": len(restricted_review_emails),
         "review_leads": sum(bool(r["review_email"]) for r in job_rows),
-        "distinct_review_emails": len({r["review_email"] for r in job_rows if r["review_email"]}),
+        "distinct_review_emails": len(review_email_status),
+        "review_email_checks": dict(Counter(review_email_status.values())),
         "jobs_with_multiple_contacts": sum(bool(jd["outreach"].get("additional_contacts")) for jd in jd_rows),
         "target_email_checks": dict(Counter(r["primary_email_verified"] for r in recipients)),
         "companies_exported": len(active),
@@ -4799,6 +5114,7 @@ def _run_enrichment_core(
             "snov": bool(snov and not snov.disabled),
         },
         "credits_spent_this_run": dict(tracker.run_spend) if tracker else {},
+        "credits_by_endpoint": dict(tracker.run_spend_detail) if tracker else {},
         "provider_status": dict(tracker.last_status) if tracker else {},
     }
     if summary_out:

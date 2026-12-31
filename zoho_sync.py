@@ -823,21 +823,38 @@ def fetch_live_job_outreach(db, page_size=SUPABASE_PAGE_SIZE):
 _RANGE_HEADCOUNT_SOURCES = frozenset({
     "reported_range", "site_range", "listing_range", "conflict",
 })
+_WEAK_HEADCOUNT_SOURCES = frozenset({
+    "site_text", "spa", "company_description", "job_description", "llm_site", "llm_jd",
+})
+_EMAIL_STATUS_ORDER = {
+    "verified": 0, "mx_valid": 1, "unverified": 2, "unknown": 3, "": 3, "invalid": 4,
+}
+_MATCH_STATUS_ORDER = {"job_lead": 0, "department_lead": 1}
+_OVERLAYABLE_EMAIL_STATUSES = frozenset({"", "unknown", "unverified", "mx_valid"})
 _MAX_HEADCOUNT_EVIDENCE_SOURCES = 5
 _MAX_HEADCOUNT_EVIDENCE_LEN = 180
 
 
-def fetch_company_discoveries(db, page_size=SUPABASE_PAGE_SIZE):
-    """Fetch {domain: discovery} from company_contacts, failing soft to {} on error."""
+def _record_email_verdict(bucket, email, status):
+    email_low = str(email or "").strip().lower()
+    status_low = str(status or "").strip().lower()
+    if email_low and status_low in {"verified", "invalid"}:
+        if status_low == "invalid" or bucket.get(email_low) != "invalid":
+            bucket[email_low] = status_low
+
+
+def fetch_company_context(db, page_size=SUPABASE_PAGE_SIZE):
+    """Fetch ({domain: discovery}, {domain: {email: 'verified'|'invalid'}}) from company_contacts."""
     if db is None:
-        return {}
-    out = {}
+        return {}, {}
+    discoveries = {}
+    email_statuses = {}
     offset = 0
     try:
         while True:
             resp = retry_call(
                 lambda o=offset: db.table("company_contacts")
-                .select("domain,discovery")
+                .select("domain,discovery,primary_email,primary_email_verified,alt_contacts")
                 .order("domain")
                 .range(o, o + page_size - 1)
                 .execute()
@@ -847,20 +864,46 @@ def fetch_company_discoveries(db, page_size=SUPABASE_PAGE_SIZE):
                 if not isinstance(row, dict):
                     continue
                 domain = str(row.get("domain") or "").strip().lower()
+                if not domain:
+                    continue
                 discovery = row.get("discovery")
-                if domain and isinstance(discovery, dict):
-                    out[domain] = discovery
+                verdicts = {}
+                if isinstance(discovery, dict):
+                    discoveries[domain] = discovery
+                    checks = discovery.get("checks")
+                    if isinstance(checks, dict):
+                        for email_key, verdict in checks.items():
+                            _record_email_verdict(verdicts, email_key, verdict)
+                _record_email_verdict(
+                    verdicts, row.get("primary_email"), row.get("primary_email_verified")
+                )
+                alts = row.get("alt_contacts")
+                if isinstance(alts, list):
+                    for alt in alts:
+                        if isinstance(alt, dict):
+                            _record_email_verdict(
+                                verdicts,
+                                alt.get("email"),
+                                alt.get("email_status") or alt.get("verified"),
+                            )
+                if verdicts:
+                    email_statuses[domain] = verdicts
             if len(batch) < page_size:
                 break
             offset += page_size
     except Exception as exc:
         print(
-            f"Warning: fetch_company_discoveries failed ({type(exc).__name__}); "
-            "continuing without headcount breakdown",
+            f"Warning: fetch_company_context failed ({type(exc).__name__}); "
+            "continuing without company provenance",
             file=sys.stderr,
         )
-        return {}
-    return out
+        return {}, {}
+    return discoveries, email_statuses
+
+
+def fetch_company_discoveries(db, page_size=SUPABASE_PAGE_SIZE):
+    """Fetch {domain: discovery} from company_contacts, failing soft to {} on error."""
+    return fetch_company_context(db, page_size=page_size)[0]
 
 
 def _positive_int(value):
@@ -883,6 +926,41 @@ def _fmt_headcount_band(lo, hi):
     return f"{lo_i}+" if hi_i >= 5_000_000 else f"{lo_i}-{hi_i}"
 
 
+def _short_raw_note(raw_text):
+    """Return a concise, safe note (preferring a 4-digit year) for single-source evidence."""
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw_text or "")).strip()
+    if not text:
+        return ""
+    if m := re.search(r"\b((?:19|20)\d{2})\b", text):
+        return f"({m.group(1)})"
+    if (
+        len(text) <= 24
+        and "http://" not in text.lower()
+        and "https://" not in text.lower()
+        and "<" not in text
+        and ">" not in text
+        and "@" not in text
+        and "[" not in text
+        and "]" not in text
+        and not text.lstrip().startswith(("=", "+", "-", "@"))
+    ):
+        return f"({text})"
+    return ""
+
+
+def _token_bounds(token):
+    if re.fullmatch(r"[1-9][0-9]*", token):
+        n = int(token)
+        return (n, n)
+    if m := re.fullmatch(r"([1-9][0-9]*)\+", token):
+        return (int(m.group(1)), 5_000_000)
+    if m := re.fullmatch(r"([1-9][0-9]*)-([1-9][0-9]*)", token):
+        return (int(m.group(1)), int(m.group(2)))
+    if m := re.fullmatch(r"<=([1-9][0-9]*)", token):
+        return (1, int(m.group(1)))
+    return None
+
+
 def _format_headcount_evidence(headcount_source, discovery):
     """Format the Col V Headcount [...] prefix from optional company_contacts.discovery."""
     source = re.sub(r"\s+", " ", str(headcount_source or "")).strip()
@@ -898,14 +976,24 @@ def _format_headcount_evidence(headcount_source, discovery):
                 if not isinstance(entry, dict):
                     continue
                 url = safe_http_url(entry.get("url"))
+                note = _short_raw_note(entry.get("raw_text"))
                 if url:
+                    if note:
+                        with_note = f"Headcount [{source} · {url} {note}]"
+                        if len(with_note) <= _MAX_HEADCOUNT_EVIDENCE_LEN:
+                            return with_note
                     candidate = f"Headcount [{source} · {url}]"
+                    if len(candidate) <= _MAX_HEADCOUNT_EVIDENCE_LEN:
+                        return candidate
+            for entry in entries:
+                if isinstance(entry, dict) and (note := _short_raw_note(entry.get("raw_text"))):
+                    candidate = f"Headcount [{source} {note}]"
                     if len(candidate) <= _MAX_HEADCOUNT_EVIDENCE_LEN:
                         return candidate
         return f"Headcount [{source}]"
 
     by_source = {}
-    evidence_bands = set()
+    reported_ev_bands = set()
 
     def add(key, token):
         clean_key = re.sub(r"\s+", " ", str(key or "")).strip()
@@ -931,11 +1019,13 @@ def _format_headcount_evidence(headcount_source, discovery):
                 add(key, str(n))
             elif (band := _fmt_headcount_band(entry.get("min"), entry.get("max"))):
                 add(key, band)
-                evidence_bands.add(band)
+                if str(key or "").strip().lower() not in {"site_text", "spa", "listing"}:
+                    reported_ev_bands.add(band)
             elif (lo := _positive_int(entry.get("min"))) is not None:
                 token = f"{lo}+"
                 add(key, token)
-                evidence_bands.add(token)
+                if str(key or "").strip().lower() not in {"site_text", "spa", "listing"}:
+                    reported_ev_bands.add(token)
             elif (hi := _positive_int(entry.get("max"))) is not None:
                 add(key, f"<={hi}")
 
@@ -950,8 +1040,12 @@ def _format_headcount_evidence(headcount_source, discovery):
         for item in bands:
             if not isinstance(item, (list, tuple)) or len(item) != 2:
                 continue
-            if (band := _fmt_headcount_band(item[0], item[1])) and band not in evidence_bands:
-                add(label, band)
+            band = _fmt_headcount_band(item[0], item[1])
+            if not band:
+                continue
+            if field == "reported_bands" and band in reported_ev_bands:
+                continue
+            add(label, band)
 
     if not by_source:
         return f"Headcount [{source}]"
@@ -960,11 +1054,33 @@ def _format_headcount_evidence(headcount_source, discovery):
         m = re.search(r"\d+", tok)
         return (int(m.group(0)) if m else 0, tok)
 
+    all_bounds = [b for vs in by_source.values() for t in vs if (b := _token_bounds(t))]
+    straddles_30 = bool(
+        source == "conflict"
+        and any(lo < 30 for lo, _ in all_bounds)
+        and any(hi >= 30 for _, hi in all_bounds)
+    )
+    if source == "conflict" and all_bounds:
+        min_lo = min(lo for lo, _ in all_bounds)
+        max_hi = max(hi for _, hi in all_bounds)
+
+        def _src_key(item):
+            key, tokens = item
+            bs = [b for t in tokens if (b := _token_bounds(t))]
+            is_outlier = any(lo == min_lo or hi == max_hi for lo, hi in bs)
+            is_weak = key in _WEAK_HEADCOUNT_SOURCES
+            return (0 if is_outlier else 1, 1 if is_weak else 0, key)
+
+        ordered = sorted(by_source.items(), key=_src_key)
+    else:
+        ordered = sorted(by_source.items())
+
     items = [
         f"{key}={'/'.join(sorted(tokens, key=_tok_key))}"
-        for key, tokens in sorted(by_source.items())
+        for key, tokens in ordered
     ]
-    prefix = f"Headcount [{source}: "
+    label = "conflict (<30 vs 30+)" if straddles_30 else source
+    prefix = f"Headcount [{label}: "
     suffix = "]"
     shown = []
     total = len(items)
@@ -974,8 +1090,12 @@ def _format_headcount_evidence(headcount_source, discovery):
         candidate = prefix + ", ".join(shown + [item]) + tail + suffix
         if len(candidate) > _MAX_HEADCOUNT_EVIDENCE_LEN:
             if not shown:
-                room = max(0, _MAX_HEADCOUNT_EVIDENCE_LEN - len(prefix) - len(tail) - len(suffix) - 3)
-                shown.append(item[:room] + "...")
+                max_item = max(0, _MAX_HEADCOUNT_EVIDENCE_LEN - len(prefix) - len(tail) - len(suffix))
+                eq = item.find("=")
+                val_part = item[eq:] if eq != -1 else ""
+                room = max(0, max_item - len(val_part) - 3)
+                trimmed = (item[:room] + "..." + val_part) if room > 0 and len(val_part) + 3 < max_item else item[:max_item]
+                shown.append(trimmed)
             break
         shown.append(item)
     rem = total - len(shown)
@@ -983,7 +1103,7 @@ def _format_headcount_evidence(headcount_source, discovery):
     return prefix + ", ".join(shown) + tail + suffix
 
 
-def _prepare_job_rows(raw_rows, synced_at_iso, discoveries=None):
+def _prepare_job_rows(raw_rows, synced_at_iso, discoveries=None, email_statuses=None):
     """Dedupe by listing and contact position, classify queues via outreach_exports, and sort."""
     by_key = {}
     for raw in raw_rows or []:
@@ -1001,9 +1121,23 @@ def _prepare_job_rows(raw_rows, synced_at_iso, discoveries=None):
     for row in by_key.values():
         emp_raw = row.get("employee_count")
         emp_parsed = _sanitize_cell(emp_raw, is_int=True, neutralize_formula=False)
+        best_email = str(row.get("best_email") or row.get("primary_email") or "").strip()
+        review_email = str(row.get("review_email") or "").strip()
+        email_status = str(row.get("email_status") or row.get("primary_email_verified") or "unknown").strip().lower()
+        if not best_email and review_email and email_status in _OVERLAYABLE_EMAIL_STATUSES:
+            domain_key = str(row.get("domain") or "").strip().lower()
+            verdict = (
+                (email_statuses.get(domain_key) or {}).get(review_email.lower())
+                if isinstance(email_statuses, dict)
+                else None
+            )
+            if verdict in {"verified", "invalid"}:
+                email_status = verdict
         work_rows.append({
             **row,
             "employee_count": emp_parsed if isinstance(emp_parsed, int) else emp_raw,
+            "email_status": email_status,
+            "primary_email_verified": email_status,
             "restricted": _is_truthy(row.get("restricted")) or _is_truthy(row.get("outreach_restricted")),
         })
     annotate_queue(work_rows)
@@ -1016,8 +1150,9 @@ def _prepare_job_rows(raw_rows, synced_at_iso, discoveries=None):
         best_email = str(row.get("best_email") or row.get("primary_email") or "").strip()
         review_email = str(row.get("review_email") or "").strip()
         match_status = str(row.get("match_status") or "pending").strip()
-        email_status = str(row.get("email_status") or row.get("primary_email_verified") or "unknown").strip()
+        email_status = str(wrow.get("email_status") or "unknown").strip()
         target_role = str(row.get("target_role") or "unknown").strip()
+        headcount_source = str(row.get("headcount_source") or "").strip()
 
         title = str(row.get("title") or row.get("job_title") or "").strip()
         evidence = str(row.get("match_evidence") or row.get("hiring_clue") or "").strip()
@@ -1026,22 +1161,27 @@ def _prepare_job_rows(raw_rows, synced_at_iso, discoveries=None):
             lo, hi = row["employee_min"], row["employee_max"]
             if all(re.fullmatch(r"[1-9][0-9]{0,6}", str(n)) for n in (lo, hi)) and int(lo) <= int(hi) <= 5000000:
                 employees = f"{lo}+" if str(hi) == "5000000" else f"{lo}–{hi}"
-        if source := str(row.get("headcount_source") or "").strip():
+        if headcount_source:
             domain_key = str(row.get("domain") or "").strip().lower()
             disc = discoveries.get(domain_key) if isinstance(discoveries, dict) else None
-            evidence = f"{_format_headcount_evidence(source, disc)} {evidence}".strip()
+            evidence = f"{_format_headcount_evidence(headcount_source, disc)} {evidence}".strip()
+        if queue_key == "review_role" and review_email and email_status.lower() == "verified":
+            evidence = f"[Verified mailbox — role unconfirmed] {evidence}".strip()
         best_source = str(row.get("best_email_source") or row.get("source_provider") or "").strip()
         if best_source == "none" and not best_email:
             best_source = ""
         if email_status == "unknown" and not best_email and not review_email:
             email_status = ""
         confidence = str(row.get("confidence") or "").strip()
-        if confidence == "none" and not best_email:
+        if queue_key == "review_role" and review_email and email_status.lower() == "verified" and not best_email:
+            confidence = "low"
+        elif confidence == "none" and not best_email:
             confidence = ""
 
         prepared.append({
             "job_key": row["job_key"],
             "listing_key": (row["source_table"], str(row["job_id"])),
+            "headcount_source": headcount_source,
             "live": "Yes",
             "queue": queue,
             "company_name": row.get("company_name"),
@@ -1088,6 +1228,18 @@ def _prepare_job_rows(raw_rows, synced_at_iso, discoveries=None):
     prepared.sort(key=lambda r: r["job_key"])
     prepared.sort(key=lambda r: r["company_name"].lower() if isinstance(r.get("company_name"), str) else "")
     prepared.sort(key=lambda r: r["published_at"], reverse=True)
+
+    def _subqueue_key(r):
+        if r["queue"] == QUEUES["review_role"]:
+            return (
+                _MATCH_STATUS_ORDER.get(r["match_status"], 2),
+                _EMAIL_STATUS_ORDER.get(r["email_status"].lower(), 3),
+            )
+        if r["queue"] == QUEUES["research"]:
+            return (0 if r["headcount_source"] == "conflict" else 1, 0)
+        return (0, 0)
+
+    prepared.sort(key=_subqueue_key)
     prepared.sort(key=lambda r: _JOB_QUEUE_ORDER.get(r["queue"], 99))
     return prepared
 
@@ -1351,16 +1503,19 @@ def sync_jobs_to_zoho(
         }
 
     discoveries = None
+    email_statuses = None
     if csv_in:
         raw_rows = load_contacts_from_csv(csv_in)
     else:
         if db is None:
             db = _create_supabase_client(cfg)
         raw_rows = fetch_live_job_outreach(db)
-        discoveries = fetch_company_discoveries(db)
+        discoveries, email_statuses = fetch_company_context(db)
 
     sync_ts = datetime.now(timezone.utc).isoformat()
-    prepared = _prepare_job_rows(raw_rows, sync_ts, discoveries=discoveries)
+    prepared = _prepare_job_rows(
+        raw_rows, sync_ts, discoveries=discoveries, email_statuses=email_statuses
+    )
     if limit and int(limit) > 0:
         prepared = prepared[: int(limit)]
 
@@ -1370,6 +1525,13 @@ def sync_jobs_to_zoho(
         r["best_email"].lower() for r in prepared
         if r["match_status"] == "matched" and r["best_email"]
     })
+    verified_review_emails = len({
+        r["review_email"].lower() for r in prepared
+        if r["queue"] == QUEUES["review_role"]
+        and r["review_email"]
+        and r["email_status"].lower() == "verified"
+    })
+    conflict_rows = sum(1 for r in prepared if r["headcount_source"] == "conflict")
     restricted_jobs = len({r["listing_key"] for r in prepared if r["restricted_label"] == "Yes"})
     live_mapped = [(r["job_key"].lower(), map_job_to_sheet_row(r)) for r in prepared]
 
@@ -1383,6 +1545,8 @@ def sync_jobs_to_zoho(
         "pending_rows": len(live_mapped),
         "matched_jobs": matched_jobs,
         "distinct_target_emails": distinct_emails,
+        "verified_review_emails": verified_review_emails,
+        "conflict_rows": conflict_rows,
         "restricted_jobs": restricted_jobs,
         "queue_counts": queue_counts,
         "created_worksheet": False,

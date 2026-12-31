@@ -1368,6 +1368,8 @@ def priority_summary_metrics(
     recruiter_excluded_count = 0
     invalid_excluded_count = 0
     generic_excluded_count = 0
+    verified_matched_count = 0
+    verified_review_count = 0
     actionable_open_jobs_sum = 0
 
     for row in prows:
@@ -1396,6 +1398,11 @@ def priority_summary_metrics(
         is_restricted = _is_truthy(row.get("restricted")) or tier == "EXCLUDED_restricted"
         if is_restricted:
             restricted_count += 1
+        if es == "verified" and not is_restricted and not tier.startswith("EXCLUDED_"):
+            if tier in {"P1_startup_verified_founder", "P4_hiring_manager_verified"}:
+                verified_matched_count += 1
+            elif tier in {"P3_startup_review_founder", "P6_hiring_manager_review", "P7_dept_lead_review"}:
+                verified_review_count += 1
         if tier == "EXCLUDED_recruiter":
             recruiter_excluded_count += 1
         elif tier == "EXCLUDED_invalid":
@@ -1433,6 +1440,8 @@ def priority_summary_metrics(
         "recruiter_excluded_count": recruiter_excluded_count,
         "invalid_excluded_count": invalid_excluded_count,
         "generic_excluded_count": generic_excluded_count,
+        "verified_matched_count": verified_matched_count,
+        "verified_review_count": verified_review_count,
         "actionable_open_jobs_sum": actionable_open_jobs_sum,
         "tier_counts": {k: tier_counts.get(k, 0) for k in TIER_ORDER if tier_counts.get(k, 0) > 0},
         "size_bucket_counts": {

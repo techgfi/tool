@@ -91,7 +91,8 @@ class CreditAndCacheTests(unittest.TestCase):
 
     def test_cached_count_must_agree_with_fresh_band(self):
         prior = {"employee_count": 50, "headcount_source": "apollo"}
-        row = self.enrich({"size_bands": [(1, 10)]}, existing=prior)
+        # Authoritative JSON-LD band (structured_size_bands) conflicts with cached Apollo count; unsplit size_bands is weak prose.
+        row = self.enrich({"size_bands": [(1, 10)], "structured_size_bands": [(1, 10)]}, existing=prior)
         self.assertEqual(row["target_role"], "unknown")
         self.assertEqual(row["headcount_source"], "conflict")
         row = self.enrich({"employee_count": 50, "headcount_source": "site_text"}, existing=prior)

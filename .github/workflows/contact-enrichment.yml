@@ -242,6 +242,15 @@ jobs:
                           lines.append(f"| {md_cell(k)} |  |  | {md_cell(v)} |")
               elif isinstance(data, dict):
                   mode = "dry_run" if data.get("dry_run") else "live"
+                  denom = data.get("companies_processed", 0) or 0
+                  skipped_fresh = data.get("skipped_fresh_or_override", 0) or 0
+                  skipped_label = (
+                      f"{skipped_fresh} (excluded from company-level dicts below)"
+                      if skipped_fresh else "0"
+                  )
+                  def hit_rate(val):
+                      n = val or 0
+                      return f"{n} / {denom} ({round(n * 100 / denom)}%)" if denom > 0 else str(n)
                   lines += [
                       f"Mode: **{mode}**",
                       "",
@@ -250,8 +259,8 @@ jobs:
                       f"| Live jobs | {md_cell(data.get('live_jobs', 0))} |",
                       f"| Unique domains | {md_cell(data.get('unique_domains', 0))} |",
                       f"| Skipped (no domain) | {md_cell(data.get('skipped_no_domain', 0))} |",
-                      f"| Skipped (fresh / override) | {md_cell(data.get('skipped_fresh_or_override', 0))} |",
-                      f"| Companies processed | {md_cell(data.get('companies_processed', 0))} |",
+                      f"| Skipped (fresh / override) | {md_cell(skipped_label)} |",
+                      f"| Companies processed | {md_cell(denom)} |",
                       f"| Jobs with target email | {md_cell(data.get('jobs_with_target_email', 0))} |",
                       f"| Distinct target emails | {md_cell(data.get('distinct_target_emails', 0))} |",
                       f"| Verified unrestricted emails | {md_cell(data.get('verified_unrestricted_emails', 0))} |",
@@ -263,14 +272,19 @@ jobs:
                       f"| Job rows changed (Supabase) | {md_cell(data.get('job_rows_changed', 0))} |",
                       f"| JD contacts found | {md_cell(data.get('jd_contacts_found', 0))} |",
                       f"| JD direct emails | {md_cell(data.get('jd_direct_emails', 0))} |",
-                      f"| Wikidata hits | {md_cell(data.get('wikidata_hits', 0))} |",
-                      f"| SPA detected / structured payload hits | {md_cell(data.get('spa_detected', 0))} / {md_cell(data.get('spa_cms_hits', 0))} |",
-                      f"| Free headcount / public-web hits | {md_cell(data.get('free_headcount_hits', 0))} / {md_cell(data.get('web_discovery_hits', 0))} |",
+                      f"| Wikidata hits | {md_cell(hit_rate(data.get('wikidata_hits', 0)))} |",
+                      f"| SPA detected / structured payload hits | {md_cell(data.get('spa_detected', 0))} / {md_cell(hit_rate(data.get('spa_cms_hits', 0)))} |",
+                      f"| Free headcount / public-web hits | {md_cell(hit_rate(data.get('free_headcount_hits', 0)))} / {md_cell(hit_rate(data.get('web_discovery_hits', 0)))} |",
                       f"| Optional LLM calls | {md_cell(data.get('llm_extract_calls', 0))} |",
-                      f"| Hunter checks (cached) | {md_cell(data.get('hunter_verifications', 0))} |",
+                      f"| Hunter email-verifier checks (cached) | {md_cell(data.get('hunter_verifications', 0))} |",
+                      f"| Budget stopped / deferred domains | {md_cell(data.get('budget_stopped', False))} / {md_cell(data.get('deferred_domains', 0))} |",
                       f"| Missing descriptions | {md_cell(data.get('missing_descriptions', 0))} |",
                       f"| Upsert errors (company / job) | {md_cell(data.get('company_write_failures', 0))} / {md_cell(data.get('job_batch_failures', 0))} |",
                   ]
+                  if "restricted_review_emails" in data:
+                      lines.append(
+                          f"| Restricted review emails | {md_cell(data.get('restricted_review_emails', 0))} |"
+                      )
                   priority = data.get("priority")
                   if isinstance(priority, dict) and priority:
                       gs = priority.get("gap_summary") if isinstance(priority.get("gap_summary"), dict) else {}
@@ -279,14 +293,28 @@ jobs:
                           f"gaps: {md_cell(gs.get('total_gaps', 0))}, "
                           f"conflicts: {md_cell(gs.get('headcount_conflict', 0))} |"
                       )
+                      for p_label, p_key in (
+                          ("Priority tiers", "tier_counts"),
+                          ("Priority email statuses", "email_status_counts"),
+                      ):
+                          pm = priority.get(p_key)
+                          if isinstance(pm, dict) and pm:
+                              formatted = ", ".join(f"{md_cell(k)}: {md_cell(v)}" for k, v in sorted(pm.items()))
+                              lines.append(f"| {p_label} | {formatted} |")
                   for label, key in (
                       ("Matched by role", "matched_by_role"),
                       ("Job statuses", "job_statuses"),
                       ("Job queues", "job_queues"),
+                      ("Job queues (expanded)", "job_queues_expanded"),
                       ("Target email checks", "target_email_checks"),
+                      ("Review email checks", "review_email_checks"),
+                      ("Company email checks", "email_verified"),
+                      ("Company providers", "providers"),
+                      ("Company size buckets", "size_buckets"),
                       ("Headcount sources", "headcount_sources"),
                       ("Mail providers", "mail_providers"),
                       ("Credits spent", "credits_spent_this_run"),
+                      ("Credits by endpoint", "credits_by_endpoint"),
                       ("Provider status", "provider_status"),
                   ):
                       mapping = data.get(key)
@@ -329,6 +357,8 @@ jobs:
                       f"| Created tab / initialized headers | {md_cell(z.get('created_worksheet', False))} / {md_cell(z.get('initialized_headers', False))} |",
                       f"| Live jobs evaluated | {md_cell(z.get('pending_rows', 0))} |",
                       f"| Matched jobs / distinct emails | {md_cell(z.get('matched_jobs', 0))} / {md_cell(z.get('distinct_target_emails', 0))} |",
+                      f"| Verified review emails (Check role) | {md_cell(z.get('verified_review_emails', 0))} |",
+                      f"| Headcount conflict rows | {md_cell(z.get('conflict_rows', 0))} |",
                       f"| Restricted jobs | {md_cell(z.get('restricted_jobs', 0))} |",
                       f"| Add / update / close / unchanged | {md_cell(z.get('rows_to_add', 0))} / {md_cell(z.get('rows_to_update', 0))} / {md_cell(z.get('rows_marked_closed', 0))} / {md_cell(z.get('rows_unchanged', 0))} |",
                       f"| Rows synced / failed | {md_cell(z.get('rows_synced', 0))} / {md_cell(z.get('rows_failed', 0))} |",
