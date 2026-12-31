@@ -2,9 +2,6 @@ name: Contact enrichment
 
 on:
   # Dispatched daily at 18:30 IST (0 13 * * * UTC) by github-actions-scheduler.
-  # Resume pending mailbox checks after the 13:00 UTC discovery job.
-  schedule:
-    - cron: "37 14 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -86,7 +83,7 @@ concurrency:
 jobs:
   enrich:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 65
     environment: api_key
 
     steps:
@@ -117,11 +114,11 @@ jobs:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
           API_KEY1: ${{ secrets.API_KEY1 }}
-          GETPROSPECT_API_KEY: ${{ (github.event_name == 'schedule' || inputs.smoke_test || (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run)) && secrets.GETPROSPECT_API_KEY || '' }}
+          GETPROSPECT_API_KEY: ${{ (inputs.smoke_test || (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run)) && secrets.GETPROSPECT_API_KEY || '' }}
           ENROW_API_KEY: ${{ (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run) && secrets.ENROW_API_KEY || '' }}
           DATAGMA_API_KEY: ${{ (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run) && secrets.DATAGMA_API_KEY || '' }}
           MINELEAD_API_KEY: ${{ (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run) && secrets.MINELEAD_API_KEY || '' }}
-          GETPROSPECT_BACKFILL: ${{ github.event_name == 'schedule' || inputs.getprospect_backfill || 'false' }}
+          GETPROSPECT_BACKFILL: ${{ inputs.getprospect_backfill || 'false' }}
           APOLLO_API_KEY: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.APOLLO_API_KEY || '' }}
           HUNTER_API_KEY: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.HUNTER_API_KEY || '' }}
           SNOV_CLIENT_ID: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.SNOV_CLIENT_ID || '' }}
@@ -194,6 +191,37 @@ jobs:
               args+=(--getprospect-backfill)
             fi
             python contact_enrichment.py "${args[@]}"
+          fi
+
+      - name: Resume pending mailbox checks after full discovery
+        if: >-
+          success() && inputs.stage == 'normal' && !inputs.skip_paid && !inputs.dry_run &&
+          !inputs.smoke_test && !inputs.zoho_verify && !inputs.getprospect_backfill &&
+          !inputs.rediscover && !inputs.only_missing_contacts && !inputs.only_missing_headcount &&
+          inputs.days == '0' && inputs.limit == '0'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
+          GETPROSPECT_API_KEY: ${{ secrets.GETPROSPECT_API_KEY }}
+        run: |
+          if [ -n "$GETPROSPECT_API_KEY" ]; then
+            python contact_enrichment.py --use-paid --getprospect-backfill --summary-out artifacts/backfill.json
+            python - <<'PYMERGE'
+          import json
+          from pathlib import Path
+          summary = Path("artifacts/summary.json")
+          current = json.loads(summary.read_text())
+          backfill = json.loads(Path("artifacts/backfill.json").read_text())
+          for field in ("priority", "getprospect", "verified_unrestricted_emails", "review_email_checks",
+                        "job_queues", "job_queues_expanded", "target_email_checks", "distinct_target_emails",
+                        "jobs_with_target_email", "jobs_needing_research", "distinct_review_emails"):
+              current[field] = backfill[field]
+          for field in ("job_rows_changed", "upsert_errors", "company_write_failures", "job_batch_failures"):
+              current[field] += backfill[field]
+          current["reserved_api_attempts"].update(backfill["reserved_api_attempts"])
+          current["usage_errors"].extend(backfill["usage_errors"])
+          summary.write_text(json.dumps(current))
+          PYMERGE
           fi
 
       - name: Sync job outreach to Zoho Sheet
