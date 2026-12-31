@@ -428,6 +428,20 @@ class DiscoveryAndAtsTests(unittest.TestCase):
         self.assertEqual(mod.match_ats("https://www.keka.com/hr-software"), (None, None))
         self.assertEqual(mod.match_ats("https://www.rippling.com/blog/hiring"), (None, None))
         self.assertEqual(mod.match_ats("https://www.rippling.com/careers/open-roles"), (None, None))
+        self.assertEqual(
+            mod.match_ats("https://acme.darwinbox.com/ms/candidatev2/main/careers/allJobs"),
+            ("Darwinbox", "https://acme.darwinbox.com/ms/candidatev2/main/careers/allJobs"),
+        )
+        self.assertEqual(
+            mod.match_ats("https://acme.darwinbox.in/jobs/1"),
+            ("Darwinbox", "https://acme.darwinbox.in/ms/candidatev2/main/careers/allJobs"),
+        )
+        self.assertEqual(mod.match_ats("https://www.darwinbox.com/careers"), (None, None))
+        self.assertEqual(
+            mod.match_ats("https://jobs.workable.com/acme"),
+            ("Workable", "https://apply.workable.com/acme/"),
+        )
+        self.assertEqual(mod.match_ats("https://jobs.workable.com/careers"), (None, None))
         self.assertEqual(mod.match_ats("https://recruitcrm.io/apply/"), (None, None))
         self.assertEqual(mod.match_ats("https://recruitcrm.io/apply/123456"), ("RecruitCRM", "https://recruitcrm.io/apply/123456"))
         for bad_wd in (
@@ -462,6 +476,13 @@ class DiscoveryAndAtsTests(unittest.TestCase):
         async def fake_fetch(*_args, **_kwargs):
             return page
 
+        for href in ("https://www.greenhouse.io/careers", "https://www.keka.com/hr-software"):
+            anchor.attrib = {"href": href}
+            with patch.object(mod, "fetch_static", side_effect=fake_fetch):
+                res = asyncio.run(mod.crawl_with_depth("https://acme.com", max_depth=1))
+                self.assertIsNone(res, href)
+
+        anchor.attrib = {"href": "https://boards.greenhouse.io/acme"}
         with patch.object(mod, "fetch_static", side_effect=fake_fetch):
             res = asyncio.run(mod.crawl_with_depth("https://acme.com", max_depth=1))
             self.assertEqual(res["job_url"], "https://acme.com/")

@@ -31,6 +31,7 @@ from scraper_utils import (
     record_sustain_scrapes,
     safe_url,
     SustainabilityBatch,
+    zoho_board_state,
 )
 
 load_dotenv()
@@ -204,17 +205,18 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
                 started_at = datetime.now(timezone.utc).isoformat()
                 jobs = []
                 got_page = False
+                state = "shell"
                 html = await asyncio.to_thread(_http_get_html, target["url"], 15)
                 if html:
-                    got_page = True
-                    jobs = _parse_listing_soup(BeautifulSoup(html, "html.parser"), target["url"], target["company_sustain_id"])
-                if not jobs:
+                    soup = BeautifulSoup(html, "html.parser")
+                    state = zoho_board_state(soup)
+                    got_page = state != "challenge"
+                    jobs = _parse_listing_soup(soup, target["url"], target["company_sustain_id"])
+                if not jobs and state != "rendered":
                     pw_html = await _fetch_html_pw(context, target["url"], wait_ms=2500)
                     if pw_html:
                         got_page = True
                         jobs = _parse_listing_soup(BeautifulSoup(pw_html, "html.parser"), target["url"], target["company_sustain_id"])
-                    else:
-                        got_page = False
                 finished_at = datetime.now(timezone.utc).isoformat()
                 if not got_page:
                     counts["boards_failed"] += 1

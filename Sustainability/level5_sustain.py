@@ -16,7 +16,7 @@ from location_utils import (
     standardize_location,
 )
 from publishing import Enrichment, publish
-from scraper_utils import normalize_job_type
+from scraper_utils import is_sustainability_title, normalize_job_type, vehicle_finance_title
 
 load_dotenv()
 
@@ -34,14 +34,14 @@ _category_embeddings = None
 
 GENERIC_DEPARTMENTS = {
     "", "na", "n/a", "none", "null", "other", "others", "general",
-    "default", "all", "corporate", "operations", "engineering",
+    "default", "all", "corporate", "operations", "engineering", "pv",
 }
 
 KEYWORD_RULES = [
     (r"\b(ehs|hse|hsse|s\.?h\.?e\.?\s+(?:manager|officer|engineer|lead|specialist|coordinator|executive|director)|environmental\s+health|occupational\s+health|safety\s+(?:officer|engineer|manager)\s+.*(?:ehs|hse|env|plant|site)|health\s+and\s+safety)\b", "EHS / HSE (Environmental Health & Safety)"),
     (r"\b(gri|sasb|tcfd|csrd|brsr|issb|tnfd|sbti|esg\s+(?:reporting|compliance|audit)|sustainability\s+(?:reporting|audit)|(?:carbon|ghg|environmental|energy|ehs)\s+(?:reporting|audit)|lca|life\s+cycle\s+assessment)\b", "Environmental, ESG & Sustainability"),
     (r"\b(climate\s+data|esg\s+data|esg\s+(?:analyst|analytics)|sustainability\s+(?:analyst|data)|climate\s+analytics|gis|geospatial)\b", "Climate Data & ESG Analytics"),
-    (r"\b(solar|pv|photovoltaic|rooftop|distributed\s+energy|microgrid)\b", "Solar & Distributed Energy"),
+    (r"\b(solar|photovoltaic|rooftop|distributed\s+energy|microgrid|pv\s+(?:design|engineer\w*|project\w*|module\w*|panel\w*|plant\w*|system\w*|array\w*|site\w*|analyst|technician|operation\w*|o&m|developer|power|energy|installation|commissioning|cell\w*|utility|inverter\w*))\b", "Solar & Distributed Energy"),
     (r"\b(renewable|clean\s*tech|wind|geothermal|biomass|biogas|hydrogen|hydropower|bess|battery\s+storage|ev|electric\s+vehicle)\b", "Renewable Energy & Clean Tech"),
     (r"\b(climate\s+finance|impact\s+investing|green\s+bonds|esg\s+investing|sustainable\s+finance)\b", "Climate Finance & Impact Investing"),
     (r"\b(sustainable\s+(?:supply\s+chain|procurement|sourcing|logistics)|scope\s+3)\b", "Sustainable Supply Chain"),
@@ -86,6 +86,8 @@ def classify_department(text):
         return "Unclassified", "empty", None
 
     text_clean = str(text).strip().lower()
+    if vehicle_finance_title(text_clean):
+        return "Unclassified", "vehicle_finance", None
     for pattern, category in KEYWORD_RULES:
         if re.search(pattern, text_clean, re.IGNORECASE):
             return category, "keyword", None
@@ -139,18 +141,25 @@ def extract_company_data(row):
 
 
 def classify_job_department(row):
+    title = _clean_val(row.get("title"))
+    if title is not None and vehicle_finance_title(str(title)):
+        return "Unclassified", "vehicle_finance", "title", None
     dept = _clean_val(row.get("department"))
     if dept is not None and str(dept).strip().lower() not in GENERIC_DEPARTMENTS:
+        if vehicle_finance_title(str(dept)):
+            if title is not None and is_sustainability_title(str(title)):
+                title_cat, title_method, title_score = classify_department(title)
+                if title_cat != "Unclassified":
+                    return title_cat, title_method, "title", title_score
+            return "Unclassified", "vehicle_finance", "department", None
         category, method, score = classify_department(dept)
         if category != "Unclassified":
             return category, method, "department", score
-        title = _clean_val(row.get("title"))
         if title is not None and str(title).strip():
             title_cat, title_method, title_score = classify_department(title)
             if title_cat != "Unclassified":
                 return title_cat, title_method, "title", title_score
         return "Unclassified", method, "department", score
-    title = _clean_val(row.get("title"))
     if title is None or not str(title).strip():
         return "Unclassified", "empty", None, None
     category, method, score = classify_department(title)

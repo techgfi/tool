@@ -448,6 +448,28 @@ def insert_jobs(db, rows, stats, listed_ids=()):
         return rejected
 
 
+MAX_TENANT_CHECK_FAILURES = 2
+
+
+def _check_listing(url, identity, check_budget, tenant_failures):
+    tenant = identity[:2]
+    if check_budget <= 0 or tenant_failures[tenant] >= MAX_TENANT_CHECK_FAILURES:
+        return "unknown", check_budget
+    started = time.monotonic()
+    status = listing_status(url)
+    elapsed = time.monotonic() - started
+    if status == "unknown":
+        tenant_failures[tenant] += 1
+        if tenant_failures[tenant] >= MAX_TENANT_CHECK_FAILURES:
+            print(
+                f"::warning::Skipping further listing checks for {tenant[0]}:{tenant[1]} "
+                "after repeated unknown/error responses"
+            )
+    else:
+        tenant_failures[tenant] = 0
+    return status, check_budget - elapsed
+
+
 def publish(db, source, selection, enrichment, build_row, batch_size=50, extract_meta=None):
     today = datetime.now(timezone.utc).date()
     cutoff = (today - timedelta(days=90)).isoformat()
@@ -459,6 +481,7 @@ def publish(db, source, selection, enrichment, build_row, batch_size=50, extract
     stats = Counter(inserted=0, rejected=0, confirmed_listed=0)
     dept_counts = Counter()
     check_budget = 120.0  # shared across all pages, so an ATS outage cannot consume the run
+    tenant_failures = Counter()
     cursor = None
     while True:
         query = (
@@ -515,10 +538,10 @@ def publish(db, source, selection, enrichment, build_row, batch_size=50, extract
                     continue
             identity = requisition(row.get("job_url"))
             status = "unknown"
-            if identity and identity[0] == "zoho" and check_budget > 0:
-                started = time.monotonic()
-                status = listing_status(row["job_url"])
-                check_budget -= time.monotonic() - started
+            if identity and identity[0] == "zoho":
+                status, check_budget = _check_listing(
+                    row["job_url"], identity, check_budget, tenant_failures
+                )
             if status == "closed":
                 stats["closed"] += 1
                 continue
@@ -564,10 +587,10 @@ def publish(db, source, selection, enrichment, build_row, batch_size=50, extract
             else:
                 if obj.get("department"):
                     dept_counts[obj["department"]] += 1
-                if identity and identity[0] == "smart" and check_budget > 0:
-                    started = time.monotonic()
-                    status = listing_status(row["job_url"])
-                    check_budget -= time.monotonic() - started
+                if identity and identity[0] == "smart":
+                    status, check_budget = _check_listing(
+                        row["job_url"], identity, check_budget, tenant_failures
+                    )
                 if status == "listed":
                     listed_ids.add(obj["job_id"])
                 obj.update(experience_patch(obj, row.get("original_description")))

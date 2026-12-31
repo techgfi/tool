@@ -119,13 +119,20 @@ class ForeignPosting(Exception):
     """Skip this posting even when the browser fallback has no country."""
 
 
-def _discover_api(target: dict, existing_urls: set[str], existing_ids: set[str], seen_ids: set[str]) -> list[dict] | None:
+def _discover_api(
+    target: dict,
+    existing_urls: set[str],
+    existing_ids: set[str],
+    seen_ids: set[str],
+    stats: dict | None = None,
+) -> list[dict] | None:
     slug = _extract_slug(target["url"])
     if not slug:
         return None
     discovered = []
     page_seen_ids = set()
     offset = 0
+    truncated = False
     for page_idx in range(MAX_API_PAGES):
         payload = _get_json(
             f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit={API_LIMIT}&offset={offset}"
@@ -133,8 +140,9 @@ def _discover_api(target: dict, existing_urls: set[str], existing_ids: set[str],
         if payload is None or not isinstance(payload.get("content"), list):
             if offset == 0:
                 return None
+            truncated = True
             print(f"::warning::SmartRecruiters API truncated for {slug} at offset {offset}")
-            return discovered
+            break
         content = payload["content"]
         if not content:
             break
@@ -173,7 +181,10 @@ def _discover_api(target: dict, existing_urls: set[str], existing_ids: set[str],
         if isinstance(total, int) and offset >= total:
             break
         if page_idx == MAX_API_PAGES - 1 and (not isinstance(total, int) or offset < total):
+            truncated = True
             print(f"::warning::[SmartRecruiters] API reached MAX_API_PAGES ({MAX_API_PAGES}) for {slug} at offset {offset}")
+    if stats is not None:
+        stats["truncated"] = truncated
     return discovered
 
 
@@ -322,7 +333,6 @@ def _scrape_pw_fallback(
                             location = clean_text(meta_loc.inner_text().replace("Location", ""))
                     type_el = page.locator('[itemprop="employmentType"]').first
                     raw_jt = clean_text(type_el.inner_text()) if type_el.count() > 0 else ""
-                    dept_meta = page.locator('meta[itemprop="industry"]').first
                     date_meta = page.locator('meta[itemprop="datePosted"]').first
                     published = parse_posted_date(posting.get("datePosted")) if posting else None
                     if not published and date_meta.count() > 0:
@@ -334,7 +344,7 @@ def _scrape_pw_fallback(
                             "job_url": job["job_url"],
                             "location": smart_browser_location(job.get("location"), location),
                             "job_type": normalize_job_type(raw_jt) or raw_jt or job.get("job_type"),
-                            "department": (clean_text(dept_meta.get_attribute("content")) if dept_meta.count() else "") or job.get("department"),
+                            "department": job.get("department"),
                             "published_date": published or job.get("published_date") or datetime.now(timezone.utc).date().isoformat(),
                             "original_description": description,
                             "is_active": True,
@@ -389,13 +399,15 @@ def run():
     observations = {}
     for target in targets:
         started_at = datetime.now(timezone.utc).isoformat()
-        found = _discover_api(target, existing_urls, existing_ids, seen_ids)
+        api_stats = {}
+        found = _discover_api(target, existing_urls, existing_ids, seen_ids, stats=api_stats)
         if found is None:
             pw_targets.append(target)
         else:
+            status = "failed" if api_stats.get("truncated") else ("success" if found else "empty")
             observations[target["company_sustain_id"]] = {
                 "url": target["url"],
-                "status": "success" if found else "empty",
+                "status": status,
                 "started_at": started_at,
                 "finished_at": datetime.now(timezone.utc).isoformat(),
             }

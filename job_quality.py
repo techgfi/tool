@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup
 from urllib3.exceptions import HTTPError
 
 from location_utils import calculate_experience_string
-from scraper_utils import requisition
+from scraper_utils import html_to_text, requisition
 
 
 def interleave(rows, extract_meta):
@@ -43,7 +43,7 @@ _CONTEXT = re.compile(
 def required_experience(source):
     if not source:
         return None, None
-    text = BeautifulSoup(str(source), "html.parser").get_text(" ", strip=True)
+    text = html_to_text(source)
     text = re.split(
         r"(?im)^\s*(?:job description|responsibilities)\s*$", text, maxsplit=1
     )[-1]
@@ -52,7 +52,8 @@ def required_experience(source):
         before = text[max(0, match.start() - 100) : match.start()].lower()
         after = text[match.end() : match.end() + 100]
         if re.search(
-            r"\b(?:company|our|we|combined|collective|founded|over the last|"
+            r"\b(?:company|(?:our\s+(?:company|team|firm)|we)\s+(?:have|has|brings?|offers?|(?:were\s+)?founded)|"
+            r"we've|combined|collective|founded|over the last|"
             r"next|past|up to|under|maximum|less than)\b[^.!?\n]*$",
             before,
         ):
@@ -66,7 +67,7 @@ def required_experience(source):
             continue
         if re.search(
             r"\b(?:preferred|optional|desirable|a plus)\b",
-            after.split("\n")[0],
+            re.split(r"\n|[.!?](?:\s|$)", after, maxsplit=1)[0],
             re.IGNORECASE,
         ):
             continue
@@ -96,12 +97,12 @@ def experience_patch(row, source):
     }
 
 
-def security_role(title):
+def security_role(title, department=None):
     return bool(
         re.search(
             r"\b(?:cyber[ -]?security|information security|soc analyst|"
-            r"security operations (?:center|centre)|security analyst.*incident response)\b",
-            title or "",
+            r"security operations|security analyst.*incident response)\b",
+            f"{title or ''} {department or ''}",
             re.IGNORECASE,
         )
     )

@@ -39,6 +39,7 @@ from scraper_utils import (
     requisition,
     retry_call,
     safe_url,
+    zoho_board_state,
 )
 
 load_dotenv()
@@ -233,18 +234,23 @@ def recover_missing_dates(supabase, live_jobs):
         .ilike("job_url", "https://%.zohorecruit.%").order("id", desc=True)
     )
     dates = {}
+    recovered = set()
+    attempts = 0
     for row in rows:
         key = requisition(row["job_url"])
         if key not in live:
             continue
         if key not in dates:
-            if len(dates) >= 10:
+            if len(recovered) >= 10 or attempts >= 30:
                 continue
+            attempts += 1
             url = live[key]
             html = _http_get_html(url, 10, retries=1)
             fields = _parse_detail_soup(BeautifulSoup(html or "", "html.parser"))
             value = parse_posted_date(fields["posted"], prefer_day_first=_prefer_day_first(url))
             dates[key] = resolve_published_date(value, None, None) if fields["description"] else None
+            if dates[key]:
+                recovered.add(key)
         if dates[key]:
             retry_call(
                 lambda r=row, d=dates[key]: supabase.table(JOBS_TABLE)
@@ -281,19 +287,20 @@ async def run_discovery(supabase, live_jobs=None) -> int:
                 scrape_uuid = str(uuid.uuid4())
                 now_iso = datetime.now(timezone.utc).isoformat()
                 jobs = []
+                state = "shell"
                 html = await asyncio.to_thread(_http_get_html, url, 15)
                 if html:
-                    jobs = _parse_listing_soup(BeautifulSoup(html, "html.parser"), url, scrape_uuid)
-                status = "empty" if html is not None else "failed"
-                if not jobs:
+                    soup = BeautifulSoup(html, "html.parser")
+                    state = zoho_board_state(soup)
+                    jobs = _parse_listing_soup(soup, url, scrape_uuid)
+                status = "empty" if (html is not None and state != "challenge") else "failed"
+                if jobs:
+                    status = "success"
+                elif state != "rendered":
                     pw_html = await _fetch_html_pw(context, url, wait_ms=2500)
                     if pw_html is not None:
                         jobs = _parse_listing_soup(BeautifulSoup(pw_html, "html.parser"), url, scrape_uuid)
                         status = "success" if jobs else "empty"
-                    else:
-                        status = "failed"
-                elif jobs:
-                    status = "success"
                 finish_iso = datetime.now(timezone.utc).isoformat()
                 all_scrapes.append(
                     {

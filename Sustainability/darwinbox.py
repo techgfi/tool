@@ -1,5 +1,6 @@
 import asyncio
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 import time
@@ -27,6 +28,7 @@ from scraper_utils import (
     normalize_job_type,
     parse_experience_range,
     parse_posted_date,
+    record_sustain_scrapes,
     safe_url,
     SustainabilityBatch,
 )
@@ -171,7 +173,7 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
                             "department": department or None,
                             "job_url": job["url"],
                             "location": location or None,
-                            "published_date": posted,
+                            "published_date": posted or datetime.now(timezone.utc).date().isoformat(),
                             "min_exp": min_exp,
                             "max_exp": max_exp,
                             "is_active": True,
@@ -228,12 +230,15 @@ def run():
     seen_urls = set()
     discovered = []
     counts = Counter()
+    observations = {}
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
             retry = []
             for target, retried in _board_visits(targets, retry):
+                started_at = datetime.now(timezone.utc).isoformat()
+                obs_status = None
                 context = browser.new_context(viewport={"width": 1920, "height": 1080}, user_agent=USER_AGENT)
                 context.route("**/*", block_non_essential_resources)
                 page = context.new_page()
@@ -275,14 +280,17 @@ def run():
                             print(f"[discovery] {target['company']} queued for retry ({restricted})")
                         else:
                             counts["blocked"] += 1
+                            obs_status = "failed"
                             print(f"::warning::[discovery] {target['company']} skipped after retry ({restricted})")
                         continue
                     if reason:
                         if reason == "empty":
                             counts["empty"] += 1
+                            obs_status = "empty"
                             print(f"[discovery] {target['company']} empty (final={page.url.split('?')[0]}, title={title!r})")
                         else:
                             counts["failed"] += 1
+                            obs_status = "failed"
                             print(
                                 f"::warning::[discovery] {target['company']} failed "
                                 f"({reason}, url={target['url']}, final={page.url.split('?')[0]}, title={title!r})"
@@ -365,11 +373,20 @@ def run():
                             except Exception:
                                 break
                     counts["success"] += 1
+                    obs_status = "success"
                 except Exception as exc:
                     counts["failed"] += 1
                     counts["errors"] += 1
+                    obs_status = "failed"
                     print(f"::warning::[discovery] {target['company']} error ({target['url']}): {exc}")
                 finally:
+                    if obs_status is not None:
+                        observations[target["company_sustain_id"]] = {
+                            "url": target["url"],
+                            "status": obs_status,
+                            "started_at": started_at,
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                        }
                     context.close()
         finally:
             browser.close()
@@ -381,6 +398,7 @@ def run():
     if counts["blocked"] == len(targets):
         print("::warning::All Darwinbox boards blocked access. No listings could be checked.")
     saved, failed = asyncio.run(_fetch_details(supabase, discovered)) if discovered else (0, 0)
+    record_sustain_scrapes(supabase, list(observations.values()), label="Darwinbox")
     print(f"Darwinbox done (saved={saved}, failed={failed}).")
     if failed:
         raise RuntimeError(f"{failed} Darwinbox upserts failed")

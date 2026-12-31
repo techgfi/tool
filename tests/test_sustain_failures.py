@@ -633,3 +633,168 @@ class SustainSilentFailureTests(unittest.IsolatedAsyncioTestCase):
         ):
             workday.run()
         self.assertEqual(telemetry.call_args.args[1][0]["status"], "success")
+
+    async def test_zoho_skips_pw_on_rendered_html_and_preserves_got_page(self):
+        _, _, _, _, zohojobs, _ = _load_sustain_modules()
+        fake_pw = MagicMock()
+        with patch.dict(sys.modules, {"playwright.async_api": fake_pw, "playwright.sync_api": fake_pw}):
+            from level4 import zoho_git
+
+        non_sustain_table = (
+            '<table><tr class="jobDetailRow"><td>Full Time</td><td>Accountant</td>'
+            '<td>20/12/2026</td><td>Mumbai</td>'
+            '<td><a class="jobdetail" href="/jobs/1">View</a></td></tr></table>'
+        )
+        rows = [{"company_sustain_id": 1, "company": "ZCo", "url": "https://zco.zohorecruit.in/jobs"}]
+        with (
+            patch.object(zohojobs, "_http_get_html", return_value=non_sustain_table),
+            patch.object(zohojobs, "_fetch_html_pw", new_callable=AsyncMock, return_value=None) as pw_fetch,
+            patch.object(zohojobs, "async_playwright") as pw,
+            redirect_stdout(io.StringIO()),
+        ):
+            pw.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=AsyncMock())
+            _, _, counts, obs = await zohojobs._run_async(MagicMock(), rows, set())
+        pw_fetch.assert_not_awaited()
+        self.assertEqual(counts["boards_failed"], 0)
+        self.assertEqual(counts["boards_empty"], 1)
+        self.assertEqual(obs[0]["status"], "empty")
+
+        shell_html = "<html><body><div>Loading...</div></body></html>"
+        with (
+            patch.object(zohojobs, "_http_get_html", return_value=shell_html),
+            patch.object(zohojobs, "_fetch_html_pw", new_callable=AsyncMock, return_value=None) as pw_fetch,
+            patch.object(zohojobs, "async_playwright") as pw,
+            redirect_stdout(io.StringIO()),
+        ):
+            pw.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=AsyncMock())
+            _, _, counts, obs = await zohojobs._run_async(MagicMock(), rows, set())
+        pw_fetch.assert_awaited_once()
+        self.assertEqual(counts["boards_failed"], 0)
+        self.assertEqual(obs[0]["status"], "empty")
+
+        challenge_html = "<html><head><title>Just a moment...</title></head><body>Checking</body></html>"
+        with (
+            patch.object(zohojobs, "_http_get_html", return_value=challenge_html),
+            patch.object(zohojobs, "_fetch_html_pw", new_callable=AsyncMock, return_value=None) as pw_fetch,
+            patch.object(zohojobs, "async_playwright") as pw,
+            redirect_stdout(io.StringIO()),
+        ):
+            pw.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=AsyncMock())
+            _, _, counts, obs = await zohojobs._run_async(MagicMock(), rows, set())
+        pw_fetch.assert_awaited_once()
+        self.assertEqual(counts["boards_failed"], 1)
+        self.assertEqual(obs[0]["status"], "failed")
+
+        empty_html = "<html><body><p>0 open jobs available</p></body></html>"
+        saved_scrapes = []
+        with (
+            patch.object(zoho_git, "fetch_all_rows", return_value=[{"id": "1", "ats_name": "Zoho Recruit", "ats_url": "https://zco.zohorecruit.in/jobs"}]),
+            patch.object(zoho_git, "_http_get_html", return_value=empty_html),
+            patch.object(zoho_git, "_fetch_html_pw", new_callable=AsyncMock, return_value=None) as pw_fetch,
+            patch.object(zoho_git, "save_scrapes_and_jobs", side_effect=lambda _db, s, _j: saved_scrapes.extend(s) or 0),
+            patch.object(zoho_git, "async_playwright") as pw,
+            redirect_stdout(io.StringIO()),
+        ):
+            pw.return_value.__aenter__.return_value.chromium.launch = AsyncMock(return_value=AsyncMock())
+            self.assertEqual(await zoho_git.run_discovery(MagicMock()), 0)
+        pw_fetch.assert_not_awaited()
+        self.assertEqual(saved_scrapes[0]["status"], "empty")
+
+    def test_mid_pagination_truncation_and_smart_department_metadata(self):
+        _, oracle_common, workday, _, _, smart = _load_sustain_modules()
+
+        # SmartRecruiters: offset 0 OK, offset 100 error -> truncated=True -> status "failed".
+        sr_page0 = {
+            "totalFound": 150,
+            "content": [
+                {"id": str(i), "name": "ESG Analyst", "location": {"country": "in"}}
+                for i in range(100)
+            ],
+        }
+        sr_rows = [{"id": 1, "company_name": "SRCo", "jobs_page_url": "https://jobs.smartrecruiters.com/SRCo", "ats_detected": "SmartRecruiters"}]
+        with (
+            patch.object(smart, "create_supabase_from_env"),
+            patch.object(smart, "fetch_all_rows", return_value=sr_rows),
+            patch.object(smart, "load_existing_urls", return_value=set()),
+            patch.object(smart, "_get_json", side_effect=[sr_page0, None]),
+            patch.object(smart, "_fetch_detail_api", return_value={"company_sustain_id": 1, "title": "ESG Analyst", "job_url": "https://jobs.smartrecruiters.com/SRCo/0", "location": "India", "job_type": "Full Time", "department": None, "published_date": "2026-12-20", "original_description": "desc", "is_active": True}),
+            patch.object(smart, "upsert_jobs_batched", return_value=(1, 0)),
+            patch.object(smart, "record_sustain_scrapes", return_value=(1, 0)) as telemetry,
+            redirect_stdout(io.StringIO()),
+        ):
+            smart.run()
+        self.assertEqual(telemetry.call_args.args[1][0]["status"], "failed")
+
+        # Workday: offset 0 OK, offset 20 error -> "partial" -> scrape status "failed".
+        wd_page0 = {
+            "total": 40,
+            "jobPostings": [
+                {"title": "Solar Engineer", "externalPath": f"/job/Mumbai/R{i}", "locationsText": "Mumbai"}
+                for i in range(20)
+            ],
+        }
+        wd_target = {"company": "WDCo", "url": "https://wd.wd1.myworkdayjobs.com/Careers", "company_sustain_id": 2}
+        with patch.object(workday, "_cxs_request", side_effect=[wd_page0, None]), redirect_stdout(io.StringIO()):
+            wd_status, wd_jobs = workday._discover_via_cxs(wd_target, set(), set(), set())
+        self.assertEqual(wd_status, "partial")
+        self.assertEqual(len(wd_jobs), 20)
+
+        # Oracle: offset 0 OK, offset 100 error -> stats["status"] == "partial".
+        oracle_common._COOKIE_JAR_CACHE.clear()
+        ora_page0 = {
+            "items": [
+                {
+                    "TotalJobsCount": 150,
+                    "requisitionList": [
+                        {"Id": str(i), "Title": "Analyst", "PrimaryLocationCountry": "IN"}
+                        for i in range(100)
+                    ],
+                }
+            ]
+        }
+        info = {}
+        with (
+            patch.object(oracle_common, "_probe_plain_api", return_value=True),
+            patch.object(oracle_common, "_api_get", side_effect=[ora_page0, None]),
+            redirect_stdout(io.StringIO()),
+        ):
+            oracle_common.scrape_company(
+                {"company": "OraCo", "url": "https://ora.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1", "company_sustain_id": 3},
+                set(),
+                stats=info,
+            )
+        self.assertEqual(info["status"], "partial")
+
+        # SmartRecruiters Playwright fallback must NOT copy meta[itemprop="industry"] into department.
+        sr_page = MagicMock()
+        sr_page.goto.return_value = MagicMock(status=200)
+        sr_page.content.return_value = (
+            '<meta itemprop="industry" content="Financial Services">'
+            '<script type="application/ld+json">{"@type":"JobPosting","description":"<p>ESG work</p>"}</script>'
+        )
+        empty_loc = MagicMock()
+        empty_loc.count.return_value = 0
+        empty_loc.first = empty_loc
+        industry_loc = MagicMock()
+        industry_loc.count.return_value = 1
+        industry_loc.get_attribute.return_value = "Financial Services"
+        industry_loc.first = industry_loc
+        sr_page.locator.side_effect = lambda sel: industry_loc if "industry" in sel else empty_loc
+        sr_browser = MagicMock()
+        sr_browser.new_context.return_value.new_page.return_value = sr_page
+        saved_batches = []
+        with (
+            patch.object(smart, "sync_playwright") as pw,
+            patch.object(smart, "upsert_jobs_batched", side_effect=lambda _sb, _t, rows, **kw: saved_batches.extend(rows) or (len(rows), 0)),
+        ):
+            pw.return_value.__enter__.return_value.chromium.launch.return_value = sr_browser
+            smart._scrape_pw_fallback(
+                MagicMock(),
+                [],
+                set(),
+                set(),
+                set(),
+                [{"company_sustain_id": 1, "title": "ESG Lead", "job_url": "https://jobs.smartrecruiters.com/SRCo/1"}],
+            )
+        self.assertEqual(len(saved_batches), 1)
+        self.assertIsNone(saved_batches[0]["department"])
