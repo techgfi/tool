@@ -89,3 +89,15 @@ def test_backfill_updates_job_decision_inside_refresh_period(monkeypatch):
     )
     assert summary["getprospect"]["verify_valid"] == 1
     assert save.call_args.args[1][0]["outreach"]["primary_email_verified"] == "verified"
+
+
+def test_wallet_preflight_caps_finds_and_stops_zero_balance_checks():
+    session = Mock()
+    session.get.return_value.status_code = 200
+    session.get.return_value.json.return_value = {"data": {
+        "email_search": {"available": 3}, "email_verification": {"available": 0}}}
+    client = GetProspect("test", session)
+    client.limit_to_available()
+    assert client.remaining == {"find": 3, "verify": 0}
+    assert client.lookup("verify", {"email": "alice@northgrid.io"}, None) is None
+    session.post.assert_not_called()

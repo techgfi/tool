@@ -24,6 +24,21 @@ class GetProspect:
         self.next_find = 0
         self.stats = Counter()
 
+    def limit_to_available(self):
+        """A zero balance must stop the run before any billable call."""
+        try:
+            r = self.session.get("https://api.getprospect.com/v2/credits",
+                                 headers={"x-api-key": self.key}, timeout=15, allow_redirects=False)
+            data = self._json(r)["data"]
+            for action, field in [("verify", "email_verification"), ("find", "email_search")]:
+                available = data[field]["available"]
+                if type(available) is not int or available < 0:
+                    raise ValueError("invalid balance")
+                self.remaining[action] = min(available, self.remaining[action])
+        except (ValueError, TypeError, KeyError, requests.RequestException):
+            self.remaining.update(verify=0, find=0)
+            raise RuntimeError("GetProspect balance check failed") from None
+
     def lookup(self, action, payload, deadline):
         self.source = "getprospect"
         result = self._primary(action, payload, deadline)

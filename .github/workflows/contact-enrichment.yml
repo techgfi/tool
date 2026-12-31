@@ -2,6 +2,9 @@ name: Contact enrichment
 
 on:
   # Dispatched daily at 18:30 IST (0 13 * * * UTC) by github-actions-scheduler.
+  # Resume pending mailbox checks after the 13:00 UTC discovery job.
+  schedule:
+    - cron: "37 14 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -114,11 +117,11 @@ jobs:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
           API_KEY1: ${{ secrets.API_KEY1 }}
-          GETPROSPECT_API_KEY: ${{ (inputs.smoke_test || (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run)) && secrets.GETPROSPECT_API_KEY || '' }}
+          GETPROSPECT_API_KEY: ${{ (github.event_name == 'schedule' || inputs.smoke_test || (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run)) && secrets.GETPROSPECT_API_KEY || '' }}
           ENROW_API_KEY: ${{ (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run) && secrets.ENROW_API_KEY || '' }}
           DATAGMA_API_KEY: ${{ (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run) && secrets.DATAGMA_API_KEY || '' }}
           MINELEAD_API_KEY: ${{ (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run) && secrets.MINELEAD_API_KEY || '' }}
-          GETPROSPECT_BACKFILL: ${{ inputs.getprospect_backfill || 'false' }}
+          GETPROSPECT_BACKFILL: ${{ github.event_name == 'schedule' || inputs.getprospect_backfill || 'false' }}
           APOLLO_API_KEY: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.APOLLO_API_KEY || '' }}
           HUNTER_API_KEY: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.HUNTER_API_KEY || '' }}
           SNOV_CLIENT_ID: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.SNOV_CLIENT_ID || '' }}

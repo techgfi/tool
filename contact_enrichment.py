@@ -5634,6 +5634,7 @@ def run_pipeline(args, db=None):
         if not key:
             raise ValueError("GetProspect backfill requires GETPROSPECT_API_KEY")
         getprospect = GetProspect(key, usage=usage, env=os.environ)
+        getprospect.limit_to_available()
 
     now = datetime.now(timezone.utc)
     jobs = load_live_jobs(db, days=args.days, today=now.date())
