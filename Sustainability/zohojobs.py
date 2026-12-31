@@ -13,6 +13,7 @@ import requests
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from zoho_detail import parse_detail as _parse_detail_soup
 from scraper_utils import (
     ACCESS_ISSUE_REASONS,
     USER_AGENT,
@@ -163,63 +164,6 @@ def _parse_listing_soup(soup: BeautifulSoup, url: str, company_sustain_id) -> li
         if found:
             return dedupe_by_url(found)
     return []
-
-
-def _parse_detail_soup(soup: BeautifulSoup) -> dict:
-    data = {
-        "title": "",
-        "posted": "",
-        "experience": "",
-        "job_type": "",
-        "location_parts": [],
-        "description": "",
-        "department": "",
-        "industry": "",
-    }
-    for sel in ("div.tem3-titleBlock h1", "div.tem4-col2_hdr h2", "div.cw-jobheader-information h1"):
-        el = soup.select_one(sel)
-        if el:
-            data["title"] = clean_text(el.get_text(" ", strip=True).split("\n")[0])
-            break
-    for sel in ("div.job-dec-block_new", "div.cw-jobdescription", "div.temp4-content", "span#spandesc", "div.tem3ContentBlock"):
-        el = soup.select_one(sel)
-        if el:
-            data["description"] = clean_text(el.get_text("\n", strip=True))
-            break
-
-    def apply_kv(label: str, value: str):
-        lbl = (label or "").lower().strip()
-        val = clean_text(value)
-        if not lbl or not val:
-            return
-        if any(x in lbl for x in ("closing", "expiry", "expire", "target date", "deadline", "valid through", "last date", "end date", "application end")):
-            return
-        if any(x in lbl for x in ("date opened", "posted on", "date posted", "published")) and not data["posted"]:
-            data["posted"] = val
-        elif "job type" in lbl and not data["job_type"]:
-            data["job_type"] = val
-        elif "experience" in lbl and not data["experience"]:
-            data["experience"] = val
-        elif ("department" in lbl or "function" in lbl) and not data["department"]:
-            data["department"] = val
-        elif "industry" in lbl and not data["industry"]:
-            data["industry"] = val
-        elif any(x in lbl for x in ("location", "city", "state", "province", "country", "region")):
-            if val.lower() not in {p.lower() for p in data["location_parts"]}:
-                data["location_parts"].append(val)
-
-    for li in soup.select("ul.cw-summary-list li"):
-        spans = li.find_all("span")
-        if len(spans) >= 2:
-            apply_kv(spans[0].get_text(strip=True), spans[1].get_text(strip=True))
-    for block in soup.select("div.tem3ContentBlock div.tem3-TextCont"):
-        lbl = block.find("span")
-        val = block.select_one("div.tem3-RightSideText")
-        if lbl and val:
-            apply_kv(lbl.get_text(" ", strip=True), val.get_text(" ", strip=True))
-
-    data["raw_location"] = ", ".join(data["location_parts"])
-    return data
 
 
 async def _fetch_html_pw(context, url: str, wait_ms: int = 2000) -> str | None:

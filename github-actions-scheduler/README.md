@@ -19,12 +19,13 @@ with no daylight saving, so each UTC time maps to exactly one IST time all year.
 | 12:00 and 16:00 | 06:30 and 10:30 | `30 6,10 * * *` | the 14 main-batch workflows (excluding `sustain-darwinbox.yml` and level 5) |
 | 12:15 and 16:15 | 06:45 and 10:45 | `45 6,10 * * *` | `sustain-darwinbox.yml` (staggered off `darwinbox.yml`) |
 | 13:00 and 17:00 | 07:30 and 11:30 | `30 7,11 * * *` | `level5.yml`, `level5_sustain.yml` |
+| 18:30 | 13:00 | `0 13 * * *` | `contact-enrichment.yml`, `publication-quality.yml` (opt-in closure checks) |
 
 The two level 5 workflows deliberately run an hour behind the rest of the batch,
 and `sustain-darwinbox.yml` runs 15 minutes after `darwinbox.yml`.
 
 Each batch is one cron entry with an hour list rather than two separate entries,
-so the Worker uses three Cron Triggers in total. The free plan allows 5 per
+so the Worker uses four Cron Triggers in total. The free plan allows 5 per
 account. The Worker routes on `event.cron`, so one expression per batch is all
 the routing needs.
 

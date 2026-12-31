@@ -6,6 +6,7 @@ on:
     paths:
       - "Sustainability/zohojobs.py"
       - "scraper_utils.py"
+      - "zoho_detail.py"
       - "requirements-scraper.txt"
       - ".github/workflows/sustain-zoho.yml"
   workflow_dispatch:

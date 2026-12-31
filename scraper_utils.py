@@ -7,7 +7,7 @@ import json
 import os
 import re
 import time
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -215,10 +215,38 @@ SUSTAINABILITY_RE = re.compile(
 )
 
 
+def requisition(url):
+    """Recognize only stable, tenant-scoped ATS identifiers. Preserve other URLs."""
+    try:
+        parsed = urlsplit(url or "")
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or parsed.netloc.lower() != host:
+        return None
+    if re.fullmatch(r"[a-z0-9-]+\.zohorecruit\.(?:in|com|eu)", host):
+        match = re.match(r"/jobs/[^/]+/(\d{10,})(?:/|$)", parsed.path, re.IGNORECASE)
+        if match:
+            return ("zoho", host, match[1])
+    if host == "jobs.smartrecruiters.com":
+        match = re.match(r"/([^/]+)/(\d{10,})(?:-|/|$)", parsed.path)
+        if match:
+            return ("smart", match[1].lower(), match[2])
+    return None
+
+
+def vehicle_finance_title(title):
+    return bool(re.search(
+        r"\b(?:car finance|(?:new|used) car|passenger vehicle|auto loans?|vehicle finance|pv finance)\b",
+        title or "", re.I
+    ) and not re.search(r"\b(?:solar|photovoltaic|electric vehicles?|EV|ESG|green finance)\b",
+                       title or "", re.I))
+
+
 def is_sustainability_title(title: str) -> bool:
     if not title:
         return False
-    return bool(SUSTAINABILITY_RE.search(str(title)))
+    return not vehicle_finance_title(str(title)) and bool(SUSTAINABILITY_RE.search(str(title)))
 
 
 def create_supabase_from_env():

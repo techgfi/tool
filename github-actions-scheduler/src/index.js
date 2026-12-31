@@ -47,7 +47,7 @@ const WORKFLOWS = {
   ],
   [SUSTAIN_DARWINBOX_CRON]: ["sustain-darwinbox.yml"],
   [LEVEL5_BATCH_CRON]: ["level5.yml", "level5_sustain.yml"],
-  [CONTACT_ENRICHMENT_CRON]: ["contact-enrichment.yml"],
+  [CONTACT_ENRICHMENT_CRON]: ["contact-enrichment.yml", "publication-quality.yml"],
 };
 
 const GITHUB_API = "https://api.github.com";
@@ -201,7 +201,10 @@ async function dispatchWorkflow(workflowFile, env) {
           "User-Agent": "github-actions-scheduler (Cloudflare Worker)",
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ ref: env.GITHUB_REF }),
+        body: JSON.stringify({
+          ref: env.GITHUB_REF,
+          ...(workflowFile === "publication-quality.yml" ? { inputs: { automatic: "true" } } : {}),
+        }),
       });
     } catch (error) {
       if (attempt < MAX_ATTEMPTS) {
