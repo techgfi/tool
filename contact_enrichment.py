@@ -89,6 +89,7 @@ DEFAULT_REFRESH_DAYS = 90
 DEFAULT_MAX_WORKERS = 6
 DEFAULT_CRAWL_DEADLINE_SEC = 60.0
 DEFAULT_RUN_BUDGET_SEC = 16 * 60
+LLM_STEP_BUDGET_SEC = 8 * 60
 DEFAULT_APOLLO_MAX_ORG_ENRICH = 10
 _STRICT_LLM_JD_RE = re.compile(
     r"@|\b(?:report(?:s|ing)?\s+to|hiring\s+manager|founder|co[\s\-]?founder|rekryterande|rekrytoiva)\b",
@@ -749,10 +750,14 @@ def _safe_get(
     robot_cache=None,
     deadline=None,
     domain=None,
+    status_out=None,
 ):
     """GET a public http(s) URL with SSRF checks on every redirect hop and bounded byte reads."""
     current = url
     for hop in range(max_redirects + 1):
+        if status_out is not None:
+            status_out.clear()
+            status_out["transient"] = False
         if deadline is not None and time.monotonic() >= deadline:
             return None, None
         if domain and (not is_safe_public_url(current, resolve_dns=False)
@@ -790,8 +795,13 @@ def _safe_get(
                 current = urljoin(current, loc)
                 continue
             if allow_plain_text and resp.status_code in {404, 410}:
+                if status_out is not None:
+                    status_out["status"] = resp.status_code
                 return current, ""
             if resp.status_code != 200:
+                if status_out is not None:
+                    status_out["status"] = resp.status_code
+                    status_out["transient"] = 500 <= resp.status_code < 600
                 return None, None
             ctype = ((resp.headers or {}).get("Content-Type") or "").lower()
             if sitemap:
@@ -815,7 +825,14 @@ def _safe_get(
                 if size >= max_bytes:
                     break
             body = b"".join(chunks)[:max_bytes].decode(resp.encoding or "utf-8", errors="replace")
+            if status_out is not None:
+                status_out["status"] = 200
             return current, body
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            if status_out is not None:
+                status_out["status"] = "timeout" if isinstance(exc, requests.exceptions.Timeout) else "connection_error"
+                status_out["transient"] = True
+            return None, None
         except Exception:
             return None, None
         finally:
@@ -1752,6 +1769,7 @@ _DEFAULT_CHECK_MX = check_mx
 def _load_robots(base_url, session, safe_hosts=None, deadline=None, domain=None):
     rp = RobotFileParser()
     robots_url = urljoin(base_url, "/robots.txt")
+    meta = {}
     _, body = _safe_get(
         session,
         robots_url,
@@ -1761,11 +1779,23 @@ def _load_robots(base_url, session, safe_hosts=None, deadline=None, domain=None)
         allow_plain_text=True,
         deadline=deadline,
         domain=domain,
+        status_out=meta,
     )
+    if body is None and meta.get("transient") and (deadline is None or time.monotonic() + 0.5 < deadline):
+        _, body = _safe_get(
+            session,
+            robots_url,
+            timeout=(CONNECT_TIMEOUT, 5),
+            max_bytes=MAX_ROBOTS_BYTES,
+            safe_hosts=safe_hosts,
+            allow_plain_text=True,
+            deadline=deadline,
+            domain=domain,
+        )
     if body:
         rp.parse(body.splitlines())
         return rp
-    # A missing file is allowed. Denials, timeouts and server errors defer the crawl.
+    # A missing file is allowed. 401/403/429 and persistent timeouts/5xx defer the crawl.
     if body is None:
         rp.disallow_all = True
     else:
@@ -3290,7 +3320,7 @@ def _save_jobs(db, rows):
     for start in range(0, len(rows), 200):
         batch = rows[start:start + 200]
         try:
-            receipt = retry_call(lambda: db.rpc("save_job_contacts", {"p_rows": batch}).execute()).data
+            receipt = retry_call(lambda b=batch: db.rpc("save_job_contacts", {"p_rows": b}).execute()).data
             if type(receipt) is not int or not 0 <= receipt <= len(batch):
                 raise RuntimeError("Unexpected job persistence result")
             changed += receipt
@@ -3354,8 +3384,8 @@ def load_raw_descriptions(db, jobs):
         unique_ids = sorted(set(ids))
         for i in range(0, len(unique_ids), 200):
             chunk = unique_ids[i : i + 200]
-            rows = retry_call(lambda: db.table(table).select("id,original_description")
-                              .in_("id", chunk).execute()).data
+            rows = retry_call(lambda t=table, c=chunk: db.table(t).select("id,original_description")
+                              .in_("id", c).execute()).data
             if rows is None:
                 raise RuntimeError("Missing raw job description response")
             for r in rows:
@@ -3500,16 +3530,10 @@ def _is_domain_headcount_resolved(info, site_info, wikidata_info):
         "wikidata", "snov", "apollo", "jsonld", "sec_edgar", "companies_house", "nordic_registry", "wikipedia",
     }:
         return True
-    if info.get("company_description") or info.get("job_description") or info.get("listing_bands"):
-        return True
-    if site_info.get("headcount_claims") or _parse_int_count(site_info.get("employee_count")) or site_info.get("size_bands"):
-        return True
-    if _parse_int_count(wikidata_info.get("employee_count")) or wikidata_info.get("size_bands"):
-        return True
-    return False
+    return _provisional_target_role(info, site_info, wikidata_info, None) != "unknown"
 
 
-def _provisional_target_role(info, site_info, wikidata_info, free_hc_info):
+def _provisional_headcount(info, site_info, wikidata_info, free_hc_info):
     old = info.get("existing") or {}
     claims = set()
     for v in (site_info.get("headcount_claims") or [site_info.get("employee_count")]):
@@ -3525,11 +3549,12 @@ def _provisional_target_role(info, site_info, wikidata_info, free_hc_info):
     if not claims and (n := _parse_int_count(old.get("employee_count"))):
         claims.add(n)
     if len(claims) == 1:
-        return classify_size(next(iter(claims)))[1]
+        val = next(iter(claims))
+        return classify_size(val)[1], val
     if claims and max(claims) < 30:
-        return "founder"
+        return "founder", min(claims)
     if claims and min(claims) >= 30:
-        return "hiring_manager"
+        return "hiring_manager", min(claims)
     bands = [
         *(site_info.get("size_bands") or ()),
         *(info.get("listing_bands") or ()),
@@ -3540,10 +3565,14 @@ def _provisional_target_role(info, site_info, wikidata_info, free_hc_info):
         lo, hi = max(b[0] for b in bands), min(b[1] for b in bands)
         if lo <= hi:
             if hi < 30:
-                return "founder"
+                return "founder", lo
             if lo >= 30:
-                return "hiring_manager"
-    return company_size(old)[1]
+                return "hiring_manager", lo
+    return company_size(old)[1], old.get("employee_count")
+
+
+def _provisional_target_role(info, site_info, wikidata_info, free_hc_info):
+    return _provisional_headcount(info, site_info, wikidata_info, free_hc_info)[0]
 
 
 def _has_free_target_email(domain, info, site_info, wikidata_info, target_role):
@@ -3552,6 +3581,35 @@ def _has_free_target_email(domain, info, site_info, wikidata_info, target_role):
     depts = info.get("search_departments", sorted(info.get("departments") or ()))
     if target_role == "hiring_manager" and info.get("all_jobs_have_manager"):
         return True
+    existing = info.get("existing") or {}
+    if target_role != "unknown" and (target_role != "hiring_manager" or not info.get("uncovered_dept_gaps")):
+        disc = existing.get("discovery") if isinstance(existing.get("discovery"), dict) else {}
+        checks = disc.get("checks") or {}
+        mx_hosts = disc.get("mx_hosts") if isinstance(disc.get("mx_hosts"), dict) else {}
+        ex_domain = (existing.get("domain") or domain or "").lower()
+        ex_blocked = blocked | set(disc.get("blocked_emails") or ())
+        all_depts = sorted(info.get("departments") or ())
+        for person in company_candidates(existing):
+            email = work_email(person.get("email"), domain)
+            if not email or email in ex_blocked:
+                continue
+            if role_category(person.get("title")) in {"hr", "recruiter"}:
+                continue
+            em_host = email.partition("@")[2]
+            host_mx = (
+                mx_hosts.get(em_host)
+                if em_host != ex_domain and isinstance(mx_hosts.get(em_host), bool)
+                else existing.get("mx_valid")
+            )
+            status = (
+                candidate_status(person, em_host, host_mx)
+                if em_host != ex_domain and isinstance(mx_hosts.get(em_host), bool)
+                else person.get("email_status")
+            )
+            if checks.get(email, status) in {"verified", "mx_valid"} and matches_target(
+                person.get("title"), target_role, all_depts
+            ):
+                return True
     people = [
         *(site_info.get("people") or ()),
         *(wikidata_info.get("people") or ()),
@@ -3610,19 +3668,26 @@ def _fetch_free_signals(
         "company_linkedin_url": None,
         "people": [],
     }
+    web_only_refresh = bool(info.get("web_only_refresh"))
+    existing = info.get("existing") or {}
     session = requests.Session()
     session.trust_env = False
-    need_crawl_session = not (skip_site_crawl and skip_free_headcount and skip_web_discovery)
+    need_crawl_session = not (
+        (web_only_refresh or (skip_site_crawl and skip_free_headcount)) and skip_web_discovery
+    )
     crawl_session = _configure_crawl_session(requests.Session()) if need_crawl_session else None
     try:
-        try:
-            if check_mx is _DEFAULT_CHECK_MX:
-                mx_valid, mail_provider, _ = check_mx_details(domain, session=session)
-            else:
-                mx_valid = check_mx(domain, session=session)
-        except Exception as exc:
-            errors.append(f"mx:{type(exc).__name__}")
-        if not skip_site_crawl:
+        if web_only_refresh and isinstance(existing.get("mx_valid"), bool):
+            mx_valid = existing["mx_valid"]
+        else:
+            try:
+                if check_mx is _DEFAULT_CHECK_MX:
+                    mx_valid, mail_provider, _ = check_mx_details(domain, session=session)
+                else:
+                    mx_valid = check_mx(domain, session=session)
+            except Exception as exc:
+                errors.append(f"mx:{type(exc).__name__}")
+        if not skip_site_crawl and not web_only_refresh:
             try:
                 site_info.update(
                     crawl_company_site(
@@ -3636,7 +3701,7 @@ def _fetch_free_signals(
                 )
             except Exception as exc:
                 errors.append(f"crawl:{type(exc).__name__}")
-        if not skip_wikidata:
+        if not skip_wikidata and not web_only_refresh:
             try:
                 wikidata_info = fetch_wikidata_company(
                     domain, company_name=info.get("company_name", ""), session=session
@@ -3645,7 +3710,7 @@ def _fetch_free_signals(
                 errors.append(f"wikidata:{type(exc).__name__}")
 
         free_hc_info = None
-        if not skip_free_headcount:
+        if not skip_free_headcount and not web_only_refresh:
             titles = tuple(info.get("job_titles") or ())
             need_ext_hc = not _is_domain_headcount_resolved(info, site_info, wikidata_info)
             try:
@@ -3660,11 +3725,15 @@ def _fetch_free_signals(
                         is_safe_url=is_safe_public_url,
                         deadline=run_deadline,
                         sources=ext_sources,
+                        respect_country_filters=True,
                         sec_tickers_cache=sec_tickers_cache,
                     )
-                    # Serialize only until SEC ticker map is populated (or if absent).
+                    # Serialize only until SEC ticker map is populated or records a fetch failure.
                     sec_countries = _extract_job_countries(info)
-                    if sec_tickers_cache is not None and sec_cache_lock is not None and "data" not in sec_tickers_cache:
+                    sec_cached = sec_tickers_cache is not None and (
+                        "data" in sec_tickers_cache or "error" in sec_tickers_cache
+                    )
+                    if sec_tickers_cache is not None and sec_cache_lock is not None and not sec_cached:
                         with sec_cache_lock:
                             sec_res = lookup_free_headcount(
                                 domain,
@@ -3674,6 +3743,7 @@ def _fetch_free_signals(
                                 is_safe_url=is_safe_public_url,
                                 deadline=run_deadline,
                                 sources=("sec_edgar",),
+                                respect_country_filters=True,
                                 sec_tickers_cache=sec_tickers_cache,
                             )
                     else:
@@ -3685,6 +3755,7 @@ def _fetch_free_signals(
                             is_safe_url=is_safe_public_url,
                             deadline=run_deadline,
                             sources=("sec_edgar",),
+                            respect_country_filters=True,
                             sec_tickers_cache=sec_tickers_cache,
                         )
                     free_hc_info["claims"].extend(sec_res.get("claims") or ())
@@ -3709,27 +3780,35 @@ def _fetch_free_signals(
                 site_info["free_headcount"] = free_hc_info
 
         if not skip_web_discovery:
-            prov_role = _provisional_target_role(info, site_info, wikidata_info, free_hc_info)
-            if (info.get("rediscover") or (prov_role == "hiring_manager" and info.get("search_gaps"))
+            prov_role, prov_count = _provisional_headcount(info, site_info, wikidata_info, free_hc_info)
+            if (info.get("rediscover") or (prov_role == "hiring_manager" and info.get("uncovered_dept_gaps"))
                     or not _has_free_target_email(domain, info, site_info, wikidata_info, prov_role)):
                 local_state = {}
                 local_cache = {}
+                prev_timeouts = {}
                 if web_lock is not None and web_state is not None:
                     with web_lock:
                         local_state = {
-                            k: (set(v) if isinstance(v, set) else v)
+                            k: (set(v) if isinstance(v, set) else (dict(v) if isinstance(v, dict) else v))
                             for k, v in web_state.items()
                         }
+                        prev_timeouts = dict(local_state.get("timeouts") or {})
                         if web_cache is not None:
                             local_cache = dict(web_cache)
                 elif web_state is not None:
                     local_state = web_state
                     local_cache = web_cache if web_cache is not None else {}
                 try:
-                    existing = info.get("existing") or {}
                     cursor = (existing.get("discovery") or {}).get("search_cursor", 0)
-                    plan = search_plan(info.get("company_name") or domain, info.get("search_gaps", ()),
-                                       existing.get("employee_count"), cursor) if prov_role == "hiring_manager" else []
+                    gap_source = (
+                        info.get("search_gaps", ())
+                        if info.get("rediscover")
+                        else info.get("uncovered_dept_gaps", ())
+                    )
+                    plan = search_plan(
+                        info.get("company_name") or domain, gap_source,
+                        prov_count, cursor,
+                    ) if prov_role == "hiring_manager" else []
                     web_res = discover_web_contacts(
                         domain,
                         info.get("company_name", ""),
@@ -3764,6 +3843,19 @@ def _fetch_free_signals(
                         with web_lock:
                             blocked_prov = web_state.setdefault("blocked_providers", set())
                             blocked_prov.update(local_state.get("blocked_providers") or ())
+                            local_timeouts = local_state.get("timeouts")
+                            if isinstance(local_timeouts, dict):
+                                web_timeouts = web_state.setdefault("timeouts", {})
+                                for prov, curr in local_timeouts.items():
+                                    prev = prev_timeouts.get(prov, 0)
+                                    if curr == 0 and prev > 0:
+                                        if prov not in blocked_prov:
+                                            web_timeouts[prov] = 0
+                                    elif curr > prev:
+                                        total = web_timeouts.get(prov, 0) + (curr - prev)
+                                        web_timeouts[prov] = total
+                                        if total >= 2:
+                                            blocked_prov.add(prov)
                             if web_cache is not None and local_cache:
                                 web_cache.update(local_cache)
     finally:
@@ -4258,6 +4350,15 @@ def _enrich_prepare(
     }
 
 
+_PROVIDER_VERIFY_RANK = {
+    "apollo": 0, "hunter": 0, "snov": 0,
+    "jd_direct": 0, "jd_named_manager": 0, "jd_consensus": 0,
+    "site_crawl": 1, "jsonld": 1, "spa": 1, "wikidata": 1, "llm_jd": 1, "llm_site": 1,
+    "github_public": 2, "web_press_release": 2,
+    "site_name_match": 3, "web_search": 3,
+}
+
+
 def _enrich_verify(ctx, hunter):
     ctx["verified_this_run"] = False
     if not hunter or hunter.disabled:
@@ -4269,7 +4370,14 @@ def _enrich_verify(ctx, hunter):
     target_role = ctx["target_role"]
     all_depts = ctx["all_depts"]
     verify_attempts = 0
-    for bucket in (ctx["candidates"], ctx["site_people"], ctx["job_managers"], ctx["job_leads"]):
+    sorted_candidates = sorted(
+        ctx["candidates"],
+        key=lambda p: (
+            not matches_target(p.get("title"), target_role, all_depts),
+            _PROVIDER_VERIFY_RANK.get(p.get("provider"), 3),
+        ),
+    )
+    for bucket in (ctx["job_managers"], ctx["job_leads"], sorted_candidates, ctx["site_people"]):
         for person in bucket:
             if hunter.disabled or (
                 tracker is not None and hasattr(tracker, "can_spend") and not tracker.can_spend("hunter", 0.5)
@@ -4505,7 +4613,7 @@ def _enrich_finalize(ctx, apollo, hunter, snov):
         "last_error": "; ".join(errors) or None,
         "discovery": {
             "version": 3,
-            "site_search_version": prior_discovery.get("site_search_version") if skip_site_crawl else 1,
+            "site_search_version": prior_discovery.get("site_search_version") if (skip_site_crawl or info.get("web_only_refresh")) else 1,
             "headcount_claims": claims,
             **({"headcount_evidence": headcount_evidence} if headcount_evidence else {}),
             "company_linkedin_source": company_li_source if picked.get("company_linkedin_url") else None,
@@ -4684,11 +4792,12 @@ def _prepare_domain(info, existing):
         status = checks.get(em, status)
         if status == "verified" and c.get("name") and em not in blocked:
             verified_titles.append(c.get("title") or "")
-        if status in {"verified", "mx_valid"}:
+        if em not in blocked and status in {"verified", "mx_valid"}:
             covered.update(d for d in pending if department_match(c.get("title"), [d]))
     info.update(
         uncovered=sum(n for d, n in pending.items() if d not in covered),
         blocked_emails=blocked,
+        uncovered_dept_gaps=[(job, jd) for job, jd in gaps if job.get("department") and job["department"] not in covered],
         search_gaps=[(job, jd) for job, jd in gaps if job.get("department") and not any(
             department_match(t, [job["department"]]) and scope_match(t, job.get("location")) is True
             for t in verified_titles)],
@@ -4696,6 +4805,26 @@ def _prepare_domain(info, existing):
         search_departments=[d for d, _ in pending.most_common() if d not in covered],
         manager_names=list(names), reporting_titles=[t for t, _ in titles.most_common()],
     )
+
+
+def _has_verified_founder(company, info):
+    disc = company.get("discovery") if isinstance(company.get("discovery"), dict) else {}
+    checks = disc.get("checks") or {}
+    mx_hosts = disc.get("mx_hosts") if isinstance(disc.get("mx_hosts"), dict) else {}
+    comp_domain = (company.get("domain") or "").lower()
+    blocked = set(info.get("blocked_emails") or ()) | set(disc.get("blocked_emails") or ())
+    for c in company_candidates(company):
+        if role_category(c.get("title")) != "founder":
+            continue
+        em = work_email(c.get("email"), comp_domain)
+        if not em or em in blocked:
+            continue
+        em_host = em.partition("@")[2]
+        host_mx = mx_hosts.get(em_host) if em_host != comp_domain and isinstance(mx_hosts.get(em_host), bool) else company.get("mx_valid")
+        status = candidate_status(c, em_host, host_mx) if em_host != comp_domain and isinstance(mx_hosts.get(em_host), bool) else c.get("email_status")
+        if checks.get(em, status) == "verified":
+            return True
+    return False
 
 
 def _gap_domains(groups, now=None):
@@ -4708,6 +4837,8 @@ def _gap_domains(groups, now=None):
             continue
         gaps = len(info["search_gaps"])
         if now and (not gaps or company_size(company)[1] != "hiring_manager" or _is_recent_iso(stamp, 1, now)):
+            continue
+        if not now and company_size(company)[1] == "founder" and _has_verified_founder(company, info):
             continue
         if gaps or not company.get("source_provider"):
             candidates.append((stamp, -gaps, domain))
@@ -5019,6 +5150,11 @@ def _run_enrichment_core(
     llm_site_cache = {}
     llm_jd_touched = set()
     if active_llm is not None or cached_jds:
+        llm_deadline = time.monotonic() + LLM_STEP_BUDGET_SEC
+        if run_deadline is not None:
+            rem = max(0.0, run_deadline - time.monotonic())
+            llm_deadline = min(llm_deadline, time.monotonic() + max(0.0, rem - min(300.0, rem * 0.5)))
+
         def _llm_budget_left():
             if active_llm is None:
                 return False
@@ -5101,9 +5237,9 @@ def _run_enrichment_core(
         llm_site_done = set()
 
         def _try_llm_site(dom, info):
-            if dom in llm_site_done or not _llm_budget_left():
+            if info.get("web_only_refresh") or dom in llm_site_done or not _llm_budget_left():
                 return
-            if run_deadline is not None and time.monotonic() >= run_deadline:
+            if time.monotonic() >= llm_deadline:
                 return
             _, _, s_info, _, _ = free_results[dom]
             sample = s_info.get("site_text_sample") or ""
@@ -5139,7 +5275,7 @@ def _run_enrichment_core(
         for dom, amb_em, j, jd_row, raw in sorted(
             ambiguous_jd_items, key=lambda item: (-groups[item[0]]["jobs_30d"], item[0])
         ):
-            if not _llm_budget_left() or (run_deadline is not None and time.monotonic() >= run_deadline):
+            if not _llm_budget_left() or time.monotonic() >= llm_deadline:
                 break
             if (dom, amb_em) in amb_seen_email or amb_per_dom[dom] >= 2:
                 continue
@@ -5176,10 +5312,10 @@ def _run_enrichment_core(
             cl_by_dom[dom].append((j, jd_row, raw))
         dom_order = sorted(cl_by_dom, key=lambda d: (-groups[d]["jobs_30d"], d))
         round_idx = 0
-        while dom_order and _llm_budget_left() and (run_deadline is None or time.monotonic() < run_deadline):
+        while dom_order and _llm_budget_left() and time.monotonic() < llm_deadline:
             next_order = []
             for dom in dom_order:
-                if not _llm_budget_left() or (run_deadline is not None and time.monotonic() >= run_deadline):
+                if not _llm_budget_left() or time.monotonic() >= llm_deadline:
                     break
                 items = cl_by_dom[dom]
                 if round_idx < len(items):

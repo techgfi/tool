@@ -1152,6 +1152,9 @@ def lookup_sec_edgar(
 
     if isinstance(sec_tickers_cache, dict) and "data" in sec_tickers_cache:
         tickers_data = sec_tickers_cache["data"]
+    elif isinstance(sec_tickers_cache, dict) and "error" in sec_tickers_cache:
+        err_st, err_detail = sec_tickers_cache["error"]
+        return _make_claim("sec_edgar", err_st, source_url=SEC_TICKERS_URL, raw_text=err_detail)
     else:
         st, body, _, detail = _http_fetch(
             SEC_TICKERS_URL,
@@ -1166,9 +1169,13 @@ def lookup_sec_edgar(
             safe_cache=safe_cache,
         )
         if st != "ok":
+            if isinstance(sec_tickers_cache, dict) and st != "skipped":
+                sec_tickers_cache["error"] = (st, detail)
             return _make_claim("sec_edgar", st, source_url=SEC_TICKERS_URL, raw_text=detail)
         tickers_data = _parse_json_safe(body)
         if tickers_data is None:
+            if isinstance(sec_tickers_cache, dict):
+                sec_tickers_cache["error"] = ("error", "invalid_tickers_json")
             return _make_claim("sec_edgar", "error", source_url=SEC_TICKERS_URL, raw_text="invalid_tickers_json")
         if isinstance(sec_tickers_cache, dict):
             sec_tickers_cache["data"] = tickers_data
@@ -2349,6 +2356,7 @@ def lookup_free_headcount(
     open_role_threshold=OPEN_ROLE_FLOOR_THRESHOLD,
     open_job_count=None,
     sources=None,
+    respect_country_filters=False,
     sec_tickers_cache=None,
     companies_house_api_key=None,
     sec_user_agent=None,
@@ -2360,7 +2368,7 @@ def lookup_free_headcount(
     """
     environ = os.environ if env is None else env
     selected = list(ALL_SOURCES if sources is None else [s for s in sources if s in ALL_SOURCES])
-    explicit_sources = sources is not None
+    gate_by_country = (sources is None) or respect_country_filters
     norm_countries = _normalize_countries(countries)
     host = _host_without_www(domain)
 
@@ -2398,7 +2406,7 @@ def lookup_free_headcount(
             elif not host:
                 claim = _make_claim(src, "skipped", raw_text="missing_domain")
             elif src == "sec_edgar":
-                if not explicit_sources and norm_countries and "US" not in norm_countries:
+                if gate_by_country and norm_countries and "US" not in norm_countries:
                     claim = _make_claim(src, "skipped", raw_text="non_us_country")
                 else:
                     claim = lookup_sec_edgar(
@@ -2415,7 +2423,7 @@ def lookup_free_headcount(
                         safe_cache=safe_cache,
                     )
             elif src == "companies_house":
-                if not explicit_sources and norm_countries and "GB" not in norm_countries and not host.endswith(".uk"):
+                if gate_by_country and norm_countries and "GB" not in norm_countries and not host.endswith(".uk"):
                     claim = _make_claim(src, "skipped", raw_text="non_uk_country")
                 else:
                     claim = lookup_companies_house(
@@ -2431,7 +2439,7 @@ def lookup_free_headcount(
                     )
             elif src == "nordic_registry":
                 nordic_hit = bool(norm_countries & {"SE", "NO"}) or host.endswith((".se", ".no"))
-                if not explicit_sources and not nordic_hit:
+                if gate_by_country and not nordic_hit:
                     claim = _make_claim(src, "skipped", raw_text="non_nordic_country")
                 else:
                     claim = lookup_nordic_registry(

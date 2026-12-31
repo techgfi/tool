@@ -3291,5 +3291,336 @@ class TestPhase5BudgetAndFunnels(unittest.TestCase):
         self.assertEqual(len(rl_jds[0]["outreach"].get("additional_contacts") or ()), 0)
 
 
+class TestHillclimbFixes(unittest.TestCase):
+    def test_fetch_free_signals_respects_country_filters_and_sec_negative_cache(self):
+        seen_calls = []
+
+        def _fake_lookup(domain, company_name="", **kw):
+            seen_calls.append((domain, kw.get("sources"), kw.get("respect_country_filters")))
+            if "sec_edgar" in (kw.get("sources") or ()):
+                kw["sec_tickers_cache"]["error"] = ("blocked", "http_403")
+                return {"claims": [], "headcount_claims": [], "size_bands": [], "source_statuses": {"sec_edgar": "blocked"}}
+            return {"claims": [], "headcount_claims": [], "size_bands": [], "source_statuses": {"wikipedia": "not_found"}}
+
+        info = {
+            "company_name": "Acme India",
+            "company_website": "https://acme.in",
+            "departments": {"Engineering"},
+            "job_titles": ["Engineer"],
+            "openings": [({"location": "Bengaluru, IN"}, {})],
+            "existing": {},
+        }
+        sec_cache = {}
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])), \
+             patch.object(ce, "lookup_free_headcount", side_effect=_fake_lookup):
+            ce._fetch_free_signals(
+                "acme.in", info, skip_site_crawl=True, skip_wikidata=True,
+                skip_web_discovery=True, sec_tickers_cache=sec_cache, sec_cache_lock=ce.threading.Lock(),
+            )
+        self.assertTrue(all(flag is True for _, _, flag in seen_calls))
+        self.assertIn("error", sec_cache)
+
+    def test_enrich_verify_prioritizes_job_managers_and_leads_over_weak_candidates(self):
+        hunter = MagicMock(disabled=False)
+        hunter.name = "hunter"
+        hunter.tracker = None
+        hunter.verify_email.return_value = "valid"
+        ctx = {
+            "domain": "acme.io",
+            "checks": {},
+            "email_host_mx_cache": {"acme.io": True},
+            "target_role": "hiring_manager",
+            "all_depts": ["Engineering"],
+            "job_managers": [{"name": "Mgr One", "title": "Engineering Manager", "email": "mgr@acme.io", "provider": "jd_named_manager"}],
+            "job_leads": [{"name": "Lead One", "title": "Lead (job listing)", "email": "lead@acme.io", "provider": "jd_direct"}],
+            "candidates": [
+                {"name": "Web One", "title": "Head of Engineering", "email": "web@acme.io", "provider": "web_search"},
+                {"name": "Name Match", "title": "Director of Engineering", "email": "nm@acme.io", "provider": "site_name_match"},
+                {"name": "Apollo One", "title": "VP Engineering", "email": "ap@acme.io", "provider": "apollo"},
+            ],
+            "site_people": [{"name": "Site One", "title": "Engineering Director", "email": "site@acme.io", "provider": "site_crawl"}],
+        }
+        ce._enrich_verify(ctx, hunter)
+        self.assertEqual(
+            [c.args[0] for c in hunter.verify_email.call_args_list],
+            ["mgr@acme.io", "lead@acme.io", "ap@acme.io"],
+        )
+
+    def test_web_only_refresh_search_gaps_resolved_headcount_and_founder_skip(self):
+        # Cross-30 band and conflict are NOT resolved headcounts.
+        self.assertFalse(ce._is_domain_headcount_resolved(
+            {"existing": {}}, {"size_bands": [(11, 50)]}, {},
+        ))
+        self.assertFalse(ce._is_domain_headcount_resolved(
+            {"existing": {}}, {"headcount_claims": [15, 200]}, {},
+        ))
+        self.assertTrue(ce._is_domain_headcount_resolved(
+            {"existing": {}}, {"headcount_claims": [150]}, {},
+        ))
+
+        # web_only_refresh makes 0 crawl, wikidata, free_hc, and llm_site calls.
+        job = {
+            "source_table": "jobs", "job_id": 1, "company_name": "Northgrid",
+            "company_website": "https://northgrid.io", "title": "Engineer",
+            "department": "Engineering", "location": "Stockholm, Sweden",
+            "published_at": "2026-12-20", "is_synced": True,
+        }
+        info = {
+            "company_name": "Northgrid", "company_website": "https://northgrid.io",
+            "departments": {"Engineering"}, "search_departments": ["Engineering"],
+            "job_titles": ["Engineer"], "openings": [(job, {})],
+            "existing": {"domain": "northgrid.io", "employee_count": 200, "mx_valid": True, "source_provider": "site_crawl"},
+            "rediscover": True, "web_only_refresh": True, "search_gaps": [(job, {})], "uncovered_dept_gaps": [],
+        }
+        with patch.object(ce, "crawl_company_site") as m_crawl, \
+             patch.object(ce, "fetch_wikidata_company") as m_wd, \
+             patch.object(ce, "lookup_free_headcount") as m_fh, \
+             patch.object(ce, "discover_web_contacts", return_value={"queries_run": [], "people": [], "emails": [], "statuses": {}}) as m_web, \
+             patch.object(ce, "search_plan", return_value=["q1"]) as m_plan:
+            ce._fetch_free_signals("northgrid.io", info)
+        m_crawl.assert_not_called()
+        m_wd.assert_not_called()
+        m_fh.assert_not_called()
+        m_web.assert_called_once()
+        self.assertEqual(m_plan.call_args.args[2], 200)
+
+        # Covered >=30 company (verified dept lead lacks literal city) skips normal-run search
+        # but stays in search_gaps for rediscovery rotation; freshly resolved headcount feeds search_plan.
+        covered_info = {
+            "company_name": "Northgrid", "company_website": "https://northgrid.io",
+            "departments": {"Engineering"}, "job_titles": ["Engineer"],
+            "openings": [(job, {})],
+        }
+        existing_cov = {
+            "domain": "northgrid.io", "employee_count": 500, "mx_valid": True,
+            "primary_name": "Alice Roe", "primary_title": "Head of Engineering",
+            "primary_email": "alice@northgrid.io", "primary_email_verified": "verified",
+            "source_provider": "site_crawl",
+        }
+        ce._prepare_domain(covered_info, existing_cov)
+        self.assertEqual(covered_info["uncovered_dept_gaps"], [])
+        self.assertEqual(len(covered_info["search_gaps"]), 1)
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])), \
+             patch.object(ce, "discover_web_contacts") as m_web2:
+            ce._fetch_free_signals(
+                "northgrid.io", covered_info,
+                skip_site_crawl=True, skip_wikidata=True, skip_free_headcount=True,
+            )
+        m_web2.assert_not_called()
+
+        # Freshly resolved headcount from Wikidata passes into search_plan (not stale None).
+        uncov_info = {
+            "company_name": "NewCo", "company_website": "https://newco.io",
+            "departments": {"Engineering"}, "job_titles": ["Engineer"],
+            "openings": [(job, {})],
+        }
+        ce._prepare_domain(uncov_info, {"domain": "newco.io", "employee_count": None})
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])), \
+             patch.object(ce, "fetch_wikidata_company", return_value={"employee_count": 1200, "people": []}), \
+             patch.object(ce, "search_plan", return_value=["q1"]) as m_plan2, \
+             patch.object(ce, "discover_web_contacts", return_value={"queries_run": [], "people": [], "emails": [], "statuses": {}}):
+            ce._fetch_free_signals(
+                "newco.io", uncov_info,
+                skip_site_crawl=True, skip_free_headcount=True,
+            )
+        self.assertEqual(m_plan2.call_args.args[2], 1200)
+
+        # rediscover=True skips <30 company with a verified founder.
+        founder_info = {"openings": [(job, {})], "search_gaps": [(job, {})], "blocked_emails": set()}
+        founder_info["existing"] = {
+            "domain": "tiny.io", "employee_count": 12, "mx_valid": True,
+            "primary_name": "Sam Founder", "primary_title": "Founder",
+            "primary_email": "sam@tiny.io", "primary_email_verified": "verified",
+            "source_provider": "site_crawl",
+        }
+        self.assertEqual(ce._gap_domains({"tiny.io": founder_info}), [])
+
+    def test_ddg_two_timeout_circuit_breaker_persists_across_domains(self):
+        web_state = {"blocked_providers": set()}
+        web_lock = ce.threading.Lock()
+        timeout_hits = 0
+
+        def _fake_discover(dom, *_a, state=None, **_kw):
+            nonlocal timeout_hits
+            if "ddg" in state.setdefault("blocked_providers", set()):
+                return {"queries_run": [], "people": [], "emails": [], "statuses": {"ddg": "blocked"}}
+            timeout_hits += 1
+            t = state.setdefault("timeouts", {})
+            t["ddg"] = t.get("ddg", 0) + 1
+            if t["ddg"] >= 2:
+                state["blocked_providers"].add("ddg")
+            return {"queries_run": [], "people": [], "emails": [], "statuses": {"ddg": "timeout"}}
+
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])), \
+             patch.object(ce, "discover_web_contacts", side_effect=_fake_discover):
+            for idx in range(3):
+                info = {
+                    "company_name": f"Co{idx}", "company_website": f"https://co{idx}.io",
+                    "departments": {"Sales"}, "job_titles": ["AE"], "openings": [], "existing": {},
+                }
+                ce._fetch_free_signals(
+                    f"co{idx}.io", info,
+                    skip_site_crawl=True, skip_wikidata=True, skip_free_headcount=True,
+                    web_state=web_state, web_lock=web_lock,
+                )
+        self.assertEqual(timeout_hits, 2)
+        self.assertEqual(web_state["timeouts"]["ddg"], 2)
+        self.assertIn("ddg", web_state["blocked_providers"])
+
+    def test_step25_sub_deadline_preserves_step3b_and_skips_llm_site_on_web_only_refresh(self):
+        jobs = [
+            {
+                "source_table": "jobs", "job_id": 1, "company_name": "WebRef",
+                "company_website": "https://webref.io", "title": "Engineer",
+                "department": "Engineering", "location": "Stockholm, Sweden",
+                "published_at": "2026-12-20", "is_synced": True,
+            },
+            {
+                "source_table": "jobs", "job_id": 2, "company_name": "SlowLLM",
+                "company_website": "https://slowllm.io", "title": "Engineer",
+                "department": "Engineering", "location": "Stockholm, Sweden",
+                "published_at": "2026-12-20", "is_synced": True,
+            },
+        ]
+        descs = {
+            ("jobs", 1): "Report to Hiring Manager.",
+            ("jobs", 2): "Report to Hiring Manager.",
+        }
+        now = datetime(2026, 12, 31, 12, tzinfo=timezone.utc)
+        existing = {
+            "webref.io": {
+                "domain": "webref.io", "employee_count": 200, "mx_valid": True,
+                "source_provider": "site_crawl", "enriched_at": now.isoformat(),
+                "primary_name": "Alice Roe", "primary_title": "Head of Engineering",
+                "primary_email": "alice@webref.io", "primary_email_verified": "verified",
+                "discovery": {
+                    "version": 3, "site_search_version": 1, "search_cursor": 0,
+                    "departments": ["Engineering"],
+                    "rediscovered_at": "2026-01-01T00:00:00+00:00",
+                },
+            },
+        }
+        llm_calls = []
+
+        def _fake_llm(*_a, kind, domain, **_kw):
+            llm_calls.append((kind, domain))
+            return {"people": [], "excluded_people": [], "headcount_claims": [], "size_bands": [], "claims": []}
+
+        fake_client = MagicMock(enabled=True)
+        fake_client.budget.can_call.return_value = True
+        fake_client.budget.calls_made = 0
+        fake_client.status_counts = {}
+
+        class _DummyUsage:
+            attempts = {}
+            errors = ()
+
+            def reserve(self, *_a, **_kw):
+                return False
+
+        crawl_calls = []
+
+        def _fake_crawl(dom, *_a, **_kw):
+            crawl_calls.append(dom)
+            return {"emails": [], "people": [], "site_text_sample": "About us " * 10}
+
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])), \
+             patch.object(ce, "crawl_company_site", side_effect=_fake_crawl), \
+             patch.object(ce, "discover_web_contacts", return_value={"queries_run": [], "people": [], "emails": [], "statuses": {}}), \
+             patch.object(ce, "extract_with_llm", side_effect=_fake_llm):
+            rows, _, summary = ce._run_enrichment_core(
+                jobs, descs, existing,
+                dry_run=False, skip_wikidata=True, skip_free_headcount=True,
+                llm_extractor=fake_client, usage=_DummyUsage(), max_workers=1,
+                runtime_budget_sec=0.0, now=now,
+            )
+        # webref.io ran strictly as web_only_refresh: 0 crawl and 0 llm_site calls.
+        self.assertEqual(crawl_calls, ["slowllm.io"])
+        self.assertFalse(any(d == "webref.io" and k == "site" for k, d in llm_calls))
+        # Test explicit sub-deadline stops Step 2.5 before exhausting run_deadline.
+        self.assertEqual(summary["companies_processed"], 2)
+        self.assertFalse(summary["budget_stopped"])
+        self.assertEqual({r["domain"] for r in rows}, {"webref.io", "slowllm.io"})
+
+        # Verify LLM_STEP_BUDGET_SEC stops Step 2.5 while Step 3b still finishes cleanly.
+        llm_calls.clear()
+        with patch.object(ce, "LLM_STEP_BUDGET_SEC", 0.0), \
+             patch.object(ce, "check_mx_details", return_value=(True, None, [])), \
+             patch.object(ce, "crawl_company_site", return_value={"emails": [], "people": [], "site_text_sample": "About us " * 10}), \
+             patch.object(ce, "discover_web_contacts", return_value={"queries_run": [], "people": [], "emails": [], "statuses": {}}), \
+             patch.object(ce, "extract_with_llm", side_effect=_fake_llm):
+            rows2, _, summary2 = ce._run_enrichment_core(
+                jobs, descs, existing,
+                dry_run=True, skip_wikidata=True, skip_free_headcount=True,
+                llm_extractor=fake_client, max_workers=1, now=now,
+            )
+        self.assertEqual(llm_calls, [])
+        self.assertEqual([r["domain"] for r in rows2], ["slowllm.io"])
+        self.assertFalse(summary2["budget_stopped"])
+
+    def test_load_robots_retries_503_once_and_never_retries_403(self):
+        sess_503 = MagicMock()
+        sess_503.get.side_effect = [
+            _fake_resp(503, text=""),
+            _fake_resp(200, text="User-agent: *\nAllow: /\n", headers={"Content-Type": "text/plain"}),
+        ]
+        with patch.object(ce, "is_safe_public_url", return_value=True):
+            rp = ce._load_robots("https://retry.example", sess_503)
+        self.assertEqual(sess_503.get.call_count, 2)
+        self.assertTrue(rp.can_fetch(ce.USER_AGENT, "https://retry.example/about"))
+
+        for code in (401, 403, 429):
+            with self.subTest(code=code):
+                sess = MagicMock()
+                sess.get.return_value = _fake_resp(code, text="")
+                with patch.object(ce, "is_safe_public_url", return_value=True):
+                    rp = ce._load_robots("https://deny.example", sess)
+                self.assertEqual(sess.get.call_count, 1)
+                self.assertTrue(rp.disallow_all)
+
+    def test_workflow_resume_step_env_and_summary_merge(self):
+        import yaml
+        from pathlib import Path
+        import tempfile
+        import json
+
+        wf_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "contact-enrichment.yml"
+        wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        steps = wf["jobs"]["enrich"]["steps"]
+        resume = next(s for s in steps if s.get("name") == "Resume pending mailbox checks after full discovery")
+        for var in ("GETPROSPECT_API_KEY", "ENROW_API_KEY", "DATAGMA_API_KEY", "MINELEAD_API_KEY"):
+            self.assertIn(var, resume["env"])
+        py_src = resume["run"].split("<<'PYMERGE'\n", 1)[1].rsplit("\nPYMERGE", 1)[0]
+        with tempfile.TemporaryDirectory() as td:
+            art = Path(td) / "artifacts"
+            art.mkdir()
+            (art / "summary.json").write_text(json.dumps({
+                "reserved_api_attempts": {"tinysearch": 4, "getprospect_verify": 2},
+                "usage_errors": ["e1"],
+                "job_rows_changed": 3,
+                "matched_by_role": {"founder": 1},
+                "email_verified": {"verified": 1},
+            }))
+            (art / "backfill.json").write_text(json.dumps({
+                "priority": {}, "getprospect": {}, "verified_unrestricted_emails": 2,
+                "review_email_checks": {}, "job_queues": {}, "job_queues_expanded": {},
+                "target_email_checks": {}, "distinct_target_emails": 2,
+                "jobs_with_target_email": 2, "jobs_needing_research": 0, "distinct_review_emails": 0,
+                "matched_by_role": {"founder": 2}, "email_verified": {"verified": 2},
+                "job_rows_changed": 5, "upsert_errors": 0, "company_write_failures": 0, "job_batch_failures": 0,
+                "reserved_api_attempts": {"getprospect_verify": 3, "enrow": 1},
+                "usage_errors": ["e2"],
+            }))
+            import subprocess
+            import sys
+            subprocess.run([sys.executable, "-c", py_src], cwd=td, check=True)
+            merged = json.loads((art / "summary.json").read_text())
+        self.assertEqual(merged["reserved_api_attempts"], {"tinysearch": 4, "getprospect_verify": 5, "enrow": 1})
+        self.assertEqual(merged["matched_by_role"], {"founder": 2})
+        self.assertEqual(merged["email_verified"], {"verified": 2})
+        self.assertEqual(merged["usage_errors"], ["e1", "e2"])
+        self.assertEqual(merged["job_rows_changed"], 8)
+
+
 if __name__ == "__main__":
     unittest.main()
