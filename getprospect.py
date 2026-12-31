@@ -13,7 +13,8 @@ from outreach_exports import annotate_queue, job_export
 
 
 class GetProspect:
-    def __init__(self, key, session=requests):
+    def __init__(self, key, session=requests, usage=None):
+        self.usage = usage
         self.key = key.strip()
         self.session = session
         self.remaining = {"verify": 200, "find": 15}
@@ -31,6 +32,10 @@ class GetProspect:
             time.sleep(delay)
         if action == "find":
             self.next_find = time.monotonic() + 13
+        if self.usage and not self.usage.reserve("getprospect_" + action):
+            self.remaining[action] = 0
+            self.stats[action + "_budget_stopped"] += 1
+            return None
         self.remaining[action] -= 1
         self.stats[action + "_attempts"] += 1
         try:

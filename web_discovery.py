@@ -1847,8 +1847,10 @@ def result_matches_company(result: dict, company_name: str, domain: str) -> bool
 class SearchBudget:
     """One shared gate per API across all domain workers in a run."""
 
-    def __init__(self):
-        self.remaining = {"tinysearch": 150, "tavily": 30}
+    def __init__(self, usage=None):
+        self.usage = usage
+        self.remaining = {"tinysearch": 150, "tavily": 30, "exa": 35, "brightdata": 100,
+                          "tinyfetch": 60, "firecrawl": 10}
         self.locks = {name: threading.Lock() for name in self.remaining}
         self.stopped = {}
         self.next_start = {}
@@ -1866,14 +1868,38 @@ class SearchBudget:
                 return "timeout", None
             if delay and sleep_fn:
                 sleep_fn(delay)
-            tiny = provider == "tinysearch"
-            self.next_start[provider] = time.monotonic() + (2.1 if tiny else 1.1)
+            if self.usage and not self.usage.reserve(provider):
+                return "budget_exhausted", None
+            self.next_start[provider] = time.monotonic() + (2.1 if provider.startswith("tiny") else 1.1)
             self.remaining[provider] -= 1
+            params = None
+            headers = {"Authorization": f"Bearer {key}"}
+            if provider == "tinysearch":
+                endpoint = "https://api.search.tinyfish.ai/"
+                headers, params, payload = {"X-API-Key": key}, {"query": query}, None
+            elif provider == "tavily":
+                endpoint = "https://api.tavily.com/search"
+                payload = {"query": query, "search_depth": "basic", "max_results": 10}
+            elif provider == "exa":
+                endpoint = "https://api.exa.ai/search"
+                headers = {"x-api-key": key}
+                payload = {"query": query, "type": "lite", "numResults": 8,
+                           "contents": {"highlights": {"maxCharacters": 650}}}
+            elif provider == "brightdata":
+                endpoint = "https://api.brightdata.com/request"
+                payload = {"zone": key[1], "format": "raw",
+                           "url": "https://www.google.com/search?brd_json=1&q=" + quote_plus(query)}
+                headers = {"Authorization": f"Bearer {key[0]}"}
+            elif provider == "tinyfetch":
+                endpoint = "https://api.fetch.tinyfish.ai/"
+                headers, payload = {"X-API-Key": key}, {"urls": [query]}
+            elif provider == "firecrawl":
+                endpoint = "https://api.firecrawl.dev/v2/scrape"
+                payload = {"url": query, "formats": ["markdown"], "onlyMainContent": True}
+            else:
+                raise ValueError("Unknown provider")
             status, code, _, body, _ = _http_request(
-                "https://api.search.tinyfish.ai/" if tiny else "https://api.tavily.com/search",
-                headers={"X-API-Key": key} if tiny else {"Authorization": f"Bearer {key}"},
-                params={"query": query} if tiny else None,
-                json_body=None if tiny else {"query": query, "search_depth": "basic", "max_results": 10},
+                endpoint, headers=headers, params=params, json_body=payload,
                 deadline=deadline, max_redirects=0, max_bytes=MAX_JSON_BYTES,
                 check_captcha_body=False, **http,
             )
@@ -1883,11 +1909,29 @@ class SearchBudget:
                 status = "quota_exhausted"
             if status == "ok":
                 try:
-                    items = json.loads(body)["results"]
+                    data = json.loads(body)
+                    if provider in {"tinyfetch", "firecrawl"}:
+                        if provider == "tinyfetch":
+                            page = data["results"][0]
+                            final = page.get("final_url") or page["url"]
+                            content = page.get("text")
+                        else:
+                            page = data["data"]
+                            final = page["metadata"]["url"]
+                            content = page.get("markdown")
+                        if _url_origin(final) != _url_origin(query) or not isinstance(content, str):
+                            return "no_results", []
+                        return "ok", content[:60000]
+                    items = data["organic" if provider == "brightdata" else "results"]
+                    if provider == "brightdata":
+                        items = [dict(i, url=i.get("link"), snippet=i.get("description")) for i in items]
+                    if provider == "exa":
+                        items = [dict(i, snippet=" ".join(i.get("highlights") or [])) for i in items]
                     if isinstance(items, list):
-                        return "ok", _parse_search_items(items, "snippet" if tiny else "content")
-                except (ValueError, KeyError, TypeError):
-                    pass
+                        return "ok", _parse_search_items(items, "content" if provider == "tavily" else "snippet")
+                except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+                    if provider in {"tinyfetch", "firecrawl"}:
+                        return "no_results", []
                 status = "invalid_response"
             self.stopped[provider] = status
             return status, []
@@ -1919,9 +1963,12 @@ def discover_web_search(
     env_map = os.environ if env is None else env
     brave_key = brave_api_key if brave_api_key is not None else (env_map.get("BRAVE_SEARCH_API_KEY") or "").strip() or None
     keys = {name: (env_map.get(var) or "").strip() for name, var in (
-        ("tinysearch", "TINYFISH_API_KEY"), ("tavily", "TAVILY_API_KEY")
+        ("tinysearch", "TINYFISH_API_KEY"), ("exa", "EXA_API_KEY"), ("tavily", "TAVILY_API_KEY")
     )}
     apis = [name for name, key in keys.items() if key]
+    if env_map.get("BRIGHT_DATA_API_KEY") and env_map.get("BRIGHT_DATA_ZONE"):
+        keys["brightdata"] = (env_map["BRIGHT_DATA_API_KEY"], env_map["BRIGHT_DATA_ZONE"])
+        apis.insert(1 if "tinysearch" in apis else 0, "brightdata")
     legacy = "brave" if brave_key else "ddg"
     provider = apis[0] if apis else legacy
     budget = (state if state is not None else {}).setdefault("search_budget", SearchBudget())
@@ -1931,6 +1978,10 @@ def discover_web_search(
         company_name, norm_domain, target_role=target_role,
         departments=departments, reporting_titles=reporting_titles, max_queries=max_q,
     )
+    if apis and len(queries) >= 2:
+        dept = next((_clean_department_phrase(d) for d in departments if d and d not in {"HR", "Recruiting"}), "")
+        title = "founder" if target_role == "founder" else (dept or "hiring manager")
+        queries[1] = f'site:linkedin.com/in/ "{_sanitize_query_term(company_name) or norm_domain}" "{_sanitize_query_term(title)}"'
     out = {
         "provider": provider,
         "people": [],
@@ -2258,6 +2309,7 @@ def discover_press_release_hints(
     max_pages: int = 3,
     deadline: float | None = None,
     state: dict | None = None,
+    env=None,
 ) -> dict:
     """Fetch up to max_pages public press/newsroom/sitemap URLs discovered in search results."""
     norm_domain = _host_without_www(domain)
@@ -2343,6 +2395,27 @@ def discover_press_release_hints(
         parsed = extract_press_release_contacts(
             body, final_url, company_name=company_name, domain=norm_domain, departments=departments
         )
+        # Render only sparse, successfully fetched first-party pages. Never retry blocks.
+        if (not parsed["people"] and not parsed["emails"] and not parsed["excluded_people"]
+                and _url_matches_company_domain(final_url, norm_domain)
+                and _SITEMAP_CONTACT_HINT_RE.search(urlparse(final_url).path)
+                and not urlparse(final_url).query and final_url.startswith("https://")
+                and len(BeautifulSoup(body, "html.parser").get_text(strip=True)) < 600
+                and state is not None and "search_budget" in state):
+            config = os.environ if env is None else env
+            for name, secret in (("tinyfetch", "TINYFISH_API_KEY"), ("firecrawl", "FIRECRAWL_API_KEY")):
+                if not config.get(secret):
+                    continue
+                label, content = state["search_budget"].search(
+                    name, config[secret], final_url, deadline=deadline, sleep_fn=time.sleep,
+                    session=session, fetch_fn=fetch_fn, is_safe_url=is_safe_url, safe_hosts=safe_hosts)
+                out.setdefault("render_statuses", {})[name] = label
+                if label != "ok" or not content:
+                    break
+                parsed = extract_press_release_contacts(
+                    content, final_url, company_name=company_name, domain=norm_domain, departments=departments)
+                if parsed["people"] or parsed["emails"] or parsed["excluded_people"]:
+                    break
         if parsed["people"] or parsed["emails"] or parsed["excluded_people"]:
             source_urls.append(final_url)
             last_status = "ok"
@@ -2516,8 +2589,9 @@ def discover_web_contacts(
                 safe_hosts=safe_hosts,
                 max_pages=max_press_pages,
                 deadline=deadline,
-                state=run_state,
+                state=run_state, env=env,
             )
+            statuses.update(pr.get("render_statuses", {}))
             statuses["press"] = pr["status"]
             all_people.extend(pr["people"])
             all_excluded.extend(pr["excluded_people"])

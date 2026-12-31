@@ -20,6 +20,10 @@ on:
         description: "Validate configured API keys only (no enrichment or writes)"
         type: boolean
         default: false
+      rediscover:
+        description: "Refresh domains with no primary provider, largest uncovered lists first"
+        type: boolean
+        default: false
       getprospect_backfill:
         description: "GetProspect backfill (up to 200 verifications and 15 name lookups, full live run only)"
         type: boolean
@@ -95,10 +99,16 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
           TINYFISH_API_KEY: ${{ secrets.TINYFISH_API_KEY }}
+          REDISCOVER: ${{ inputs.rediscover || 'false' }}
+          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+          BRIGHT_DATA_API_KEY: ${{ secrets.BRIGHT_DATA_API_KEY }}
+          BRIGHT_DATA_ZONE: ${{ secrets.BRIGHT_DATA_ZONE }}
+          FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
           API_KEY1: ${{ secrets.API_KEY1 }}
-          GETPROSPECT_API_KEY: ${{ (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run && !inputs.smoke_test) && secrets.GETPROSPECT_API_KEY || '' }}
+          GETPROSPECT_API_KEY: ${{ (inputs.smoke_test || (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run)) && secrets.GETPROSPECT_API_KEY || '' }}
           GETPROSPECT_BACKFILL: ${{ inputs.getprospect_backfill || 'false' }}
           APOLLO_API_KEY: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.APOLLO_API_KEY || '' }}
           HUNTER_API_KEY: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.HUNTER_API_KEY || '' }}
@@ -161,6 +171,9 @@ jobs:
               args+=(--skip-paid)
             elif [ "$SKIP_PAID" = "false" ]; then
               args+=(--use-paid)
+            fi
+            if [ "$REDISCOVER" = "true" ]; then
+              args+=(--rediscover)
             fi
             if [ "$GETPROSPECT_BACKFILL" = "true" ]; then
               args+=(--getprospect-backfill)
@@ -339,6 +352,7 @@ jobs:
                       ("JD drop reasons", "jd_drop_reasons"),
                       ("JD email funnel", "jd_email_funnel"),
                       ("Headcount miss reasons", "headcount_miss_reasons"),
+                      ("API reservations", "reserved_api_attempts"),
                       ("GetProspect backfill", "getprospect"),
                       ("LLM status", "llm_status"),
                   ):

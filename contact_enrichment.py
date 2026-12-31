@@ -65,6 +65,7 @@ from contact_matching import (
     select_company_contact,
     select_job_contact,
 )
+from enrichment_usage import Usage
 from getprospect import GetProspect, backfill
 from free_headcount import lookup_free_headcount
 from llm_extract import build_extractor, extract_with_llm
@@ -3226,6 +3227,25 @@ def run_smoke_test(summary_out="", session=None):
         except Exception as exc:
             results["snov"] = {"configured": True, "ok": False, "status": f"error_{type(exc).__name__}"}
 
+    for name, var, url, header in (
+        ("getprospect", "GETPROSPECT_API_KEY", "https://api.getprospect.com/v2/credits", "x-api-key"),
+        ("tinyfish", "TINYFISH_API_KEY", "https://agent.tinyfish.ai/v1/wallet", "X-API-Key"),
+        ("tavily", "TAVILY_API_KEY", "https://api.tavily.com/usage", "Authorization"),
+        ("groq", "API_KEY1", "https://api.groq.com/openai/v1/models", "Authorization"),
+        ("enrow", "ENROW_API_KEY", "https://api.enrow.io/account/info", "x-api-key"),
+        ("gemini", "GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/models", "x-goog-api-key"),
+    ):
+        key = (os.getenv(var) or "").strip()
+        if not key:
+            continue
+        try:
+            value = "Bearer " + key if header == "Authorization" else key
+            resp = s.get(url, headers={header: value}, timeout=12, allow_redirects=False)
+            ok = resp.status_code == 200 and isinstance(resp.json(), dict)
+            results[name] = {"configured": True, "ok": ok, "status": "ok" if ok else f"http_{resp.status_code}"}
+        except Exception as exc:
+            results[name] = {"configured": True, "ok": False, "status": type(exc).__name__}
+
     all_ok = all(v["ok"] is not False for v in results.values())
     summary = {
         "mode": "smoke_test",
@@ -3443,7 +3463,7 @@ def _domain_priority_key(item):
         3 if bucket == "enterprise_gt300" else
         4
     )
-    return (tier, -info["jobs_30d"], dom)
+    return (tier, -info.get("uncovered", 0), -info["jobs_30d"], dom)
 
 
 def write_summary(summary, path):
@@ -3689,7 +3709,7 @@ def _fetch_free_signals(
 
         if not skip_web_discovery:
             prov_role = _provisional_target_role(info, site_info, wikidata_info, free_hc_info)
-            if not _has_free_target_email(domain, info, site_info, wikidata_info, prov_role):
+            if info.get("rediscover") or not _has_free_target_email(domain, info, site_info, wikidata_info, prov_role):
                 local_state = {}
                 local_cache = {}
                 if web_lock is not None and web_state is not None:
@@ -4493,6 +4513,7 @@ def _enrich_finalize(ctx, apollo, hunter, snov):
             "cms_hints": list(site_info.get("cms_hints") or prior_discovery.get("cms_hints") or ()),
             "spa_payload_types": list(site_info.get("spa_payload_types") or prior_discovery.get("spa_payload_types") or ()),
             "checks": checks,
+            "rediscovered_at": prior_discovery.get("rediscovered_at"),
             "getprospect_checks": prior_discovery.get("getprospect_checks", []),
             "getprospect_misses": prior_discovery.get("getprospect_misses", {}),
             "departments": sorted(info["departments"]),
@@ -4639,6 +4660,7 @@ def _prepare_domain(info, existing):
         if status in {"verified", "mx_valid"}:
             covered.update(d for d in pending if department_match(c.get("title"), [d]))
     info.update(
+        uncovered=sum(n for d, n in pending.items() if d not in covered),
         blocked_emails=info["openings"][0][1].get("blocked_emails", set()) if info["openings"] else set(),
         job_managers=managers, job_leads=job_leads, all_jobs_have_manager=all_covered,
         search_departments=[d for d, _ in pending.most_common() if d not in covered],
@@ -4694,6 +4716,8 @@ def _run_enrichment_core(
     runtime_budget_sec=DEFAULT_RUN_BUDGET_SEC,
     db=None,
     getprospect=None,
+    rediscover=False,
+    usage=None,
     tracker=None,
     apollo=None,
     hunter=None,
@@ -4827,6 +4851,16 @@ def _run_enrichment_core(
             refresh_site_search=not skip_site_crawl and not paid_enabled,
         )
     ]
+    if rediscover:
+        todo = [(dom, info) for dom, info in groups.items()
+                if not info["existing"].get("manual_override")
+                and not info["existing"].get("source_provider")
+                and any(not jd.get("restricted") for _, jd in info["openings"])]
+        todo.sort(key=lambda pair: (
+            (pair[1]["existing"].get("discovery") or {}).get("rediscovered_at") or "",
+            -len(pair[1]["openings"]), pair[0]))
+        for _, info in todo:
+            info["rediscover"] = True
     if getprospect:
         todo = []  # Dedicated backfill uses the existing live company cache.
     skipped_fresh = len(groups) - len(todo)
@@ -4839,7 +4873,7 @@ def _run_enrichment_core(
     deferred_domains = 0
     sec_tickers_cache = {}
     sec_cache_lock = threading.Lock()
-    web_state = {"blocked_providers": set(), "search_budget": SearchBudget()}
+    web_state = {"blocked_providers": set(), "search_budget": SearchBudget(usage)}
     web_cache = {}
     web_lock = threading.Lock()
 
@@ -5153,6 +5187,8 @@ def _run_enrichment_core(
             deferred_domains = len(todo) - len(results) - len(failed_domains)
             print(f"::warning::Soft runtime budget reached; flushing remaining verified checks")
         row = _enrich_finalize(ctx, None, None, None) if timed_out else _enrich_finalize(ctx, apollo, hunter, snov)
+        if rediscover:
+            row["discovery"]["rediscovered_at"] = now.isoformat()
         if not dry_run and db is not None:
             try:
                 saved_row = _save_company(db, row, existing_map.get(dom))
@@ -5391,6 +5427,8 @@ def _run_enrichment_core(
         "web_discovery_statuses": dict(web_disc_status_counts),
         "llm_status": dict(getattr(active_llm, "status_counts", {}) or {}) if active_llm is not None else {},
         "priority": priority_summary_metrics(priority_rows, gap_rows),
+        "reserved_api_attempts": dict(usage.attempts) if usage else {},
+        "usage_errors": sorted(usage.errors) if usage else [],
         "getprospect": dict(getprospect.stats) if getprospect else {},
         "hunter_verifications": sum(
             len(set(d.get("checks", {})) - set(d.get("getprospect_checks", [])))
@@ -5530,6 +5568,7 @@ def run_pipeline(args, db=None):
                 "Outreach database preflight failed. Verify service-role access and sql/contact_enrichment.sql."
             ) from None
 
+    usage = None if args.dry_run else Usage(db)
     getprospect = None
     if getattr(args, "getprospect_backfill", False):
         if args.dry_run or args.skip_paid or args.days or args.limit or args.only_missing_contacts or args.only_missing_headcount:
@@ -5537,7 +5576,7 @@ def run_pipeline(args, db=None):
         key = os.getenv("GETPROSPECT_API_KEY", "").strip()
         if not key:
             raise ValueError("GetProspect backfill requires GETPROSPECT_API_KEY")
-        getprospect = GetProspect(key)
+        getprospect = GetProspect(key, usage=usage)
 
     now = datetime.now(timezone.utc)
     jobs = load_live_jobs(db, days=args.days, today=now.date())
@@ -5578,6 +5617,9 @@ def run_pipeline(args, db=None):
         summary_out=getattr(args, "summary_out", ""),
         max_workers=getattr(args, "max_workers", DEFAULT_MAX_WORKERS),
         getprospect=getprospect,
+        usage=usage,
+        rediscover=getattr(args, "rediscover", False),
+        runtime_budget_sec=30 * 60,
         db=db,
         tracker=tracker,
         apollo=apollo,
@@ -5595,6 +5637,7 @@ def parse_args(argv=None):
     p.add_argument("--days", type=int, default=0, help="Lookback window in days (0 = all live jobs)")
     p.add_argument("--refresh-days", type=int, default=DEFAULT_REFRESH_DAYS)
     p.add_argument("--limit", type=int, default=0, help="Max domains to process (0 = no cap)")
+    p.add_argument("--rediscover", action="store_true", help="Refresh domains without a primary provider")
     p.add_argument("--getprospect-backfill", action="store_true", help="Use GetProspect on the full live backlog")
     p.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS, help="Parallel free-check workers (1-12)")
     p.add_argument("--dry-run", action="store_true", help="Do not write anything to Supabase")
