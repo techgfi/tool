@@ -1035,3 +1035,31 @@ class TransferTests(unittest.TestCase):
         )
         self.assertEqual(stats_no_col["short"], 1)
         self.assertEqual(len(patch_calls), 1)
+
+    def test_employer_deadline_is_carried_and_expired_jobs_do_not_consume_a_description(self):
+        from datetime import timedelta
+        today = datetime.now(timezone.utc).date()
+        jobs = [dict(id=i, original_description=TEXT, published_date=today.isoformat(),
+                     application_deadline=(today + timedelta(days=delta)).isoformat(),
+                     job_url=f"https://careers.renew.com/job/test/{i}/")
+                for i, delta in [(2, -1), (1, 2)]]
+        posted = []
+        built = []
+
+        def handler(request):
+            if request.method == "POST":
+                posted.extend(json.loads(request.content))
+                return httpx.Response(201, json=posted)
+            if request.url.path.endswith("/jobs") and "id" not in request.url.params:
+                return httpx.Response(200, json=jobs)
+            return httpx.Response(200, json=[])
+
+        def build(r):
+            built.append(r["id"])
+            return dict(job_id=r["id"], source_table="jobs", job_url=r["job_url"],
+                        published_at=r["published_date"], generated_description="ROLE\n- " + TEXT)
+
+        stats = publish(client(handler), "jobs", "*", Enrichment(), build)
+        self.assertEqual(built, [1])
+        self.assertEqual(stats["deadline_passed"], 1)
+        self.assertEqual(posted[0]["application_deadline"], jobs[1]["application_deadline"])

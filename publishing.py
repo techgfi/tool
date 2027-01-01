@@ -695,6 +695,10 @@ def publish(
             if row["id"] in seen:
                 stats["already_present"] += 1
                 continue
+            deadline = row.get("application_deadline")
+            if deadline and deadline < today.isoformat():
+                stats["deadline_passed"] += 1
+                continue
             cached_skip = row.get("publish_skip_reason")
             if cached_skip in TERMINAL_SKIP_REASONS:
                 stats["skipped_cached"] += 1
@@ -831,6 +835,8 @@ def publish(
                     dept_counts[obj["department"]] += 1
                 if status == "listed":
                     listed_ids.add(obj["job_id"])
+                if deadline:
+                    obj["application_deadline"] = deadline
                 obj.update(experience_patch(obj, row.get("original_description")))
                 rows.append(obj)
                 pending_keys.append((obj["job_id"], keys))

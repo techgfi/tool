@@ -55,6 +55,7 @@ jobs:
         run: |
           psql -v ON_ERROR_STOP=1 -f tests/outreach_db.sql
           psql -v ON_ERROR_STOP=1 -f tests/publication_reviews.sql
+          psql -v ON_ERROR_STOP=1 -f tests/source_deadlines.sql
 
   scheduler:
     runs-on: ubuntu-latest
