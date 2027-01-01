@@ -215,3 +215,19 @@ def test_sap_preserves_state_even_with_placeholder_city():
     <meta itemprop="addressRegion" content="RJ"><h1 itemprop="title">Associate (HSE)</h1>
     <div itemprop="description">Ensure site safety.</div></div>"""
     assert _sap_opening("https://careers.renew.com/job/x/12/", html, "careers.renew.com")["location"] == "Rajasthan, India"
+
+
+def test_sustainability_requires_evidence_for_ambiguous_remediation_or_conflicting_role():
+    base = "https://jobs.ashbyhq.com/research"
+    jobs = [
+        ("Remediation Reporting Analyst", "Manage audit trails and risk controls. " * 15),
+        ("Environmental Remediation Engineer", "Manage contaminated site cleanup. " * 18),
+        ("ESG POD Lead", "Role: Azure Lead Data Engineer\n" + "Build data lakes and pipelines. " * 18),
+        ("ESG POD Lead", "Role: Lead Data Engineer\n" + "Build emissions reporting pipelines. " * 18),
+    ]
+    records = [dict(title=t, jobUrl=base + "/" + str(i), isListed=True,
+                    publishedAt="2026-12-29", location="Mumbai, India", descriptionPlain=body)
+               for i, (t, body) in enumerate(jobs)]
+    site = Site({"https://api.ashbyhq.com/posting-api/job-board/research": {"jobs": records}})
+    selected = read_board(board("Ashby", base, sustain=True), site, today=TODAY)
+    assert [j["job_url"] for j in selected] == [base + "/1", base + "/3"]

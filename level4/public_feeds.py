@@ -370,6 +370,19 @@ FEEDS = {
 }
 
 
+def _supported_specialty(title, body):
+    """An audit remediation program or generic data engineering team may be unrelated."""
+    if re.search(r"\bremediation\b", title, re.I) and not re.search(
+        r"\b(?:environmental|contaminat\w*|groundwater|soil|pollution|hazardous|wastewater)\b", title + " " + body, re.I
+    ):
+        return False
+    if re.search(r"\bESG\b", title, re.I) and re.search(
+        r"\b(?:role|job title)\s*:\s*[^\n]{0,55}\b(?:engineer|developer)\b", body, re.I
+    ):
+        return bool(re.search(r"\b(?:ESG|sustainab\w*|emissions?|carbon|climate|environmental|GHG)\b", body, re.I))
+    return True
+
+
 def read_board(board, fetch, known=(), *, today=None):
     today = today or datetime.now(timezone.utc).date()
     parts = urlsplit(board["url"])
@@ -393,6 +406,7 @@ def read_board(board, fetch, known=(), *, today=None):
             continue
         if board.get("sustain") and (
             not is_sustainability_title(title) or offline_india_check(location) is not True
+            or not _supported_specialty(title, body)
         ):
             continue
         jobs[url] = dict(title=title, job_url=url, published_date=posted.isoformat(), location=location,
