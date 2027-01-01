@@ -38,8 +38,10 @@ class LeverRecoveryTests(unittest.TestCase):
         base = "https://jobs.lever.co/greenteam/"
         postings = [
             {"text": "ESG Analyst", "hostedUrl": base + "1", "createdAt": 1798761600000,
-             "descriptionPlain": "Company background", "lists": [
+             "descriptionPlain": "Company\nbackground", "lists": [
                  {"text": "Role", "content": "<li>Measure business emissions and develop mitigation plans.</li>"}]},
+            {"text": "Climate Analyst", "hostedUrl": base + "4", "createdAt": 1798761600000,
+             "descriptionPlain": "About our\ncompany", "lists": [{"content": "<li>Develop carbon inventories.</li>"}]},
             {"text": "Program Manager", "hostedUrl": base + "2", "descriptionPlain": "Intro"},
             {"text": "Project Manager", "hostedUrl": base + "3", "createdAt": 1798761600000,
              "descriptionPlain": "Short"},
@@ -55,7 +57,10 @@ class LeverRecoveryTests(unittest.TestCase):
             params = request.url.params
             if request.method == "PATCH":
                 self.assertEqual(params["is_active"].lower(), "eq.true")
-                self.assertEqual(params["published_date"], "is.null")
+                if params["id"] == "eq.4":
+                    self.assertEqual(params["published_date"], "eq.2027-01-01")
+                else:
+                    self.assertEqual(params["published_date"], "is.null")
                 writes.append((params["id"], params["job_url"], json.loads(request.content)))
                 return httpx.Response(200, json=[{}])
             self.assertEqual(request.method, "GET")
@@ -63,11 +68,14 @@ class LeverRecoveryTests(unittest.TestCase):
                 {"id": i, "job_url": base + str(i), "original_description":
                  "Company background" if i == 1 else "Existing description is much more informative"}
                 for i in (1, 2, 3)
-            ])
+            ] + [{"id": 4, "job_url": base + "4", "published_date": "2027-01-01",
+                  "original_description": "About our company"}])
         db = SyncPostgrestClient("https://example.invalid", http_client=httpx.Client(transport=httpx.MockTransport(handle)))
         with patch("requests.Session.get", return_value=httpx.Response(200, json=postings)):
             self.assertEqual(run_discovery(db), 0)
-        self.assertEqual(len(writes), 2)
+        self.assertEqual(len(writes), 3)
+        self.assertNotIn("published_date", writes[-1][2])
+        self.assertIn("Develop carbon inventories", writes[-1][2]["original_description"])
         self.assertEqual(writes[0][:2], ("eq.1", "eq." + base + "1"))
         self.assertIn("Measure business emissions", writes[0][2]["original_description"])
         self.assertEqual(writes[1], ("eq.3", "eq." + base + "3", {"published_date": "2027-01-01"}))

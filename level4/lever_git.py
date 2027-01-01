@@ -259,31 +259,46 @@ def save_scrapes_and_jobs(supabase, scrapes: list[dict], jobs: list[dict]) -> in
     return insert_new_jobs(supabase, jobs)
 
 
-def recover_missing_dates(supabase, confirmed):
+def recover_live_details(supabase, confirmed):
     """Repair jobs still on Lever whose initial crawl saved only the introduction."""
     urls = list(confirmed)
-    recovered = 0
+    recovered = expanded = 0
     for i in range(0, len(urls), 20):
         rows = retry_call(lambda: (
-            supabase.table(JOBS_TABLE).select("id,job_url,original_description")
+            supabase.table(JOBS_TABLE).select("id,job_url,published_date,original_description,updated_at")
             .in_("job_url", urls[i:i + 20]).eq("is_active", True)
-            .is_("published_date", "null").execute()
+            .execute()
         )).data
         for row in rows:
             url = row["job_url"]
             if url not in confirmed:
                 continue
             date, description = confirmed[url]
-            patch = {"published_date": date}
-            old = clean_text(row.get("original_description"))
-            if not old or (clean_text(description).startswith(old) and len(clean_text(description)) > len(old)):
+            missing = not row.get("published_date")
+            patch = {"published_date": date} if missing else {}
+            # Legacy HTML imports flattened paragraphs into a single line.
+            old = " ".join((row.get("original_description") or "").split())
+            full = " ".join(description.split())
+            if not old or (full.startswith(old) and len(full) > len(old)):
                 patch["original_description"] = description
-            result = retry_call(lambda: (
-                supabase.table(JOBS_TABLE).update(patch).eq("id", row["id"])
-                .eq("job_url", url).eq("is_active", True).is_("published_date", "null").execute()
-            ))
-            recovered += len(result.data or [])
-    print(f"Recovered {recovered} live Lever publication dates.")
+            if not patch:
+                continue
+
+            def update():
+                query = (supabase.table(JOBS_TABLE).update(patch).eq("id", row["id"])
+                         .eq("job_url", url).eq("is_active", True))
+                if row.get("updated_at"):
+                    query = query.eq("updated_at", row["updated_at"])
+                if missing:
+                    query = query.is_("published_date", "null")
+                else:
+                    query = query.eq("published_date", row["published_date"])
+                return query.execute()
+
+            written = len(retry_call(update).data or [])
+            recovered += written if missing else 0
+            expanded += written if "original_description" in patch else 0
+    print(f"Lever restored dates={recovered}, expanded descriptions={expanded}.")
     return recovered
 
 
@@ -354,7 +369,7 @@ def run_discovery(supabase) -> int:
 
     failed = save_scrapes_and_jobs(supabase, all_scrapes, all_jobs)
     check_discovery(all_scrapes)
-    recover_missing_dates(supabase, confirmed)
+    recover_live_details(supabase, confirmed)
     print(f"Stage 1 done in {time.time() - start:.1f}s (discovered={len(all_jobs)}, insert_failed={failed})")
     return failed
 
