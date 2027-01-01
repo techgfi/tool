@@ -111,7 +111,10 @@ def run(
     check_links=True,
     max_check_seconds=2400,
     max_tenant_unknowns=5,
+    experience_only=False,
 ):
+    if experience_only:
+        repairs, check_links = True, False
     now = datetime.now(timezone.utc)
     started = time.monotonic()
     stats = Counter()
@@ -250,9 +253,9 @@ def run(
                         originals.add(dup_key)
                     if not repairs or row["id"] in repaired:
                         continue
-                    patch = repair(row, raw.get((row["source_table"], row["job_id"])))
+                    patch = (experience_patch if experience_only else repair)(row, raw.get((row["source_table"], row["job_id"])))
                     if (
-                        "###" in (row["generated_description"] or "")
+                        not experience_only and "###" in (row["generated_description"] or "")
                         and "generated_description" not in patch
                     ):
                         stats["manual_description_review"] += 1
@@ -261,7 +264,7 @@ def run(
                         continue
                     event.update(changes=patch, before_values={k: row[k] for k in patch})
                     action = "repair"
-                if not repairs:
+                if not repairs or (experience_only and action != "repair"):
                     continue
                 if action in ("duplicate", "irrelevant") and (action, row["id"]) in recorded_actions:
                     continue
@@ -297,10 +300,12 @@ if __name__ == "__main__":
         help="Include metadata, duplicate and relevance cleanup",
     )
     parser.add_argument("--skip-links", action="store_true")
+    parser.add_argument("--experience-only", action="store_true")
     args = parser.parse_args()
     run(
         create_supabase_from_env(),
         apply=args.apply,
         repairs=args.repairs,
+        experience_only=args.experience_only,
         check_links=not args.skip_links,
     )

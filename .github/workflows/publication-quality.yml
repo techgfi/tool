@@ -10,6 +10,10 @@ on:
         description: Record closure observations and apply confirmed changes
         type: boolean
         default: false
+      experience_only:
+        description: Only fill missing experience from original descriptions (overrides repairs)
+        type: boolean
+        default: false
       repairs:
         description: Include legacy descriptions, experience, category, duplicate and relevance fixes
         type: boolean
@@ -41,9 +45,11 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
           APPLY: ${{ inputs.automatic || inputs.apply }}
+          EXPERIENCE_ONLY: ${{ !inputs.automatic && inputs.experience_only }}
           REPAIRS: ${{ !inputs.automatic && inputs.repairs }}
         run: |
           args=()
           if [[ "$APPLY" == true ]]; then args+=(--apply); fi
           if [[ "$REPAIRS" == true ]]; then args+=(--repairs); fi
+          if [[ "$EXPERIENCE_ONLY" == true ]]; then args+=(--experience-only); fi
           python -u maintenance.py "${args[@]}"

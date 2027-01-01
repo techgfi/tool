@@ -49,7 +49,7 @@ KEYWORD_RULES = [
     (r"\b(sustainable\s+(?:supply\s+chain|procurement|sourcing|logistics)|scope\s+3)\b", "Sustainable Supply Chain"),
     (r"\b(green\s+building|leed|breeam|sustainable\s+infrastructure|energy\s+efficiency)\b", "Green Engineering & Sustainable Infrastructure"),
     (r"\b(wastewater|hydrology|hydrogeology|desalination|effluent|water\s+(?:management|treatment|stewardship|resources?|conservation|quality))\b", "Water & Wastewater Management"),
-    (r"\b(ecology|ecological|biodiversity|conservation|wildlife|forestry|marine\s+biology|zoology)\b", "Ecology & Biodiversity"),
+    (r"\b(ecology|ecological|ecologists?|biodiversity|conservation|wildlife|forestry|marine\s+biology|zoology)\b", "Ecology & Biodiversity"),
     (r"\b(carbon|ghg|greenhouse\s+gas|net\s*zero|decarbonization|emissions|climate\s+action)\b", "Climate & Carbon Management"),
     (r"\b(climate\s+(?:education|literacy)|sustainability\s+(?:education|training)|capacity\s+building)\b", "Climate Education & Skilling"),
     (r"\b(waste\s+management|circular\s+economy|pollution|remediation|environmental\s+(?:scientist|consultant|manager|planner|engineer))\b", "Environmental Management"),

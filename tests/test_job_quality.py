@@ -403,6 +403,24 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(stats["duplicate"], 1)
         self.assertEqual(seen_id_filters, ["in.(10)"])
 
+    def test_experience_only_never_expires_duplicates_or_calls_employers(self):
+        row = dict(id=1, source_table="jobs", job_id=10, is_synced=True,
+                   expiry_date=None, job_url="https://jobs.smartrecruiters.com/Test/1234567890-role",
+                   title="Security Engineer", department="Operations & Supply Chain",
+                   min_ex=None, max_ex=None, experience_range=None)
+        def handler(request):
+            if request.url.path.endswith("/jobs_uploadable_wp") and request.url.params["id"] == "gt.0":
+                return httpx.Response(200, json=[row, dict(row, id=2, job_id=11)])
+            if request.url.path.endswith("/jobs"):
+                return httpx.Response(200, json=[dict(id=10, original_description="Minimum 3 years of experience.")])
+            return httpx.Response(200, json=[])
+        db = SyncPostgrestClient("https://example.invalid",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+        with patch("maintenance.listing_status") as check:
+            stats = run(db, experience_only=True)
+            check.assert_not_called()
+        self.assertEqual(dict(stats), {"repair": 1})
+
     def test_recover_missing_dates_skips_closed_rows_without_starving_healthy_row(self):
         from level4.zoho_git import recover_missing_dates
 

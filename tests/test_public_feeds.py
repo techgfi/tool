@@ -41,6 +41,13 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(jobs[0]["job_type"], "Full Time")
         self.assertEqual(jobs[0]["location"], "Bengaluru")
 
+    def test_ashby_encoded_spaces_do_not_allow_encoded_paths(self):
+        site = Site({"https://api.ashbyhq.com/posting-api/job-board/Pulsora%20Inc": {"jobs": []}})
+        base = "https://jobs.ashbyhq.com/Pulsora"
+        self.assertEqual(read_board(board("Ashby", base + "%20Inc"), site), [])
+        with self.assertRaises(ValueError):
+            read_board(board("Ashby", base + "%2FInc"), site)
+
     def test_greenhouse_respects_first_publication_deadline_and_sustainability_scope(self):
         r = dict(title="ESG Analyst", absolute_url="https://job-boards.greenhouse.io/grid/jobs/1",
                  location={"name": "Bengaluru, India"}, first_published="2026-12-21T00:00:00Z",

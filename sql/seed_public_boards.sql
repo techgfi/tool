@@ -21,3 +21,13 @@ INSERT INTO public.ats_website(company_id,ats_name,ats_url)
 SELECT e.id,f.ats,f.url FROM feeds f JOIN employers e ON lower(e.name)=lower(f.name) OR e.homepage_url=f.homepage
 WHERE NOT EXISTS (SELECT FROM public.ats_website a WHERE a.ats_url=f.url)
 RETURNING ats_url;
+
+-- Public tenant IDs from the employers' careers pages.
+UPDATE public.companies_sustain c SET jobs_page_url=f.new_url
+FROM (VALUES
+ (200,'https://boards.greenhouse.io/zafin','https://job-boards.greenhouse.io/zafinlabsamericasinc'),
+ (253,'https://boards.greenhouse.io/aidash','https://job-boards.greenhouse.io/aidashinc'),
+ (203,'https://jobs.ashbyhq.com/pulsora','https://jobs.ashbyhq.com/Pulsora%20Inc')
+) AS f(id,old_url,new_url)
+WHERE c.id=f.id AND c.jobs_page_url=f.old_url
+RETURNING company_name;

@@ -74,7 +74,7 @@ def _same_site(url, host):
 
 def _slug(parts):
     slug = parts.path.strip("/").split("/")[0]
-    if not re.fullmatch(r"[a-zA-Z0-9_-]+", slug):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+(?:%20[a-zA-Z0-9_-]+)*", slug):
         raise ValueError("Invalid ATS tenant")
     return slug
 
