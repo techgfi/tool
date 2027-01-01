@@ -21,11 +21,11 @@ const SUSTAIN_DARWINBOX_CRON = "45 6,10 * * *";
 /** 13:00 and 17:00 IST (07:30 and 11:30 UTC) - an hour behind the main batch. */
 const LEVEL5_BATCH_CRON = "30 7,11 * * *";
 
-/** 17:30 IST (12:00 UTC) - 30m after the 17:00 IST level 5 batch, before contact-enrichment. */
-const PUBLICATION_QUALITY_CRON = "0 12 * * *";
-
-/** 18:30 IST (13:00 UTC) - 90 minutes after the 17:00 IST level 5 batch. */
-const CONTACT_ENRICHMENT_CRON = "0 13 * * *";
+/**
+ * 17:30 IST (12:00 UTC) and 18:30 IST (13:00 UTC) - combined into one Cron Trigger
+ * so this Worker (4) + gfi-health-monitor (1) fit Cloudflare Free's 5-cron limit.
+ */
+const DAILY_QUALITY_AND_ENRICHMENT_CRON = "0 12,13 * * *";
 
 /**
  * Which workflow files each Cron Trigger dispatches. Names must match the file
@@ -50,8 +50,13 @@ const WORKFLOWS = {
   ],
   [SUSTAIN_DARWINBOX_CRON]: ["sustain-darwinbox.yml"],
   [LEVEL5_BATCH_CRON]: ["level5.yml", "level5_sustain.yml"],
-  [PUBLICATION_QUALITY_CRON]: ["publication-quality.yml"],
-  [CONTACT_ENRICHMENT_CRON]: ["contact-enrichment.yml"],
+};
+
+const HOURLY_WORKFLOWS = {
+  [DAILY_QUALITY_AND_ENRICHMENT_CRON]: {
+    12: ["publication-quality.yml"],
+    13: ["contact-enrichment.yml"],
+  },
 };
 
 const GITHUB_API = "https://api.github.com";
@@ -72,14 +77,17 @@ export default {
    * @param {{ GITHUB_TOKEN: string, GITHUB_OWNER: string, GITHUB_REPO: string, GITHUB_REF: string }} env
    */
   async scheduled(event, env) {
-    const workflows = WORKFLOWS[event.cron];
+    const utcHour = new Date(event.scheduledTime).getUTCHours();
+    const hourly = HOURLY_WORKFLOWS[event.cron];
+    const workflows = hourly ? hourly[utcHour] : WORKFLOWS[event.cron];
 
     if (!workflows) {
       log("unknown_cron", {
         cron: event.cron,
-        knownCrons: Object.keys(WORKFLOWS),
+        utcHour,
+        knownCrons: [...Object.keys(WORKFLOWS), ...Object.keys(HOURLY_WORKFLOWS)],
       });
-      throw new Error(`Unrecognised cron expression: ${event.cron}`);
+      throw new Error(`Unrecognised cron expression: ${event.cron} (UTC hour ${utcHour})`);
     }
 
     for (const name of ["GITHUB_TOKEN", "GITHUB_OWNER", "GITHUB_REPO", "GITHUB_REF"]) {
@@ -150,13 +158,9 @@ export default {
           ist: ["13:00", "17:00"],
           workflows: WORKFLOWS[LEVEL5_BATCH_CRON],
         },
-        [PUBLICATION_QUALITY_CRON]: {
-          ist: ["17:30"],
-          workflows: WORKFLOWS[PUBLICATION_QUALITY_CRON],
-        },
-        [CONTACT_ENRICHMENT_CRON]: {
-          ist: ["18:30"],
-          workflows: WORKFLOWS[CONTACT_ENRICHMENT_CRON],
+        [DAILY_QUALITY_AND_ENRICHMENT_CRON]: {
+          ist: ["17:30", "18:30"],
+          byUtcHour: HOURLY_WORKFLOWS[DAILY_QUALITY_AND_ENRICHMENT_CRON],
         },
       },
     });

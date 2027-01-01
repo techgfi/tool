@@ -19,17 +19,16 @@ with no daylight saving, so each UTC time maps to exactly one IST time all year.
 | 12:00 and 16:00 | 06:30 and 10:30 | `30 6,10 * * *` | the 14 main-batch workflows (excluding `sustain-darwinbox.yml` and level 5) |
 | 12:15 and 16:15 | 06:45 and 10:45 | `45 6,10 * * *` | `sustain-darwinbox.yml` (staggered off `darwinbox.yml`) |
 | 13:00 and 17:00 | 07:30 and 11:30 | `30 7,11 * * *` | `level5.yml`, `level5_sustain.yml` |
-| 17:30 | 12:00 | `0 12 * * *` | `publication-quality.yml` (opt-in closure checks, finishes before enrichment) |
-| 18:30 | 13:00 | `0 13 * * *` | `contact-enrichment.yml` |
+| 17:30 and 18:30 | 12:00 and 13:00 | `0 12,13 * * *` | `publication-quality.yml` (12 UTC, opt-in closure checks), then `contact-enrichment.yml` (13 UTC) |
 
 The two level 5 workflows deliberately run an hour behind the rest of the batch,
 `sustain-darwinbox.yml` runs 15 minutes after `darwinbox.yml`, and
 `publication-quality.yml` runs an hour before `contact-enrichment.yml`.
 
-Each batch is one cron entry with an hour list rather than two separate entries,
-so the Worker uses five Cron Triggers in total — the free plan limit of 5 per
-account. The Worker routes on `event.cron`, so one expression per batch is all
-the routing needs.
+Each batch is one cron entry with an hour list rather than separate entries,
+so this Worker uses 4 Cron Triggers (plus 1 in `gfi-health-monitor` = Cloudflare
+Free's 5-cron account limit). The Worker routes on `event.cron` (and UTC hour
+for `0 12,13 * * *`).
 
 ## One-time setup
 
@@ -130,7 +129,7 @@ routing keys in `src/index.js`.
 
 Cron expressions live in two places that must agree — `[triggers] crons` in
 `wrangler.toml`, and the `MAIN_BATCH_CRON` / `SUSTAIN_DARWINBOX_CRON` / `LEVEL5_BATCH_CRON` /
-`PUBLICATION_QUALITY_CRON` / `CONTACT_ENRICHMENT_CRON` constants in
+`DAILY_QUALITY_AND_ENRICHMENT_CRON` constants in
 `src/index.js` that key the workflow lists. `npm test` fails if they diverge.
 Run `npx wrangler deploy` after any change.
 

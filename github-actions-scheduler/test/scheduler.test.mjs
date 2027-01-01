@@ -6,8 +6,7 @@ import worker from "../src/index.js";
 const MAIN_CRON = "30 6,10 * * *";
 const SUSTAIN_DARWINBOX_CRON = "45 6,10 * * *";
 const LEVEL5_CRON = "30 7,11 * * *";
-const PUBLICATION_QUALITY_CRON = "0 12 * * *";
-const CONTACT_ENRICHMENT_CRON = "0 13 * * *";
+const DAILY_QUALITY_AND_ENRICHMENT_CRON = "0 12,13 * * *";
 
 const TOKEN = "ghp_ThisIsAFakeTokenForTests000000000000";
 
@@ -22,7 +21,7 @@ const ENV = {
  * Runs the scheduled handler with fetch and console.log stubbed out, and
  * returns everything the handler tried to do.
  */
-async function runScheduled({ cron, env = ENV, respond }) {
+async function runScheduled({ cron, scheduledTime = Date.UTC(2026, 8, 9, 6, 30), env = ENV, respond }) {
   const calls = [];
   const logs = [];
 
@@ -40,7 +39,7 @@ async function runScheduled({ cron, env = ENV, respond }) {
   let thrown = null;
   try {
     await worker.scheduled(
-      { cron, scheduledTime: Date.UTC(2026, 8, 9, 6, 30) },
+      { cron, scheduledTime },
       env,
     );
   } catch (error) {
@@ -236,13 +235,12 @@ test("the status endpoint reports config without revealing the token", async () 
     ist: ["12:15", "16:15"],
     workflows: ["sustain-darwinbox.yml"],
   });
-  assert.deepEqual(body.schedule[PUBLICATION_QUALITY_CRON], {
-    ist: ["17:30"],
-    workflows: ["publication-quality.yml"],
-  });
-  assert.deepEqual(body.schedule[CONTACT_ENRICHMENT_CRON], {
-    ist: ["18:30"],
-    workflows: ["contact-enrichment.yml"],
+  assert.deepEqual(body.schedule[DAILY_QUALITY_AND_ENRICHMENT_CRON], {
+    ist: ["17:30", "18:30"],
+    byUtcHour: {
+      12: ["publication-quality.yml"],
+      13: ["contact-enrichment.yml"],
+    },
   });
   assert.ok(!JSON.stringify(body).includes(TOKEN));
 });
@@ -259,8 +257,14 @@ test("every scheduled workflow name matches a real file in .github/workflows", a
   const { calls: mainCalls } = await runScheduled({ cron: MAIN_CRON });
   const { calls: sustainDarwinboxCalls } = await runScheduled({ cron: SUSTAIN_DARWINBOX_CRON });
   const { calls: level5Calls } = await runScheduled({ cron: LEVEL5_CRON });
-  const { calls: qualityCalls } = await runScheduled({ cron: PUBLICATION_QUALITY_CRON });
-  const { calls: enrichmentCalls } = await runScheduled({ cron: CONTACT_ENRICHMENT_CRON });
+  const { calls: qualityCalls } = await runScheduled({
+    cron: DAILY_QUALITY_AND_ENRICHMENT_CRON,
+    scheduledTime: Date.UTC(2026, 8, 9, 12, 0),
+  });
+  const { calls: enrichmentCalls } = await runScheduled({
+    cron: DAILY_QUALITY_AND_ENRICHMENT_CRON,
+    scheduledTime: Date.UTC(2026, 8, 9, 13, 0),
+  });
 
   const scheduled = [
     ...mainCalls,
@@ -311,15 +315,14 @@ test("the cron keys in the code match the ones in wrangler.toml", async () => {
     ...toml.match(/^crons\s*=\s*\[(.*)\]/m)[1].matchAll(/"([^"]+)"/g),
   ].map((match) => match[1]);
 
-  // Rebuild the five batch keys the same way a trigger would arrive.
+  // Rebuild the four batch keys the same way a trigger would arrive.
   assert.deepEqual(
     configured.sort(),
     [
       MAIN_CRON,
       SUSTAIN_DARWINBOX_CRON,
       LEVEL5_CRON,
-      PUBLICATION_QUALITY_CRON,
-      CONTACT_ENRICHMENT_CRON,
+      DAILY_QUALITY_AND_ENRICHMENT_CRON,
     ].sort(),
   );
 });
@@ -411,9 +414,10 @@ test("worst-case main batch stays within Cloudflare Free 50-subrequest limit", a
   }
 });
 
-test("the daily job check runs at 12:00 UTC in automatic mode without bulk repairs", async () => {
+test("the daily job check runs at 12:00 UTC in automatic mode and enrichment at 13:00 UTC", async () => {
   const { calls: qualityCalls, thrown: qualityErr } = await runScheduled({
-    cron: PUBLICATION_QUALITY_CRON,
+    cron: DAILY_QUALITY_AND_ENRICHMENT_CRON,
+    scheduledTime: Date.UTC(2026, 8, 9, 12, 0),
   });
   assert.equal(qualityErr, null);
   assert.equal(qualityCalls.length, 1);
@@ -421,10 +425,18 @@ test("the daily job check runs at 12:00 UTC in automatic mode without bulk repai
   assert.deepEqual(JSON.parse(qualityCalls[0].init.body).inputs, { automatic: "true" });
 
   const { calls: enrichCalls, thrown: enrichErr } = await runScheduled({
-    cron: CONTACT_ENRICHMENT_CRON,
+    cron: DAILY_QUALITY_AND_ENRICHMENT_CRON,
+    scheduledTime: Date.UTC(2026, 8, 9, 13, 0),
   });
   assert.equal(enrichErr, null);
   assert.equal(enrichCalls.length, 1);
   assert.ok(enrichCalls[0].url.includes("contact-enrichment.yml"));
   assert.equal(JSON.parse(enrichCalls[0].init.body).inputs, undefined);
+
+  const { calls: badHourCalls, thrown: badHourErr } = await runScheduled({
+    cron: DAILY_QUALITY_AND_ENRICHMENT_CRON,
+    scheduledTime: Date.UTC(2026, 8, 9, 14, 0),
+  });
+  assert.equal(badHourCalls.length, 0);
+  assert.match(badHourErr.message, /Unrecognised cron expression/);
 });
