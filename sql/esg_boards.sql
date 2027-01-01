@@ -19,7 +19,7 @@ where not exists (select from public.companies_sustain c where lower(c.company_n
 returning id,company_name;
 
 insert into public.companies_sustain (company_name,company_url,careers_url,ats_detected,jobs_page_url)
-select employer, homepage, board, 'Workday', board
+select employer, homepage, board, 'Greenhouse', board
 from (values ('Capco','https://www.capco.com','https://job-boards.greenhouse.io/capco')) f(employer,homepage,board)
 where not exists (select from public.companies_sustain c where lower(c.company_name)=lower(employer) or c.jobs_page_url=board)
 returning id,company_name;
