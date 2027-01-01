@@ -854,6 +854,24 @@ def retry_after_delay(response, attempt: int, *, base: float = 1.0, cap: float =
     return min(cap, delay + random.uniform(0.1, 0.75))
 
 
+def apply_poll_holds(db, rows, source):
+    """Only skip a repeat visit. A missing view or an outage must not cost coverage."""
+    try:
+        result = db.table("board_poll_holds").select("board,reason").eq("src", source).execute()
+        holds = {r["board"]: r["reason"] for r in result.data}
+    except Exception as exc:
+        print(f"::warning::Using configured schedules for {source} ({type(exc).__name__})")
+        return rows
+    kept = []
+    for row in rows:
+        reason = holds.get(str(row.get("id")))
+        if reason and (row.get("poll_frequency") or "daily") == "daily":
+            print(f"Deferring repeat {source} poll for {row['id']} ({reason})")
+        else:
+            kept.append(row)
+    return kept
+
+
 def filter_boards_to_poll(rows, now=None):
     """Respect poll_frequency: daily (default when absent/null), weekly (Mondays UTC), or paused."""
     now = now or datetime.now(timezone.utc)
@@ -894,7 +912,7 @@ def fetch_sustain_companies(supabase, fetch_fn=fetch_all_rows) -> list[dict]:
     """Load companies_sustain rows, falling back cleanly if poll_frequency column is absent."""
     base_cols = "id, company_name, jobs_page_url, ats_detected"
     try:
-        return fetch_fn(
+        rows = fetch_fn(
             lambda: supabase.table("companies_sustain")
             .select(f"{base_cols}, poll_frequency")
             .order("id")
@@ -903,7 +921,8 @@ def fetch_sustain_companies(supabase, fetch_fn=fetch_all_rows) -> list[dict]:
         if not _is_missing_poll_frequency_error(exc):
             raise
         print("::warning::companies_sustain.poll_frequency column absent; defaulting all boards to daily.")
-        return fetch_fn(lambda: supabase.table("companies_sustain").select(base_cols).order("id"))
+        rows = fetch_fn(lambda: supabase.table("companies_sustain").select(base_cols).order("id"))
+    return apply_poll_holds(supabase, rows, "jobs_sustain")
 
 
 _MULTI_TENANT_ATS_HOSTS = frozenset(
@@ -979,7 +998,7 @@ def _emit_telemetry_json(tag: str, label: str, logged: int, unmapped: int, ambig
 
 
 def record_sustain_scrapes(supabase, observations: list[dict], *, label: str = "") -> tuple[int, int]:
-    """Best-effort public.scrapes telemetry for Sustainability boards matching ats_website.
+    """Record Sustainability observations by ID. Legacy URL-only inputs use ATS mapping.
 
     Never creates fake ats_website rows and never writes ambiguous or invalid FKs.
     Emits structured SCRAPE_TELEMETRY_JSON covering mapped, unmapped, and ambiguous boards.
@@ -988,6 +1007,28 @@ def record_sustain_scrapes(supabase, observations: list[dict], *, label: str = "
     if not observations:
         return 0, 0
     tag = f"[{label}] " if label else ""
+    identified = [obs for obs in observations if obs.get("company_sustain_id") is not None]
+    if identified:
+        import uuid
+        payload = []
+        for obs in identified:
+            if obs.get("status") not in VALID_SCRAPE_STATUSES:
+                raise ValueError("Invalid sustainability scrape status")
+            start = obs.get("started_at") or datetime.now(timezone.utc).isoformat()
+            end = obs.get("finished_at") or start
+            payload.append(dict(id=str(uuid.uuid4()), company_sustain_id=obs["company_sustain_id"],
+                                status=obs["status"], created_at=start, updated_at=end, finished_at=end))
+        try:
+            retry_call(lambda: supabase.table("scrapes").upsert(payload).execute())
+            written = len(payload)
+        except Exception as exc:
+            print(f"::warning::{tag}Sustainability telemetry failed ({type(exc).__name__})")
+            written = 0
+        _emit_telemetry_json(tag, label, written, 0, 0,
+                             [_telemetry_event(obs, "sustain") for obs in identified])
+        legacy = [obs for obs in observations if obs.get("company_sustain_id") is None]
+        mapped, missing = record_sustain_scrapes(supabase, legacy, label=label)
+        return written + mapped, missing
     try:
         ats_rows = fetch_all_rows(
             lambda: supabase.table("ats_website").select("id, ats_url").order("id")

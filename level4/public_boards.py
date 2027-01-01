@@ -14,6 +14,7 @@ from level4.pipeline import insert_new_jobs
 from level4.public_feeds import BoardReader, FEEDS, read_board
 from location_utils import offline_india_check
 from scraper_utils import (
+    apply_poll_holds, record_sustain_scrapes,
     USER_AGENT, create_supabase_from_env, fetch_all_rows, fetch_sustain_companies,
     filter_boards_to_poll, load_existing_urls, retry_call, upsert_jobs_batched,
 )
@@ -46,6 +47,7 @@ def select_openings(boards, today, backlog_per_board=6):
 def targets(db):
     main = fetch_all_rows(lambda: db.table("ats_website").select(
         "id,ats_url,ats_name,poll_frequency,companies(name,status)").order("id"))
+    main = apply_poll_holds(db, main, "jobs")
     boards = []
     for sustain, rows in [(False, main), (True, fetch_sustain_companies(db))]:
         for row in filter_boards_to_poll(rows):
@@ -80,7 +82,8 @@ def run(db, preview=False, sustain_only=False):
     if sustain_only:
         boards = [board for board in boards if board["sustain"]]
     if not boards:
-        raise RuntimeError("No matching employer feeds configured")
+        print("No public feeds due")
+        return
     known = load_existing_urls(db, "jobs") | load_existing_urls(db, "jobs_sustain")
     now = datetime.now(timezone.utc)
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -103,12 +106,20 @@ def run(db, preview=False, sustain_only=False):
                              status=("success" if found else "empty") if status == "ok" else "failed"))
             main.extend(dict(job, scrape_id=sid, created_at=stamp, updated_at=stamp) for job in batch)
     print(f"Public feeds: boards={len(boards)} failures={errors} main={len(main)} sustain={len(sustain)} preview={preview}")
-    if boards and errors == len(boards):
-        raise RuntimeError("All public feeds failed")
     if preview:
+        if errors == len(boards):
+            raise RuntimeError("All public feeds failed")
         return
+    record_sustain_scrapes(db, [
+        dict(company_sustain_id=b["id"], url=b["url"], company=b["company"],
+             status=("success" if jobs else "empty") if status == "ok" else "failed",
+             started_at=now.isoformat(), finished_at=datetime.now(timezone.utc).isoformat())
+        for b, (jobs, status) in zip(boards, results) if b["sustain"]
+    ], label="Public feeds")
     if logs:
         retry_call(lambda: db.table("scrapes").upsert(logs).execute())
+    if errors == len(boards):
+        raise RuntimeError("All public feeds failed")
     if main:
         failed += insert_new_jobs(db, sorted(main, key=lambda j: j["published_date"]))
     if sustain:

@@ -11,6 +11,7 @@ from scraper_utils import (
     VALID_POLL_FREQUENCIES,
     VALID_SCRAPE_STATUSES,
     dedupe_by_url,
+    apply_poll_holds,
     filter_boards_to_poll,
     navigate_pending,
     retry_call,

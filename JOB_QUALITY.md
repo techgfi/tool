@@ -71,3 +71,14 @@ disable the companion. Before reversing a change, compare the record with
 `changes` and the stored `before_values`. Restore only matching fields, and
 verify the employer has reopened the position before changing an expired post
 back to published. Preserve the review history while reconciling both systems.
+
+### Repeat polls
+
+Apply `sql/adaptive_polling.sql` before deploying the scrapers. The view considers
+the last 30 days of job intake separately for each ATS and Sustainability board.
+For daily boards with no intake, ten distinct observation days or three consecutive
+failures across a history of at least two days defer a repeat poll for 12 hours,
+until UTC midnight at the latest. An inserted job clears the hold immediately.
+Weekly and paused settings retain their existing behavior. If the view is
+unavailable the scraper follows the configured schedule. Inspect current holds
+with `select * from public.board_poll_holds`. No hold changes job status or expiry.

@@ -42,13 +42,11 @@ class ScraperHygieneTests(unittest.IsolatedAsyncioTestCase):
             {
                 "url": "https://jll.wd1.myworkdayjobs.com/jllcareers?digest=SECRET",
                 "company": "JLL",
-                "company_sustain_id": 10,
                 "status": "success",
             },
             {
                 "url": "https://brigade.darwinbox.in/allJobs?token=SECRET2#frag",
                 "company": "Brigade",
-                "company_sustain_id": 11,
                 "status": "failed",
                 "reason": "http_403",
             },

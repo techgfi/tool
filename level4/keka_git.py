@@ -16,6 +16,7 @@ from level4.pipeline import (
     EnrichmentBatch,
     check_discovery,
     check_navigation,
+    apply_poll_holds,
     filter_boards_to_poll,
     insert_new_jobs,
     open_pending_job,
@@ -141,6 +142,7 @@ def run_stage_1_discovery(supabase) -> int:
     companies = fetch_all_rows(
         lambda: supabase.table("ats_website").select("id, ats_name, ats_url, poll_frequency").order("id")
     )
+    companies = apply_poll_holds(supabase, companies, "jobs")
     keka_companies = filter_boards_to_poll(
         [c for c in companies if str(c.get("ats_name") or "").strip().lower() == "keka"]
     )
