@@ -150,6 +150,21 @@ class SustainSilentFailureTests(unittest.IsolatedAsyncioTestCase):
             rec2 = workday._fetch_detail_cxs({**found[0], "posted_raw": ""})
         self.assertEqual(rec2["published_date"], "2026-12-26")
 
+    def test_workday_requires_real_date_and_open_application(self):
+        _, _, wd, *_ = _load_sustain_modules()
+        job = dict(company_sustain_id=1, url="https://example.invalid", detail_url="unused", title="ESG Analyst")
+        info = dict(jobDescription="Measure emissions", postedOn="Posted 30+ Days Ago")
+        with patch.object(wd, "_cxs_request", return_value={"jobPostingInfo": info}):
+            self.assertIsNone(wd._fetch_detail_cxs(job))
+            info.update(startDate="2026-12-10", endDate="2030-03-11")
+            rec = wd._fetch_detail_cxs(job)
+            self.assertEqual(rec["published_date"], "2026-12-10")
+            self.assertEqual(rec["application_deadline"], "2030-03-11")
+            info.update(canApply=False)
+            self.assertIsNone(wd._fetch_detail_cxs(job))
+            info.update(canApply=True, endDate="2026-12-16")
+            self.assertIsNone(wd._fetch_detail_cxs(job))
+
     def test_workday_isolates_pw_contexts_and_fails_when_all_boards_fail(self):
         _, _, workday, *_ = _load_sustain_modules()
         rows = [

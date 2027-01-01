@@ -1,4 +1,5 @@
 import asyncio
+import os
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -192,6 +193,16 @@ def _discover_via_cxs(
     return ("ok" if total_seen else "empty"), discovered
 
 
+def _posted_date(*values):
+    for raw in values:
+        if not raw or "+" in str(raw):
+            continue
+        posted = parse_posted_date(raw, prefer_day_first=False)
+        if posted:
+            return posted
+    return None
+
+
 def _fetch_detail_cxs(job: dict) -> dict | None:
     data = _cxs_request("GET", job["detail_url"])
     if not data:
@@ -203,12 +214,13 @@ def _fetch_detail_cxs(job: dict) -> dict | None:
     if not description:
         return None
     raw_jt = clean_text(info.get("timeType"))
-    published_date = (
-        parse_posted_date(info.get("postedOn"), prefer_day_first=False)
-        or parse_posted_date(job.get("posted_raw"), prefer_day_first=False)
-        or parse_posted_date(info.get("startDate"), prefer_day_first=False)
-        or datetime.now(timezone.utc).date().isoformat()
-    )
+    published_date = _posted_date(info.get("postedOn"), job.get("posted_raw"), info.get("startDate"))
+    deadline = (info.get("endDate") or "")[:10] or None
+    if not published_date or info.get("canApply") is False or info.get("posted") is False:
+        return None
+    if deadline and (not re.fullmatch(r"\d{4}-\d{2}-\d{2}", deadline)
+                     or deadline < datetime.now(timezone.utc).date().isoformat()):
+        return None
     return {
         "company_sustain_id": job["company_sustain_id"],
         "title": clean_text(info.get("title")) or job["title"],
@@ -216,6 +228,7 @@ def _fetch_detail_cxs(job: dict) -> dict | None:
         "location": clean_text(info.get("location")) or job.get("location") or None,
         "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
         "published_date": published_date,
+        "application_deadline": deadline,
         "original_description": description,
         "is_active": True,
     }
@@ -358,6 +371,9 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int, in
                     if not description:
                         return
                     raw_jt = await safe_async('[data-automation-id="time"] dd')
+                    posted = _posted_date(await safe_async('[data-automation-id="postedOn"] dd'))
+                    if not posted:
+                        return
                     await batch.add(
                         {
                             "company_sustain_id": job["company_sustain_id"],
@@ -365,13 +381,7 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int, in
                             "job_url": job["url"],
                             "location": await safe_async('[data-automation-id="locations"] dd') or None,
                             "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
-                            "published_date": (
-                                parse_posted_date(
-                                    await safe_async('[data-automation-id="postedOn"] dd'),
-                                    prefer_day_first=False,
-                                )
-                                or datetime.now(timezone.utc).date().isoformat()
-                            ),
+                            "published_date": posted,
                             "original_description": description,
                             "is_active": True,
                         }
@@ -406,6 +416,9 @@ def run():
             if r.get("jobs_page_url") and "workday" in (r.get("ats_detected") or "").lower()
         ]
     )
+    if os.getenv("ESG_FOCUS") == "true":
+        employers = {"morningstar", "spgi", "nasdaq", "issgovernance", "pwc", "jll"}
+        targets = [t for t in targets if (urlparse(t["url"]).hostname or "").split(".")[0] in employers]
     if not targets:
         print("No Workday companies found.")
         return

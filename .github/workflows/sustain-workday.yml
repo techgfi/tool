@@ -2,6 +2,11 @@ name: Running sustain-workday URLs
 
 on:
   workflow_dispatch:
+    inputs:
+      esg_focus:
+        description: Check only selected employers with ESG teams
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -54,6 +59,7 @@ jobs:
 
       - name: Run script
         env:
+          ESG_FOCUS: ${{ inputs.esg_focus }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: .venv/bin/python "Sustainability/workday.py"

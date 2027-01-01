@@ -31,3 +31,5 @@ where last_poll>now()-interval '12 hours'
  and not exists (select from productive p where p.src=h.src and p.board=h.board);
 revoke all on public.board_poll_holds from public,anon,authenticated;
 grant select on public.board_poll_holds to service_role;
+-- The scheduler reads with the existing anon scraper identity. Underlying RLS still applies.
+grant select on public.board_poll_holds to anon;
