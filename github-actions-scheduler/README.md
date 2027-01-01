@@ -16,14 +16,14 @@ with no daylight saving, so each UTC time maps to exactly one IST time all year.
 
 | IST            | UTC            | Cron expression  | Workflows |
 | -------------- | -------------- | ---------------- | --------- |
-| 12:00 and 16:00 | 06:30 and 10:30 | `30 6,10 * * *` | the 14 main-batch workflows (excluding `sustain-darwinbox.yml` and level 5) |
-| 12:15 and 16:15 | 06:45 and 10:45 | `45 6,10 * * *` | `sustain-darwinbox.yml` (staggered off `darwinbox.yml`) |
+| 12:00 and 16:00 | 06:30 and 10:30 | `30 6,10 * * *` | the 14 main-batch workflows (excluding `public-boards.yml` and level 5) |
+| 12:15 and 16:15 | 06:45 and 10:45 | `45 6,10 * * *` | `public-boards.yml` (staggered off `darwinbox.yml`) |
 | 13:00 and 17:00 | 07:30 and 11:30 | `30 7,11 * * *` | `level5.yml`, `level5_sustain.yml` |
 | 17:30 and 18:30 | 12:00 and 13:00 | `0 12,13 * * *` | `publication-quality.yml` (12 UTC, opt-in closure checks), then `contact-enrichment.yml` (13 UTC) |
 
-The two level 5 workflows deliberately run an hour behind the rest of the batch,
-`sustain-darwinbox.yml` runs 15 minutes after `darwinbox.yml`, and
-`publication-quality.yml` runs an hour before `contact-enrichment.yml`.
+The public feeds run 15 minutes after the main batch. Both level 5 workflows
+run 45 minutes later. Publication quality runs an hour before contact enrichment.
+`sustain-darwinbox.yml` remains available for manual recovery checks.
 
 Each batch is one cron entry with an hour list rather than separate entries,
 so this Worker uses 4 Cron Triggers (plus 1 in `gfi-health-monitor` = Cloudflare
@@ -128,7 +128,7 @@ routing keys in `src/index.js`.
 ## Changing the schedule
 
 Cron expressions live in two places that must agree — `[triggers] crons` in
-`wrangler.toml`, and the `MAIN_BATCH_CRON` / `SUSTAIN_DARWINBOX_CRON` / `LEVEL5_BATCH_CRON` /
+`wrangler.toml`, and the `MAIN_BATCH_CRON` / `PUBLIC_BOARDS_CRON` / `LEVEL5_BATCH_CRON` /
 `DAILY_QUALITY_AND_ENRICHMENT_CRON` constants in
 `src/index.js` that key the workflow lists. `npm test` fails if they diverge.
 Run `npx wrangler deploy` after any change.

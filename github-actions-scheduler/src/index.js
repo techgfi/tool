@@ -15,8 +15,8 @@
 /** 12:00 and 16:00 IST (06:30 and 10:30 UTC). */
 const MAIN_BATCH_CRON = "30 6,10 * * *";
 
-/** 12:15 and 16:15 IST (06:45 and 10:45 UTC) - staggered off darwinbox.yml. */
-const SUSTAIN_DARWINBOX_CRON = "45 6,10 * * *";
+/** 12:15 and 16:15 IST (06:45 and 10:45 UTC) - staggered after the main batch. */
+const PUBLIC_BOARDS_CRON = "45 6,10 * * *";
 
 /** 13:00 and 17:00 IST (07:30 and 11:30 UTC) - an hour behind the main batch. */
 const LEVEL5_BATCH_CRON = "30 7,11 * * *";
@@ -48,7 +48,7 @@ const WORKFLOWS = {
     "sustain_oracle_cloude.yml",
     "sustain_oracle_hcm.yml",
   ],
-  [SUSTAIN_DARWINBOX_CRON]: ["sustain-darwinbox.yml"],
+  [PUBLIC_BOARDS_CRON]: ["public-boards.yml"],
   [LEVEL5_BATCH_CRON]: ["level5.yml", "level5_sustain.yml"],
 };
 
@@ -150,9 +150,9 @@ export default {
           ist: ["12:00", "16:00"],
           workflows: WORKFLOWS[MAIN_BATCH_CRON],
         },
-        [SUSTAIN_DARWINBOX_CRON]: {
+        [PUBLIC_BOARDS_CRON]: {
           ist: ["12:15", "16:15"],
-          workflows: WORKFLOWS[SUSTAIN_DARWINBOX_CRON],
+          workflows: WORKFLOWS[PUBLIC_BOARDS_CRON],
         },
         [LEVEL5_BATCH_CRON]: {
           ist: ["13:00", "17:00"],

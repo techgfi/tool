@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import worker from "../src/index.js";
 
 const MAIN_CRON = "30 6,10 * * *";
-const SUSTAIN_DARWINBOX_CRON = "45 6,10 * * *";
+const PUBLIC_BOARDS_CRON = "45 6,10 * * *";
 const LEVEL5_CRON = "30 7,11 * * *";
 const DAILY_QUALITY_AND_ENRICHMENT_CRON = "0 12,13 * * *";
 
@@ -65,16 +65,16 @@ test("main batch dispatches the 14 non-level-5, non-staggered workflows", async 
   );
   assert.ok(!dispatched.includes("level5.yml"));
   assert.ok(!dispatched.includes("level5_sustain.yml"));
-  assert.ok(!dispatched.includes("sustain-darwinbox.yml"));
+  assert.ok(!dispatched.includes("public-boards.yml"));
   assert.equal(new Set(dispatched).size, 14, "no workflow dispatched twice");
 });
 
-test("sustain-darwinbox is staggered off darwinbox.yml", async () => {
-  const { calls, thrown } = await runScheduled({ cron: SUSTAIN_DARWINBOX_CRON });
+test("public-boards is staggered after the main batch", async () => {
+  const { calls, thrown } = await runScheduled({ cron: PUBLIC_BOARDS_CRON });
 
   assert.equal(thrown, null);
   assert.equal(calls.length, 1);
-  assert.ok(calls[0].url.includes("/actions/workflows/sustain-darwinbox.yml/dispatches"));
+  assert.ok(calls[0].url.includes("/actions/workflows/public-boards.yml/dispatches"));
 });
 
 test("level 5 batch dispatches only the two level 5 workflows", async () => {
@@ -231,9 +231,9 @@ test("the status endpoint reports config without revealing the token", async () 
 
   assert.equal(body.repo, "techgfi/tool");
   assert.equal(body.tokenConfigured, true);
-  assert.deepEqual(body.schedule[SUSTAIN_DARWINBOX_CRON], {
+  assert.deepEqual(body.schedule[PUBLIC_BOARDS_CRON], {
     ist: ["12:15", "16:15"],
-    workflows: ["sustain-darwinbox.yml"],
+    workflows: ["public-boards.yml"],
   });
   assert.deepEqual(body.schedule[DAILY_QUALITY_AND_ENRICHMENT_CRON], {
     ist: ["17:30", "18:30"],
@@ -255,7 +255,7 @@ test("every scheduled workflow name matches a real file in .github/workflows", a
   );
 
   const { calls: mainCalls } = await runScheduled({ cron: MAIN_CRON });
-  const { calls: sustainDarwinboxCalls } = await runScheduled({ cron: SUSTAIN_DARWINBOX_CRON });
+  const { calls: publicBoardsCalls } = await runScheduled({ cron: PUBLIC_BOARDS_CRON });
   const { calls: level5Calls } = await runScheduled({ cron: LEVEL5_CRON });
   const { calls: qualityCalls } = await runScheduled({
     cron: DAILY_QUALITY_AND_ENRICHMENT_CRON,
@@ -268,7 +268,7 @@ test("every scheduled workflow name matches a real file in .github/workflows", a
 
   const scheduled = [
     ...mainCalls,
-    ...sustainDarwinboxCalls,
+    ...publicBoardsCalls,
     ...level5Calls,
     ...qualityCalls,
     ...enrichmentCalls,
@@ -281,8 +281,8 @@ test("every scheduled workflow name matches a real file in .github/workflows", a
   const missing = scheduled.filter((file) => !onDisk.has(file));
   assert.deepEqual(missing, [], "scheduled workflows with no file on disk");
 
-  const ciOnly = new Set(["tests.yml"]);
-  const unscheduled = [...onDisk].filter((file) => !ciOnly.has(file) && !scheduled.includes(file));
+  const unscheduledByDesign = new Set(["tests.yml", "sustain-darwinbox.yml"]);
+  const unscheduled = [...onDisk].filter((file) => !unscheduledByDesign.has(file) && !scheduled.includes(file));
   assert.deepEqual(unscheduled, [], "workflow files no schedule triggers");
 });
 
@@ -320,7 +320,7 @@ test("the cron keys in the code match the ones in wrangler.toml", async () => {
     configured.sort(),
     [
       MAIN_CRON,
-      SUSTAIN_DARWINBOX_CRON,
+      PUBLIC_BOARDS_CRON,
       LEVEL5_CRON,
       DAILY_QUALITY_AND_ENRICHMENT_CRON,
     ].sort(),
