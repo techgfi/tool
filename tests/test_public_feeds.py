@@ -199,3 +199,19 @@ def test_ey_rss_matches_actual_specialties_and_drops_tracking_and_false_positive
     assert jobs[0]["job_url"] == host + "/ey/job/opening/0/"
     assert jobs[0]["location"] == "Mumbai, India"
     assert jobs[0]["published_date"] == "2026-12-30"
+
+
+def test_job_location_reads_dashes_but_not_prose():
+    from level4.public_feeds import _job_location
+    assert _job_location("Location - Gurugram, Haryana\nEducation - Degree", "India") == "Gurugram, Haryana, India"
+    assert _job_location("Location – Gurgaon - HO", "India") == "Gurgaon, India"
+    assert _job_location("Location-independent role", "India") == "India"
+
+
+def test_sap_preserves_state_even_with_placeholder_city():
+    from level4.public_feeds import _sap_opening
+    html = """<div class="jobDisplayShell"><a class="apply" href="/apply/12"></a>
+    <meta itemprop="addressLocality" content="Bhurai In"><meta itemprop="addressCountry" content="IN">
+    <meta itemprop="addressRegion" content="RJ"><h1 itemprop="title">Associate (HSE)</h1>
+    <div itemprop="description">Ensure site safety.</div></div>"""
+    assert _sap_opening("https://careers.renew.com/job/x/12/", html, "careers.renew.com")["location"] == "Rajasthan, India"

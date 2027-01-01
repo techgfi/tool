@@ -144,10 +144,10 @@ def _breezy(parts, fetch, known, board):
 
 def _job_location(body, location):
     # A country-wide board may provide its head office for every role.
-    label = re.search(r"(?im)^[ \t]*(?:job |work )?location[ \t]*:[ \t]*([^\n]{2,76})$", body)
+    label = re.search(r"(?im)^[ \t]*(?:job |work )?location(?:[ \t]*:[ \t]*|[ \t]+[-–—][ \t]+)([^\n]{2,76})$", body)
     if not label or "india" not in location.lower():
         return location
-    value = label[1].strip(" .,")
+    value = re.sub(r" +[-–—] +HO$", "", label[1].strip(" .,"), flags=re.I)
     if re.fullmatch(r"(?:remote(?:,| in)? india|india \(remote\)|remote)", value, re.I):
         return "Remote, India"
     if re.search(r"[!?;@]|https?:|(?:open|across|based|posted|located) ", value, re.I):
@@ -263,6 +263,10 @@ def _sap_opening(url, html, host):
     if city.lower() in ("in", "bhurai in"):
         city = ""
     country = prop("addressCountry")
+    if not city and country == "IN":
+        city = {"RJ": "Rajasthan", "HR": "Haryana", "MH": "Maharashtra", "GJ": "Gujarat",
+                "TN": "Tamil Nadu", "KA": "Karnataka", "UP": "Uttar Pradesh",
+                "MP": "Madhya Pradesh", "TS": "Telangana", "AP": "Andhra Pradesh"}.get(prop("addressRegion"), "")
     location = _parts(city, "India" if country == "IN" or prop("streetAddress") == "IN" else country)
     desc = shell.select_one('[itemprop="description"]')
     if host in ("careers.vestas.com", "jobs.engie.com"):
