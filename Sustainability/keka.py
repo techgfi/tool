@@ -19,6 +19,8 @@ from scraper_utils import (
     clean_text,
     create_supabase_from_env,
     fetch_all_rows,
+    fetch_sustain_companies,
+    filter_boards_to_poll,
     inspect_page_issue,
     is_sustainability_title,
     load_existing_urls,
@@ -133,20 +135,20 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int]:
 
 def run():
     supabase = create_supabase_from_env()
-    rows = fetch_all_rows(
-        lambda: supabase.table("companies_sustain")
-        .select("id, company_name, jobs_page_url, ats_detected")
-        .order("id")
+    rows = fetch_sustain_companies(supabase, fetch_fn=fetch_all_rows)
+    targets = filter_boards_to_poll(
+        [
+            {
+                "id": r["id"],
+                "company": (r.get("company_name") or "Unknown").strip(),
+                "url": (r.get("jobs_page_url") or "").strip(),
+                "company_sustain_id": r["id"],
+                "poll_frequency": r.get("poll_frequency"),
+            }
+            for r in rows
+            if r.get("jobs_page_url") and "keka" in (r.get("ats_detected") or "").lower()
+        ]
     )
-    targets = [
-        {
-            "company": (r.get("company_name") or "Unknown").strip(),
-            "url": (r.get("jobs_page_url") or "").strip(),
-            "company_sustain_id": r["id"],
-        }
-        for r in rows
-        if r.get("jobs_page_url") and "keka" in (r.get("ats_detected") or "").lower()
-    ]
     if not targets:
         print("No Keka companies found.")
         return
@@ -165,10 +167,12 @@ def run():
             for target in targets:
                 started_at = datetime.now(timezone.utc).isoformat()
                 status = "empty"
+                obs_reason = None
                 try:
                     response = page.goto(target["url"], timeout=30000, wait_until="domcontentloaded")
                     if response is None or response.status >= 400:
                         status = "failed"
+                        obs_reason = f"http_{response.status}" if response is not None else "no_response"
                         continue
                     try:
                         page.wait_for_selector(JOB_CARD_SELECTOR, timeout=15000)
@@ -176,6 +180,9 @@ def run():
                         reason, _ = inspect_page_issue(page, board=True)
                         if reason in ACCESS_ISSUE_REASONS:
                             status = "failed"
+                            obs_reason = reason
+                        else:
+                            obs_reason = reason
                         continue
                     cards = page.query_selector_all(JOB_CARD_SELECTOR)
                     if cards:
@@ -221,12 +228,16 @@ def run():
                             continue
                 except Exception as exc:
                     status = "failed"
+                    obs_reason = type(exc).__name__
                     print(f"  -> Error on {target['company']}: {exc}")
                 finally:
                     observations.append(
                         {
                             "url": target["url"],
+                            "company": target["company"],
+                            "company_sustain_id": target["company_sustain_id"],
                             "status": status,
+                            "reason": obs_reason,
                             "started_at": started_at,
                             "finished_at": datetime.now(timezone.utc).isoformat(),
                         }

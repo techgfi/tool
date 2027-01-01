@@ -227,3 +227,58 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(stats["priority_rows_updated"], 0)
         self.assertEqual(stats["priority_rows_unchanged"], 1)
         pc.update_records.assert_not_called()
+
+    def test_apollo_single_word_founder_drop_reasons_held_queue_gaps_key_and_workspace_guard(self):
+        from collections import Counter
+        apollo_founder = {
+            **self.row, "target_role": "founder", "best_email_source": "apollo",
+            "best_contact_name": "Shubham", "best_contact_title": "Co-Founder",
+        }
+        drops = Counter()
+        self.assertIn("alice@northgrid.io", zs._confirmed_jobs([apollo_founder], drop_reasons=drops))
+        self.assertEqual(drops, {})
+        # Strictly rejected for non-Apollo, unverified, HM, or generic non-name word.
+        for bad in (
+            {**apollo_founder, "best_email_source": "site_crawl"},
+            {**apollo_founder, "email_status": "mx_valid"},
+            {**apollo_founder, "target_role": "hiring_manager"},
+            {**apollo_founder, "best_contact_name": "Admin"},
+        ):
+            d = Counter()
+            self.assertFalse(zs._confirmed_jobs([bad], drop_reasons=d))
+            self.assertTrue(d)
+
+        # Held domain in Job Outreach does NOT show Queue=Verified.
+        prepared = zs._prepare_job_rows([self.row], "2027-01-01T00:00:00+00:00", held_domains={"northgrid.io"})
+        self.assertEqual(prepared[0]["queue"], "Held (7d cooldown)")
+        self.assertIn("Company cooldown hold from tracker", prepared[0]["evidence"])
+
+        # Empty-domain department gaps do not collide on "|<dept>".
+        gaps_raw = [
+            {**self.row, "domain": "", "company_name": "Alpha Co", "match_status": "missing_contact",
+             "best_email": "", "department": "Engineering"},
+            {**self.row, "job_id": 99, "domain": "", "company_name": "Beta Co", "match_status": "missing_contact",
+             "best_email": "", "department": "Engineering"},
+        ]
+        written = {}
+        with patch.object(zs, "_write_view", side_effect=lambda _c, _s, tab, _f, _e, rows, *_a, **_kw: written.setdefault(tab, rows)), \
+             patch.object(zs, "_sheet_index", return_value={}):
+            _, stats = zs._sync_workspace(None, [], gaps_raw, [], {}, 50, date.today())
+        self.assertEqual(len(written[zs.GAPS]), 2)
+        self.assertIn("confirmed_drop_reasons", stats)
+
+        # If _sync_workspace throws, _sync_priority_tab is NOT called with raw P1/P4/P6/P7 tiers.
+        client = Mock(worksheet_name="Job Outreach")
+        client.list_worksheets.return_value = ["Job Outreach", zs.TRACKER]
+        client.fetch_existing_records.return_value = {}
+        client.fetch_headers.return_value = [label for label, _ in zs.JOB_SHEET_COLUMNS]
+        env = {"ZOHO_OUTREACH_VIEWS": "true"}
+        with patch.object(zs, "fetch_live_job_outreach", return_value=[self.row]), \
+             patch.object(zs, "fetch_company_context", return_value=({"northgrid.io": {}}, {})), \
+             patch.object(zs, "_review_evidence"), \
+             patch.object(zs, "_sheet_index", return_value={}), \
+             patch.object(zs, "_sync_workspace", side_effect=zs.ZohoAPIError("Verified Leads readback failed")), \
+             patch.object(zs, "_sync_priority_tab") as prio_sync:
+            summary = zs.sync_jobs_to_zoho(db=Mock(), client=client, env=env, include_priority=True)
+        prio_sync.assert_not_called()
+        self.assertIn("outreach_view_sync_failed", summary["errors"])

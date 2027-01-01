@@ -1272,6 +1272,55 @@ def _decode_github_readme(body: str, content_type: str = "") -> str:
     return body[:MAX_README_BYTES]
 
 
+def _state_is_blocked(state, provider, lock=None):
+    if state is None:
+        return False
+    if lock is not None:
+        with lock:
+            return provider in state.get("blocked_providers", ())
+    return provider in state.get("blocked_providers", ())
+
+
+def _state_mark_blocked(state, provider, lock=None):
+    if state is None:
+        return
+    if lock is not None:
+        with lock:
+            state.setdefault("blocked_providers", set()).add(provider)
+    else:
+        state.setdefault("blocked_providers", set()).add(provider)
+
+
+def _state_bump_failure(state, key, lock=None, threshold=2):
+    if state is None:
+        return False
+    if lock is not None:
+        with lock:
+            counts = state.setdefault("timeouts", {})
+            counts[key] = counts.get(key, 0) + 1
+            if counts[key] >= threshold:
+                state.setdefault("blocked_providers", set()).add(key)
+                return True
+            return False
+    counts = state.setdefault("timeouts", {})
+    counts[key] = counts.get(key, 0) + 1
+    if counts[key] >= threshold:
+        state.setdefault("blocked_providers", set()).add(key)
+        return True
+    return False
+
+
+def _state_reset_failure(state, key, lock=None):
+    if state is None:
+        return
+    if lock is not None:
+        with lock:
+            if "timeouts" in state:
+                state["timeouts"][key] = 0
+    elif "timeouts" in state:
+        state["timeouts"][key] = 0
+
+
 def discover_github(
     domain: str,
     company_name: str = "",
@@ -1287,6 +1336,7 @@ def discover_github(
     deadline: float | None = None,
     cache: dict | None = None,
     state: dict | None = None,
+    state_lock=None,
 ) -> dict:
     """Discover founders/maintainers and published company-domain emails via public GitHub API."""
     norm_domain = _host_without_www(domain)
@@ -1303,11 +1353,10 @@ def discover_github(
     if not norm_domain or max_requests <= 0:
         return result
 
-    blocked_providers = state.setdefault("blocked_providers", set()) if state is not None else set()
-    if "github" in blocked_providers:
+    if _state_is_blocked(state, "github", state_lock):
         result["status"] = "rate_limited"
         return result
-    search_blocked = "github_search" in blocked_providers
+    search_blocked = _state_is_blocked(state, "github_search", state_lock)
 
     env_map = os.environ if env is None else env
     token = github_token if github_token is not None else (env_map.get("GITHUB_TOKEN") or "").strip() or None
@@ -1320,7 +1369,7 @@ def discover_github(
         cache_key = ("gh", accept, url)
         if cache_key in req_cache:
             return req_cache[cache_key]
-        if requests_made >= max_requests or "github" in blocked_providers:
+        if requests_made >= max_requests or _state_is_blocked(state, "github", state_lock):
             return "budget", 0, {}, "", url
         requests_made += 1
         status, code, hdrs, body, final_url = _http_request(
@@ -1335,14 +1384,15 @@ def discover_github(
             check_captcha_body=False,
         )
         hdrs_low = {str(k).lower(): str(v) for k, v in (hdrs or {}).items()}
+        gh_key = "github_search" if "/search/" in url else "github"
         if status in {"rate_limited", "captcha"} or hdrs_low.get("x-ratelimit-remaining") == "0":
-            if "/search/" in url:
-                blocked_providers.add("github_search")
-            else:
-                blocked_providers.add("github")
+            _state_mark_blocked(state, gh_key, state_lock)
             last_block_status = "rate_limited" if status != "captcha" else "captcha"
         elif status == "blocked":
+            _state_bump_failure(state, gh_key, state_lock, threshold=2)
             last_block_status = "blocked"
+        elif status in {"ok", "not_found"}:
+            _state_reset_failure(state, gh_key, state_lock)
         out = (status, code, hdrs_low, body, final_url)
         if status in {"ok", "not_found"}:
             req_cache[cache_key] = out
@@ -1358,7 +1408,7 @@ def discover_github(
     verified_org = None
     match_reason = ""
     for probe_slug in candidate_slugs[:2]:
-        if requests_made >= max_requests or "github" in blocked_providers:
+        if requests_made >= max_requests or _state_is_blocked(state, "github", state_lock):
             break
         slug_url = f"{GITHUB_API_BASE}/orgs/{quote(probe_slug, safe='')}"
         st, _code, _hdrs, body, _final = _gh_get(slug_url)
@@ -1375,7 +1425,13 @@ def discover_github(
                     break
 
     # Step 2: Org search if direct slugs missed or didn't verify (separate rate-limit bucket).
-    if verified_org is None and not search_blocked and "github_search" not in blocked_providers and requests_made < max_requests and "github" not in blocked_providers:
+    if (
+        verified_org is None
+        and not search_blocked
+        and not _state_is_blocked(state, "github_search", state_lock)
+        and requests_made < max_requests
+        and not _state_is_blocked(state, "github", state_lock)
+    ):
         query_term = _normalize_company_name(company_name) or _brand_label(norm_domain)
         if query_term:
             search_url = f"{GITHUB_API_BASE}/search/users?q={quote_plus(f'{query_term} type:org')}&per_page=5"
@@ -1387,7 +1443,7 @@ def discover_github(
                     items = []
                 checked = 0
                 for item in items:
-                    if checked >= 2 or requests_made >= max_requests or "github" in blocked_providers:
+                    if checked >= 2 or requests_made >= max_requests or _state_is_blocked(state, "github", state_lock):
                         break
                     login = str((item or {}).get("login") or "").strip()
                     if not login or _slugify_company(login) in candidate_slugs[:2]:
@@ -1461,7 +1517,7 @@ def discover_github(
 
     # Step 3: Public members & non-fork repos.
     member_logins: list[str] = []
-    if requests_made < max_requests and "github" not in blocked_providers:
+    if requests_made < max_requests and not _state_is_blocked(state, "github", state_lock):
         st, _c, _h, body, _f = _gh_get(f"{GITHUB_API_BASE}/orgs/{quote(login, safe='')}/public_members?per_page=10")
         if st == "ok" and body:
             try:
@@ -1475,7 +1531,7 @@ def discover_github(
                         member_logins.append(ml)
 
     top_repos: list[dict] = []
-    if requests_made < max_requests and "github" not in blocked_providers:
+    if requests_made < max_requests and not _state_is_blocked(state, "github", state_lock):
         st, _c, _h, body, _f = _gh_get(f"{GITHUB_API_BASE}/orgs/{quote(login, safe='')}/repos?type=sources&sort=pushed&per_page=10")
         if st == "ok" and body:
             try:
@@ -1577,13 +1633,13 @@ def discover_github(
 
     # Spend remaining budget: top README first, then member profiles, then extra READMEs.
     readmes_checked = 0
-    if top_repos and requests_made < max_requests and "github" not in blocked_providers:
+    if top_repos and requests_made < max_requests and not _state_is_blocked(state, "github", state_lock):
         _inspect_readme(top_repos[0])
         readmes_checked = 1
 
     # Fallback to top repo contributors only when public_members is empty and budget permits.
     from_contributors = False
-    if not member_logins and top_repos and requests_made + 1 < max_requests and "github" not in blocked_providers:
+    if not member_logins and top_repos and requests_made + 1 < max_requests and not _state_is_blocked(state, "github", state_lock):
         top_name = str(top_repos[0]["name"])
         st, _c, _h, body, _f = _gh_get(
             f"{GITHUB_API_BASE}/repos/{quote(login, safe='')}/{quote(top_name, safe='')}/contributors?per_page=5"
@@ -1601,12 +1657,12 @@ def discover_github(
             from_contributors = bool(member_logins)
 
     for ml in member_logins[:4]:
-        if requests_made >= max_requests or "github" in blocked_providers:
+        if requests_made >= max_requests or _state_is_blocked(state, "github", state_lock):
             break
         _inspect_user(ml, is_contributor=from_contributors)
 
     for repo in top_repos[readmes_checked:3]:
-        if requests_made >= max_requests or "github" in blocked_providers:
+        if requests_made >= max_requests or _state_is_blocked(state, "github", state_lock):
             break
         _inspect_readme(repo)
 
@@ -1982,6 +2038,7 @@ def discover_web_search(
     deadline: float | None = None,
     cache: dict | None = None,
     state: dict | None = None,
+    state_lock=None,
     sleep_fn=time.sleep,
 ) -> dict:
     """Share the domain query cap across configured search providers."""
@@ -2030,8 +2087,7 @@ def discover_web_search(
     if not queries or not norm_domain:
         return out
 
-    blocked_providers = state.setdefault("blocked_providers", set()) if state is not None else set()
-    if not apis and provider in blocked_providers:
+    if not apis and _state_is_blocked(state, provider, state_lock):
         out["status"] = "blocked"
         return out
 
@@ -2082,7 +2138,7 @@ def discover_web_search(
             if provider == "ddg" and str(env_map.get("SKIP_DDG") or "").strip().lower() in {"1", "true", "yes"}:
                 last_status = "skipped"
                 break
-            if provider in blocked_providers:
+            if _state_is_blocked(state, provider, state_lock):
                 last_status = "blocked"
                 break
             if provider == "ddg" and state is not None:
@@ -2135,24 +2191,19 @@ def discover_web_search(
                     out["queries_run"].append(query)
 
             if st in {"blocked", "rate_limited", "captcha"}:
-                blocked_providers.add(provider)
+                _state_mark_blocked(state, provider, state_lock)
                 last_status = st
                 break
-            if st == "timeout" and (deadline is None or time.monotonic() < deadline):
-                if state is not None:
-                    timeouts = state.setdefault("timeouts", {})
-                    timeouts[provider] = timeouts.get(provider, 0) + 1
-                    if timeouts[provider] >= 2:
-                        blocked_providers.add(provider)
-                        last_status = "timeout"
-                        break
+            if st in {"timeout", "error"} and (deadline is None or time.monotonic() < deadline):
+                if _state_bump_failure(state, provider, state_lock, threshold=2):
+                    last_status = st
+                    break
                 last_status = st
                 continue
             if st != "ok":
                 last_status = st
                 continue
-            if state is not None and "timeouts" in state:
-                state["timeouts"][provider] = 0
+            _state_reset_failure(state, provider, state_lock)
 
             parsed = parse_brave_results(body) if provider == "brave" else parse_ddg_results(body)
         if parsed:
@@ -2540,6 +2591,7 @@ def discover_web_contacts(
     min_search_delay_sec: float = 1.5,
     cache: dict | None = None,
     state: dict | None = None,
+    state_lock=None,
     sleep_fn=time.sleep,
 ) -> dict:
     """Discover founders (<30) or department hiring managers (>=30) from free public web sources.
@@ -2599,6 +2651,7 @@ def discover_web_contacts(
                 deadline=deadline,
                 cache=run_cache,
                 state=run_state,
+                state_lock=state_lock,
             )
             statuses["github"] = gh["status"]
             github_org = gh["github_org"]
@@ -2631,6 +2684,7 @@ def discover_web_contacts(
                 deadline=deadline,
                 cache=run_cache,
                 state=run_state,
+                state_lock=state_lock,
                 sleep_fn=sleep_fn,
             )
             statuses.update(ws.get("api_statuses", {}))

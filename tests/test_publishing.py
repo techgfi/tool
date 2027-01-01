@@ -316,6 +316,10 @@ class TransferTests(unittest.TestCase):
                 params = request.url.params
                 if request.method == "DELETE":
                     self.assertEqual(params["source_table"], "eq." + source)
+                    self.assertTrue(
+                        params.get("or") == "(is_synced.eq.false,is_synced.is.null)"
+                        or (params.get("is_synced", "").lower() == "eq.true" and params.get("expiry_date", "").startswith("lt."))
+                    )
                     return httpx.Response(200, json=[])
                 if request.method == "POST":
                     self.assertEqual(params["on_conflict"], "job_id,source_table")
@@ -360,6 +364,10 @@ class TransferTests(unittest.TestCase):
                 if "source_table" not in params:
                     # Cross-table dedup index load must not filter by source_table.
                     self.assertTrue(params["published_at"].startswith("gte."))
+                    return httpx.Response(200, json=[])
+                if params.get("select") == "id":
+                    self.assertEqual(params["source_table"], "eq." + source)
+                    self.assertEqual(params["is_synced"].lower(), "eq.true")
                     return httpx.Response(200, json=[])
                 self.assertEqual(params["source_table"], "eq." + source)
                 return httpx.Response(200, json=[{"job_id": 1}])
@@ -960,3 +968,69 @@ class TransferTests(unittest.TestCase):
                 l5.standardize_dedup_meta(row)
                 l5.build_row(row)
                 self.assertEqual(comp.call_count, 1)
+
+    def test_publish_skips_gone_and_persists_terminal_skip_reason_gracefully(self):
+        today = datetime.now(timezone.utc).date().isoformat()
+        patches = []
+        built = []
+
+        jobs = [
+            dict(id=5, original_description=TEXT, published_date=today, job_url="https://acme.example/5", location="Berlin, Germany", publish_skip_reason="non_english"),
+            dict(id=4, original_description=None, published_date=today, job_url="https://acme.example/4", location="Mumbai, India", publish_skip_reason=None),
+            dict(id=3, original_description="too short", published_date=today, job_url="https://acme.example/3", location="Mumbai, India", publish_skip_reason=None),
+            dict(id=2, original_description=TEXT, published_date=today, job_url="https://acme.example/2", location="Berlin, Germany", publish_skip_reason=None),
+            dict(id=1, original_description=TEXT, published_date=today, job_url="https://acme.zohorecruit.in/jobs/Careers/1234567890123/Role", location="Mumbai, India", publish_skip_reason=None),
+        ]
+
+        def handler(request):
+            if request.method == "PATCH":
+                patches.append((request.url.params.get("id"), json.loads(request.content)))
+                return httpx.Response(200, json=[])
+            if request.url.path.endswith("/jobs_sustain") and "id" not in request.url.params:
+                return httpx.Response(200, json=jobs)
+            return httpx.Response(200, json=[])
+
+        with patch("publishing.listing_status", return_value="gone"):
+            stats = publish(
+                client(handler),
+                "jobs_sustain",
+                "*",
+                Enrichment(),
+                lambda r: built.append(r["id"]) or {},
+            )
+        self.assertEqual(built, [])
+        self.assertEqual(stats["skipped_cached"], 1)
+        self.assertEqual(stats["closed"], 1)
+        self.assertEqual(stats["short"], 2)
+        self.assertEqual(stats["location_filtered"], 1)
+        self.assertEqual(
+            sorted(patches),
+            [
+                ("in.(2)", {"publish_skip_reason": "location_filtered"}),
+                ("in.(3)", {"publish_skip_reason": "short"}),
+            ],
+        )
+
+        # Missing DB column (42703) disables skip persistence without failing the run.
+        patch_calls = []
+
+        def missing_col_handler(request):
+            if request.method == "PATCH":
+                patch_calls.append(1)
+                return httpx.Response(
+                    400,
+                    json={"code": "42703", "message": "column does not exist", "details": "", "hint": ""},
+                )
+            if request.url.path.endswith("/jobs_sustain") and "id" not in request.url.params:
+                return httpx.Response(200, json=[jobs[2]])
+            return httpx.Response(200, json=[])
+
+        stats_no_col = publish(
+            client(missing_col_handler),
+            "jobs_sustain",
+            "*",
+            Enrichment(),
+            lambda r: {},
+        )
+        self.assertEqual(stats_no_col["short"], 1)
+        self.assertEqual(len(patch_calls), 1)

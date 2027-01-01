@@ -4,7 +4,7 @@ import json
 import os
 import re
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -17,7 +17,20 @@ import requests
 
 from job_quality import experience_patch, interleave, requisition, listing_status
 from scraper_utils import vehicle_finance_title
-from location_utils import CITY_STATE_MAP, clean_location, standardize_location_offline
+from location_utils import (
+    CITY_STATE_MAP,
+    clean_location,
+    offline_india_check,
+    standardize_location_offline,
+)
+
+TERMINAL_SKIP_REASONS = frozenset({
+    "short",
+    "non_english",
+    "location_filtered",
+    "duplicate",
+    "irrelevant",
+})
 
 DetectorFactory.seed = 0
 TARGET = "jobs_uploadable_wp"
@@ -579,6 +592,24 @@ def _check_listing(url, identity, check_budget, tenant_failures):
     return status, check_budget - elapsed
 
 
+def _flush_terminal_skips(db, source, pending_skips):
+    """Best-effort write of optional publish_skip_reason; returns False if column is absent."""
+    for reason, ids in pending_skips.items():
+        if not ids:
+            continue
+        try:
+            execute(
+                db.table(source)
+                .update({"publish_skip_reason": reason})
+                .in_("id", ids)
+            )
+        except APIError as exc:
+            if str(getattr(exc, "code", "")) in ("42703", "PGRST204"):
+                return False
+            print(f"::warning::Failed persisting skip reason {reason!r} on {source} ({exc.code})")
+    return True
+
+
 def publish(
     db,
     source,
@@ -591,15 +622,44 @@ def publish(
 ):
     today = datetime.now(timezone.utc).date()
     cutoff = (today - timedelta(days=90)).isoformat()
-    # Each workflow owns retention for its own source.
+    # Each workflow owns retention for its own source; never silently delete
+    # active synced rows that WordPress has not expired.
     execute(
-        db.table(TARGET).delete().eq("source_table", source).lt("published_at", cutoff)
+        db.table(TARGET)
+        .delete()
+        .eq("source_table", source)
+        .lt("published_at", cutoff)
+        .or_("is_synced.eq.false,is_synced.is.null")
     )
+    execute(
+        db.table(TARGET)
+        .delete()
+        .eq("source_table", source)
+        .lt("published_at", cutoff)
+        .eq("is_synced", True)
+        .lt("expiry_date", today.isoformat())
+    )
+    retained = execute(
+        db.table(TARGET)
+        .select("id")
+        .eq("source_table", source)
+        .lt("published_at", cutoff)
+        .eq("is_synced", True)
+        .or_(f"expiry_date.is.null,expiry_date.gte.{today.isoformat()}")
+        .limit(1000)
+    )
+    if retained:
+        suffix = "+" if len(retained) == 1000 else ""
+        print(
+            f"::warning::Retained {len(retained)}{suffix} synced {source} rows older than 90 days "
+            "without past expiry_date to avoid orphaning live WordPress listings."
+        )
     dedup_seen = load_dedup_index(db, cutoff)
     stats = Counter(inserted=0, rejected=0, confirmed_listed=0)
     dept_counts = Counter()
     check_budget = 120.0  # shared across all pages, so an ATS outage cannot consume the run
     tenant_failures = Counter()
+    has_skip_col = None
     cursor = None
     while True:
         query = (
@@ -615,6 +675,8 @@ def publish(
         page = execute(query)
         if not page:
             break
+        if has_skip_col is None:
+            has_skip_col = "publish_skip_reason" in page[0]
         cursor = page[-1]["id"]
         existing = execute(
             db.table(TARGET)
@@ -627,26 +689,49 @@ def publish(
         pending_keys = []
         listed_ids = set()
         batch_dedup = set()
+        pending_skips = defaultdict(list) if has_skip_col else None
         ordered = interleave(page, extract_meta) if extract_meta else page
         for row in ordered:
             if row["id"] in seen:
                 stats["already_present"] += 1
                 continue
+            cached_skip = row.get("publish_skip_reason")
+            if cached_skip in TERMINAL_SKIP_REASONS:
+                stats["skipped_cached"] += 1
+                stats[cached_skip] += 1
+                continue
             if source == "jobs_sustain" and vehicle_finance_title(row.get("title")):
                 stats["irrelevant"] += 1
+                if pending_skips is not None:
+                    pending_skips["irrelevant"].append(row["id"])
                 continue
             url_key = canonical_job_url(row.get("job_url"))
             if url_key and ("url", url_key) in dedup_seen:
                 stats["duplicate"] += 1
+                if pending_skips is not None:
+                    pending_skips["duplicate"].append(row["id"])
                 print(json.dumps(dict(source=source, job=row["id"], outcome="duplicate", match="url")))
                 continue
-            source_text = plain_text(row.get("original_description"))
+            raw_desc = row.get("original_description")
+            if not str(raw_desc or "").strip():
+                stats["short"] += 1
+                continue
+            if source == "jobs_sustain" and offline_india_check(row.get("location")) is False:
+                stats["location_filtered"] += 1
+                if pending_skips is not None:
+                    pending_skips["location_filtered"].append(row["id"])
+                continue
+            source_text = plain_text(raw_desc)
             source_words = len(source_text.split())
             if source_words < 60:
                 stats["short"] += 1
+                if pending_skips is not None:
+                    pending_skips["short"].append(row["id"])
                 continue
             if not english(source_text):
                 stats["non_english"] += 1
+                if pending_skips is not None:
+                    pending_skips["non_english"].append(row["id"])
                 continue
             if extract_meta is not None:
                 meta = extract_meta(row)
@@ -655,6 +740,8 @@ def publish(
                     continue
                 if dedup_keys(meta) & (dedup_seen | batch_dedup):
                     stats["duplicate"] += 1
+                    if pending_skips is not None:
+                        pending_skips["duplicate"].append(row["id"])
                     print(json.dumps(dict(source=source, job=row["id"], outcome="duplicate", match="meta")))
                     continue
             identity = requisition(row.get("job_url"))
@@ -663,7 +750,7 @@ def publish(
                 status, check_budget = _check_listing(
                     row["job_url"], identity, check_budget, tenant_failures
                 )
-            if status == "closed":
+            if status in ("closed", "gone"):
                 stats["closed"] += 1
                 continue
             try:
@@ -671,9 +758,13 @@ def publish(
                     std_meta = standardize_meta(row)
                     if std_meta is None:
                         stats["location_filtered"] += 1
+                        if pending_skips is not None and offline_india_check(row.get("location")) is False:
+                            pending_skips["location_filtered"].append(row["id"])
                         continue
                     if dedup_keys(std_meta) & (dedup_seen | batch_dedup):
                         stats["duplicate"] += 1
+                        if pending_skips is not None:
+                            pending_skips["duplicate"].append(row["id"])
                         print(
                             json.dumps(
                                 dict(
@@ -694,6 +785,8 @@ def publish(
                 continue
             if obj is None:
                 stats["location_filtered"] += 1
+                if pending_skips is not None and offline_india_check(row.get("location")) is False:
+                    pending_skips["location_filtered"].append(row["id"])
                 continue
             if obj.get("skip_reason"):
                 stats[obj["skip_reason"]] += 1
@@ -716,6 +809,8 @@ def publish(
                 keys = dedup_keys(obj)
                 if keys & (dedup_seen | batch_dedup):
                     stats["duplicate"] += 1
+                    if pending_skips is not None:
+                        pending_skips["duplicate"].append(row["id"])
                     dept_meta = getattr(enrichment, "department_meta", None) or {}
                     print(json.dumps(dict(source=source, job=row["id"], model=getattr(enrichment, "model", None),
                                           finish=getattr(enrichment, "finish", None), outcome="duplicate",
@@ -744,6 +839,8 @@ def publish(
                 rows.append(obj)
                 pending_keys.append((obj["job_id"], keys))
                 batch_dedup.update(keys)
+        if pending_skips:
+            has_skip_col = _flush_terminal_skips(db, source, pending_skips)
         for start in range(0, len(rows), 10):
             chunk = rows[start : start + 10]
             rejected_ids = insert_jobs(db, chunk, stats, listed_ids) or set()

@@ -944,6 +944,23 @@ class WindowingCacheBudgetTests(unittest.TestCase):
             self.assertEqual(calls, 1)
             self.assertEqual(google_create.call_args.kwargs["model"], "gemma-4-26b-a4b-it")
 
+    def test_groq_403_on_one_model_keeps_client_for_other_models(self):
+        client = MagicMock()
+        client.chat.completions.create.side_effect = [
+            _status_error(403, "model forbidden"),
+            _mock_reply(json.dumps({"people": [], "headcount_claims": [], "department_hint": "Engineering"})),
+        ]
+        ext = GroqExtractor(
+            clients=[client],
+            models=("openai/gpt-oss-20b", "qwen/qwen3-32b"),
+            budget=LLMBudget(max_calls=4),
+        )
+        res = ext.extract("Senior Backend Engineer role at Acme.", job_title="Backend Engineer")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(ext.clients, [client])
+        self.assertEqual(ext.cooldown[(id(client), "openai/gpt-oss-20b")], float("inf"))
+        self.assertNotIn((id(client), "qwen/qwen3-32b"), ext.cooldown)
+
 
 if __name__ == "__main__":
     unittest.main()

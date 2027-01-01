@@ -1151,8 +1151,9 @@ def _overlay_review_email_status(row, best_email, review_email, email_statuses):
     return email_status
 
 
-def _prepare_job_rows(raw_rows, synced_at_iso, discoveries=None, email_statuses=None):
+def _prepare_job_rows(raw_rows, synced_at_iso, discoveries=None, email_statuses=None, held_domains=()):
     """Dedupe by listing and contact position, classify queues via outreach_exports, and sort."""
+    held_set = {str(d or "").strip().lower() for d in (held_domains or ()) if str(d or "").strip()}
     by_key = {}
     for raw in raw_rows or []:
         source_table = str(raw.get("source_table") or "").strip()
@@ -1184,7 +1185,9 @@ def _prepare_job_rows(raw_rows, synced_at_iso, discoveries=None, email_statuses=
     prepared = []
     for row, wrow in zip(by_key.values(), work_rows):
         queue_key = wrow["queue"]
-        queue = QUEUES[queue_key]
+        domain_key = str(row.get("domain") or "").strip().lower()
+        is_held = domain_key in held_set and queue_key != "restricted"
+        queue = "Held (7d cooldown)" if (is_held and queue_key == "verified") else QUEUES[queue_key]
         is_restricted = queue_key == "restricted"
         best_email = str(row.get("best_email") or row.get("primary_email") or "").strip()
         review_email = str(row.get("review_email") or "").strip()
@@ -1206,6 +1209,8 @@ def _prepare_job_rows(raw_rows, synced_at_iso, discoveries=None, email_statuses=
             evidence = f"{_format_headcount_evidence(headcount_source, disc)} {evidence}".strip()
         if queue_key == "review_role" and review_email and email_status.lower() == "verified":
             evidence = f"[Verified mailbox — role unconfirmed] {evidence}".strip()
+        if is_held and "Company cooldown hold from tracker" not in evidence:
+            evidence = f"[Company cooldown hold from tracker] {evidence}".strip()
         best_source = str(row.get("best_email_source") or row.get("source_provider") or "").strip()
         if best_source == "none" and not best_email:
             best_source = ""
@@ -1533,9 +1538,10 @@ _VIEW_DATE_COLUMNS = {
 }
 
 
-def _confirmed_jobs(raw):
+def _confirmed_jobs(raw, drop_reasons=None):
     """Require role, identity, mailbox and job evidence on the very same live listing."""
     confirmed, disqualified = {}, set()
+    drops = drop_reasons if drop_reasons is not None else Counter()
     for row in raw:
         email = str(row.get("best_email") or row.get("review_email") or "").strip().lower()
         if not email:
@@ -1543,18 +1549,51 @@ def _confirmed_jobs(raw):
         if (any(_is_truthy(row.get(field)) for field in ("outreach_restricted", "restricted", "recipient_restricted"))
                 or row.get("email_status") == "invalid" or row.get("headcount_source") == "conflict"):
             disqualified.add(email)
+            drops["restricted_or_invalid_or_conflict"] += 1
             continue
-        if (row.get("match_status") != "matched" or row.get("email_status") != "verified"
-                or row.get("target_role") not in {"hiring_manager", "founder"}
-                or not row.get("domain") or not work_email(row.get("best_email"), row["domain"])
-                or not _looks_like_person_name(row.get("best_contact_name"))
-                or not row.get("best_contact_title") or role_category(row["best_contact_title"]) in {"recruiter", "hr"}
-                or not row.get("match_evidence") or not row.get("title") or not safe_http_url(row.get("job_url"))):
+        if row.get("match_status") != "matched":
+            drops["match_status_not_matched"] += 1
+            continue
+        if row.get("email_status") != "verified":
+            drops["email_not_verified"] += 1
+            continue
+        if row.get("target_role") not in {"hiring_manager", "founder"}:
+            drops["target_role_not_allowed"] += 1
+            continue
+        if not row.get("domain") or not work_email(row.get("best_email"), row["domain"]):
+            drops["bad_work_email"] += 1
+            continue
+        is_verified_apollo_founder = (
+            row.get("target_role") == "founder"
+            and str(row.get("best_email_source") or "").strip().lower() == "apollo"
+            and row.get("email_status") == "verified"
+        )
+        if not _looks_like_person_name(
+            row.get("best_contact_name"),
+            allow_single_token=is_verified_apollo_founder,
+        ):
+            drops["bad_contact_name"] += 1
+            continue
+        if not row.get("best_contact_title") or role_category(row["best_contact_title"]) in {"recruiter", "hr"}:
+            drops["bad_contact_title"] += 1
+            continue
+        if not row.get("match_evidence"):
+            drops["missing_evidence"] += 1
+            continue
+        if not row.get("title") or not safe_http_url(row.get("job_url")):
+            drops["missing_title_or_url"] += 1
             continue
         confirmed.setdefault(email, []).append(row)
-    return {email: sorted(jobs, key=lambda r: r.get("published_at") or "", reverse=True)
-            for email, jobs in confirmed.items() if email not in disqualified
-            and _names_compatible({_canonical_name(r["best_contact_name"]) for r in jobs})}
+    result = {}
+    for email, jobs in confirmed.items():
+        if email in disqualified:
+            drops["disqualified_email"] += len(jobs)
+            continue
+        if not _names_compatible({_canonical_name(r["best_contact_name"]) for r in jobs}):
+            drops["incompatible_names"] += len(jobs)
+            continue
+        result[email] = sorted(jobs, key=lambda r: r.get("published_at") or "", reverse=True)
+    return result
 
 
 def _sheet_index(client, sheets, tab, fields):
@@ -1704,7 +1743,8 @@ def _rank_person(row, confirmed_job, fit):
 def _sync_workspace(client, sheets, raw, priority, records, batch_size, today):
     blocked, held = _holds(records, today)
     keep, tracker, verified = [], {}, {}
-    confirmed = _confirmed_jobs(raw)
+    confirmed_drops = Counter()
+    confirmed = _confirmed_jobs(raw, drop_reasons=confirmed_drops)
     # Mark single-office domains from live listings so inferred_fit doesn't penalize local heads.
     locs_by_domain = {}
     for item in raw:
@@ -1764,7 +1804,12 @@ def _sync_workspace(client, sheets, raw, priority, records, batch_size, today):
     for gap in build_company_dept_gaps(raw):
         if not gap.get("is_gap") or not gap.get("unrestricted_jobs_count"):
             continue
-        key = (gap["domain"] + "|" + gap["department"]).lower()
+        dom_key = str(gap.get("domain") or "").strip().lower()
+        comp_key = str(gap.get("company_name") or "").strip().lower()
+        dept_key = str(gap.get("department") or "").strip().lower()
+        if not dom_key and not comp_key:
+            continue
+        key = f"{dom_key or ('name:' + comp_key)}|{dept_key}"
         urls = gap.get("sample_job_urls") or []
         values = (key, gap["company_name"], gap["domain"], gap["department"], gap["open_jobs_count"],
                   gap["unrestricted_jobs_count"], gap["gap_type"], gap["target_role"], gap["employees_display"],
@@ -1774,7 +1819,8 @@ def _sync_workspace(client, sheets, raw, priority, records, batch_size, today):
     for rank, (_, row) in enumerate(keep, 1):
         row["Rank"] = rank
     stats = {"tiers": dict(Counter(row["Tier"] for _, row in keep)), "first_verified": fresh, "eligible_verified": len(verified), "department_gaps": len(gaps),
-             "held_companies": len(held), "suppressed_or_held": len(priority) - len(keep)}
+             "held_companies": len(held), "suppressed_or_held": len(priority) - len(keep),
+             "confirmed_drop_reasons": dict(confirmed_drops)}
     # Write TRACKER and GAPS before VERIFIED so a VERIFIED readback hiccup cannot block them.
     for tab, fields, rows in ((TRACKER, TRACK_FIELDS, tracker), (GAPS, GAP_FIELDS, gaps),
                               (VERIFIED, VERIFIED_FIELDS, verified)):
@@ -2051,7 +2097,8 @@ def sync_jobs_to_zoho(
 
     sync_ts = datetime.now(timezone.utc).isoformat()
     prepared = _prepare_job_rows(
-        raw_rows, sync_ts, discoveries=discoveries, email_statuses=email_statuses
+        raw_rows, sync_ts, discoveries=discoveries, email_statuses=email_statuses,
+        held_domains=held if workspace else (),
     )
     if limit and int(limit) > 0:
         prepared = prepared[: int(limit)]
@@ -2242,31 +2289,34 @@ def sync_jobs_to_zoho(
         "errors": errors,
     })
     if include_priority:
+        workspace_ok = not workspace
         if workspace:
             try:
                 priority_mapped, stats = _sync_workspace(
                     client, sheets, priority_input, priority_mapped, records, effective_batch_size, today)
                 base_summary["outreach"] = stats
+                workspace_ok = True
             except Exception as exc:
                 base_summary["priority_error"] = type(exc).__name__
                 base_summary["errors"].append("outreach_view_sync_failed")
-        try:
-            prio_stats = _sync_priority_tab(
-                client,
-                sheets,
-                priority_tab,
-                priority_mapped,
-                effective_batch_size,
-                allow_stale=(not limit and not csv_in),
-                clear_empty=bool(workspace and raw_rows and "outreach" in base_summary),
-                held_domains=held if workspace else (),
-            )
-            base_summary.update(prio_stats)
-            base_summary["token_refreshes"] = getattr(client, "token_refreshes", 0)
-        except Exception as exc:
-            base_summary["priority_error"] = type(exc).__name__
-            if workspace and "outreach_view_sync_failed" not in base_summary["errors"]:
-                base_summary["errors"].append("outreach_view_sync_failed")
+        if workspace_ok:
+            try:
+                prio_stats = _sync_priority_tab(
+                    client,
+                    sheets,
+                    priority_tab,
+                    priority_mapped,
+                    effective_batch_size,
+                    allow_stale=(not limit and not csv_in),
+                    clear_empty=bool(workspace and raw_rows and "outreach" in base_summary),
+                    held_domains=held if workspace else (),
+                )
+                base_summary.update(prio_stats)
+                base_summary["token_refreshes"] = getattr(client, "token_refreshes", 0)
+            except Exception as exc:
+                base_summary["priority_error"] = type(exc).__name__
+                if workspace and "outreach_view_sync_failed" not in base_summary["errors"]:
+                    base_summary["errors"].append("outreach_view_sync_failed")
     return base_summary
 
 

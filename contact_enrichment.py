@@ -3765,6 +3765,8 @@ def _fetch_free_signals(
     skip_web_discovery=False,
     sec_tickers_cache=None,
     sec_cache_lock=None,
+    free_hc_state=None,
+    free_hc_lock=None,
     web_state=None,
     web_cache=None,
     web_lock=None,
@@ -3856,6 +3858,8 @@ def _fetch_free_signals(
                         sources=ext_sources,
                         respect_country_filters=True,
                         sec_tickers_cache=sec_tickers_cache,
+                        state=free_hc_state,
+                        state_lock=free_hc_lock,
                     )
                     # Serialize only until SEC ticker map is populated or records a fetch failure.
                     sec_countries = _extract_job_countries(info)
@@ -3874,6 +3878,8 @@ def _fetch_free_signals(
                                 sources=("sec_edgar",),
                                 respect_country_filters=True,
                                 sec_tickers_cache=sec_tickers_cache,
+                                state=free_hc_state,
+                                state_lock=free_hc_lock,
                             )
                     else:
                         sec_res = lookup_free_headcount(
@@ -3886,6 +3892,8 @@ def _fetch_free_signals(
                             sources=("sec_edgar",),
                             respect_country_filters=True,
                             sec_tickers_cache=sec_tickers_cache,
+                            state=free_hc_state,
+                            state_lock=free_hc_lock,
                         )
                     free_hc_info["claims"].extend(sec_res.get("claims") or ())
                     free_hc_info["source_statuses"].update(sec_res.get("source_statuses") or {})
@@ -3912,21 +3920,12 @@ def _fetch_free_signals(
             prov_role, prov_count = _provisional_headcount(info, site_info, wikidata_info, free_hc_info)
             if (info.get("rediscover") or (prov_role == "hiring_manager" and info.get("uncovered_dept_gaps"))
                     or not _has_free_target_email(domain, info, site_info, wikidata_info, prov_role)):
-                local_state = {}
                 local_cache = {}
-                prev_timeouts = {}
-                if web_lock is not None and web_state is not None:
+                if web_lock is not None and web_cache is not None:
                     with web_lock:
-                        local_state = {
-                            k: (set(v) if isinstance(v, set) else (dict(v) if isinstance(v, dict) else v))
-                            for k, v in web_state.items()
-                        }
-                        prev_timeouts = dict(local_state.get("timeouts") or {})
-                        if web_cache is not None:
-                            local_cache = dict(web_cache)
-                elif web_state is not None:
-                    local_state = web_state
-                    local_cache = web_cache if web_cache is not None else {}
+                        local_cache = dict(web_cache)
+                elif web_cache is not None:
+                    local_cache = web_cache
                 try:
                     cursor = (existing.get("discovery") or {}).get("search_cursor", 0)
                     gap_source = (
@@ -3950,7 +3949,8 @@ def _fetch_free_signals(
                         planned_queries=plan, max_queries=len(plan) or 3,
                         max_github_requests=6,
                         deadline=run_deadline,
-                        state=local_state,
+                        state=web_state,
+                        state_lock=web_lock,
                         cache=local_cache,
                     )
                     for url, page in web_res.pop("company_pages", []):
@@ -3963,29 +3963,21 @@ def _fetch_free_signals(
                         queries_run = web_res.get("queries_run") or []
                         info["search_cursor"] = cursor + len(set(queries_run))
                         info["web_search_empty"] = not bool(queries_run)
+                    else:
+                        info["web_search_empty"] = True
                     site_info["web_discovery"] = web_res
                 except Exception as exc:
+                    if info.get("rediscover"):
+                        info["web_search_empty"] = True
                     errors.append(f"web:{type(exc).__name__}")
                 finally:
-                    if web_lock is not None and web_state is not None:
+                    if web_lock is not None and web_cache is not None and local_cache:
                         with web_lock:
-                            blocked_prov = web_state.setdefault("blocked_providers", set())
-                            blocked_prov.update(local_state.get("blocked_providers") or ())
-                            local_timeouts = local_state.get("timeouts")
-                            if isinstance(local_timeouts, dict):
-                                web_timeouts = web_state.setdefault("timeouts", {})
-                                for prov, curr in local_timeouts.items():
-                                    prev = prev_timeouts.get(prov, 0)
-                                    if curr == 0 and prev > 0:
-                                        if prov not in blocked_prov:
-                                            web_timeouts[prov] = 0
-                                    elif curr > prev:
-                                        total = web_timeouts.get(prov, 0) + (curr - prev)
-                                        web_timeouts[prov] = total
-                                        if total >= 2:
-                                            blocked_prov.add(prov)
-                            if web_cache is not None and local_cache:
-                                web_cache.update(local_cache)
+                            web_cache.update(local_cache)
+            elif info.get("rediscover"):
+                info["web_search_empty"] = True
+        elif info.get("rediscover"):
+            info["web_search_empty"] = True
     finally:
         session.close()
         if crawl_session is not None:
@@ -4884,7 +4876,10 @@ def _enrich_finalize(ctx, apollo, hunter, snov):
             "reported_bands": reported_bands, **bounds,
             **({"conflict_checked_at": now_iso} if headcount_source == "conflict" else {}),
             "free_headcount_statuses": {
-                **(prior_discovery.get("free_headcount_statuses") or {}),
+                **{
+                    k: v for k, v in (prior_discovery.get("free_headcount_statuses") or {}).items()
+                    if v in {"ok", "not_found", "ambiguous"}
+                },
                 **(free_hc_info.get("source_statuses") or {}),
             },
             "web_discovery_statuses": (
@@ -4900,6 +4895,7 @@ def _enrich_finalize(ctx, apollo, hunter, snov):
             **({"rediscover_attempted_at": prior_discovery["rediscover_attempted_at"]} if prior_discovery.get("rediscover_attempted_at") else {}),
             "getprospect_checks": prior_discovery.get("getprospect_checks", []),
             "getprospect_misses": prior_discovery.get("getprospect_misses", {}),
+            "getprospect_skipped": prior_discovery.get("getprospect_skipped", {}),
             "departments": sorted(info["departments"]),
             "manager_names": list(manager_names),
             "paid_attempted_at": now_iso if paid_attempted else prior_paid_at,
@@ -5191,8 +5187,10 @@ def _run_enrichment_core(
         row = existing_map.get(domain, {})
         count = _parse_int_count(row.get("employee_count"))
         prior_discovery = row.get("discovery") if isinstance(row.get("discovery"), dict) else {}
+        prior_fh = prior_discovery.get("free_headcount_statuses") or {}
+        fh_resolved = any(v in {"ok", "not_found", "ambiguous"} for v in prior_fh.values())
         if (not row.get("manual_override") and row.get("headcount_source") == "apollo" and count
-                and ((count <= 2 and not skip_free_headcount and not prior_discovery.get("free_headcount_statuses"))
+                and ((count <= 2 and not skip_free_headcount and not fh_resolved)
                      or (count < 30 and len(info["job_titles"]) > count))):
             invalidated.add(domain)
             existing_map[domain] = {**row, "employee_count": None, "headcount_source": None,
@@ -5290,8 +5288,15 @@ def _run_enrichment_core(
                 jd.setdefault("candidates", []).extend(founders.values())
         _prepare_domain(info, existing_map.get(dom))
 
-    apollo_enabled = bool(apollo and not getattr(apollo, "disabled", False))
-    paid_enabled = any(p and not getattr(p, "disabled", False) for p in (apollo, hunter, snov))
+    apollo_enabled = bool(
+        apollo and not getattr(apollo, "disabled", False)
+        and (getattr(apollo, "tracker", None) is None or apollo.tracker.can_spend("apollo"))
+    )
+    paid_enabled = any(
+        p and not getattr(p, "disabled", False)
+        and (getattr(p, "tracker", None) is None or p.tracker.can_spend(p.name, 2 if p.name == "snov" else 1))
+        for p in (apollo, hunter, snov)
+    )
     # Step 2: Parallel free checks (MX + site crawl + Wikidata) for new/stale/missing domains.
     todo = [
         (dom, info)
@@ -5336,6 +5341,8 @@ def _run_enrichment_core(
     deferred_domains = 0
     sec_tickers_cache = {}
     sec_cache_lock = threading.Lock()
+    free_hc_state = {}
+    free_hc_lock = threading.Lock()
     web_state = {"blocked_providers": set(), "search_budget": SearchBudget(usage)}
     web_cache = {}
     web_lock = threading.Lock()
@@ -5350,6 +5357,8 @@ def _run_enrichment_core(
             skip_web_discovery=skip_web_discovery,
             sec_tickers_cache=sec_tickers_cache,
             sec_cache_lock=sec_cache_lock,
+            free_hc_state=free_hc_state,
+            free_hc_lock=free_hc_lock,
             web_state=web_state,
             web_cache=web_cache,
             web_lock=web_lock,
@@ -5381,6 +5390,7 @@ def _run_enrichment_core(
     job_changes = job_errors = 0
     wikidata_hits = 0
     spa_detected = 0
+    web_people_hits = 0
     # Step 2.5: Prioritize active_llm budget across (a) llm_site for unresolved headcount,
     # (b) ambiguous job_lead/Job contact JDs with published non-recruiter work emails on known-size
     # domains (deduped by email, max 2/domain), (c) llm_site for remaining missing-contact domains,
@@ -5612,6 +5622,9 @@ def _run_enrichment_core(
             wikidata_hits += 1
         if site_info.get("spa_likely"):
             spa_detected += 1
+        web_disc = site_info.get("web_discovery") or {}
+        if web_disc.get("people") or web_disc.get("emails"):
+            web_people_hits += 1
         ctx = _enrich_prepare(
             dom,
             info,
@@ -5824,14 +5837,20 @@ def _run_enrichment_core(
     headcount_miss_reasons = Counter()
     free_hc_status_counts = Counter()
     web_disc_status_counts = Counter()
+    free_hc_hits_by_source = Counter()
+    web_disc_hits_by_source = Counter()
     for r in results:
         disc = r.get("discovery") or {}
         f_st = disc.get("free_headcount_statuses") or {}
         w_st = disc.get("web_discovery_statuses") or {}
         for k, v in f_st.items():
             free_hc_status_counts[f"{k}:{v}"] += 1
+            if v == "ok":
+                free_hc_hits_by_source[k] += 1
         for k, v in w_st.items():
             web_disc_status_counts[f"{k}:{v}"] += 1
+            if v == "ok":
+                web_disc_hits_by_source[k] += 1
         if r.get("headcount_source"):
             continue
         all_b = [*(disc.get("site_bands") or ()), *(disc.get("listing_bands") or ()), *(disc.get("reported_bands") or ())]
@@ -5890,10 +5909,20 @@ def _run_enrichment_core(
             1 for r in results
             if any(v == "ok" for v in ((r.get("discovery") or {}).get("free_headcount_statuses") or {}).values())
         ),
+        "free_headcount_external_hits": sum(
+            1 for r in results
+            if any(
+                k != "open_role_floor" and v == "ok"
+                for k, v in ((r.get("discovery") or {}).get("free_headcount_statuses") or {}).items()
+            )
+        ),
+        "free_headcount_hits_by_source": dict(free_hc_hits_by_source),
         "web_discovery_hits": sum(
             1 for r in results
             if any(v == "ok" for v in ((r.get("discovery") or {}).get("web_discovery_statuses") or {}).values())
         ),
+        "web_discovery_people_hits": web_people_hits,
+        "web_discovery_hits_by_source": dict(web_disc_hits_by_source),
         "reused_jds": len(cached_jds),
         "llm_extract_calls": (
             getattr(getattr(active_llm, "budget", None), "calls_made", 0)
@@ -6067,7 +6096,6 @@ def run_pipeline(args, db=None):
             and (comp := existing.get(dom))
             and not comp.get("manual_override")
             and comp.get("headcount_source") != "conflict"
-            and comp.get("mx_valid") is True
             and company_size(comp)[1] != "unknown"
         ]
         raw_descs = load_raw_descriptions(db, eligible_jobs)

@@ -1520,7 +1520,16 @@ class GroqExtractor:
                     status = getattr(exc, "status_code", None)
                     if status in (401, 403):
                         with self._lock:
-                            if client in self.clients:
+                            self.cooldown[pair] = float("inf")
+                            applicable = [
+                                m for m in self.models
+                                if m.startswith(("gemini-", "gemma-")) == isinstance(client, _GoogleClient)
+                            ]
+                            if (
+                                client in self.clients
+                                and applicable
+                                and all(self.cooldown.get((id(client), m), 0) == float("inf") for m in applicable)
+                            ):
                                 self.clients.remove(client)
                         saw_error = True
                         last_reason = "auth_failed"

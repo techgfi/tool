@@ -20,9 +20,9 @@ from level4.pipeline import (
     insert_new_jobs,
     open_pending_job,
     resolve_published_date,
+    select_pending_jobs,
 )
 from scraper_utils import (
-    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
@@ -31,11 +31,13 @@ from scraper_utils import (
     extract_jsonld_jobposting,
     fetch_all_rows,
     inspect_page_issue,
+    inspect_page_issue_async,
     normalize_job_type,
     parse_experience_range,
     parse_posted_date,
     retry_call,
     safe_url,
+    sanitize_log_url,
 )
 
 load_dotenv()
@@ -81,11 +83,11 @@ def scrape_keka_jobs(page, url: str, scrape_uuid: str) -> tuple[list[dict], str]
         try:
             page.wait_for_selector(JOB_CARD_SELECTOR, timeout=15000)
         except Exception:
-            reason, _ = inspect_page_issue(page, board=True)
-            if reason in ACCESS_ISSUE_REASONS:
-                print(f"::warning::Keka board blocked ({reason}): {url}")
-                return [], "failed"
-            return [], "empty"
+            reason, title = inspect_page_issue(page, board=True)
+            if reason == "empty":
+                return [], "empty"
+            print(f"::warning::Keka board failed ({reason}, title={title!r}): {url}")
+            return [], "failed"
     except Exception as exc:
         print(f"Error reaching {url}: {exc}")
         return [], "failed"
@@ -183,24 +185,25 @@ def run_stage_1_discovery(supabase) -> int:
 
 def fetch_pending_jobs(supabase) -> list[dict]:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=PENDING_DAYS)).isoformat()
-    res = retry_call(
+    return select_pending_jobs(
         lambda: supabase.table(JOBS_TABLE)
-        .select("id, job_url, location, department, published_date, created_at, scrapes!inner(ats_website!inner(ats_name))")
+        .select(
+            "id, job_url, location, department, published_date, created_at, updated_at, "
+            "scrapes!inner(ats_website!inner(ats_name))"
+        )
         .eq("is_active", True)
         .is_("original_description", "null")
         .gte("created_at", cutoff)
-        .ilike("scrapes.ats_website.ats_name", "%keka%")
-        .order("id", desc=True)
-        .limit(MAX_PENDING_JOBS)
-        .execute()
+        .ilike("scrapes.ats_website.ats_name", "%keka%"),
+        MAX_PENDING_JOBS,
     )
-    return res.data or []
 
 
 async def scrape_job_async(batch: EnrichmentBatch, context, row: dict, semaphore: asyncio.Semaphore):
     job_url = row.get("job_url")
     job_id = row.get("id")
     if not job_url or not str(job_url).startswith("http"):
+        await batch.skip(row, "invalid_url")
         return
 
     async with semaphore:
@@ -218,6 +221,10 @@ async def scrape_job_async(batch: EnrichmentBatch, context, row: dict, semaphore
                     )
                     await page.wait_for_timeout(800)
                 except Exception:
+                    reason, title = await inspect_page_issue_async(page, board=False)
+                    if reason == "timeout":
+                        reason = "selector_timeout"
+                    await batch.skip(row, reason, detail=f"final={sanitize_log_url(page.url)}, title={title!r}")
                     return
 
             async def safe_text(selector: str) -> str:
@@ -242,6 +249,10 @@ async def scrape_job_async(batch: EnrichmentBatch, context, row: dict, semaphore
                         break
 
             if not description:
+                reason, title = await inspect_page_issue_async(page, board=False)
+                if reason == "timeout":
+                    reason = "empty_or_short_description"
+                await batch.skip(row, reason, detail=f"final={sanitize_log_url(page.url)}, title={title!r}")
                 return
 
             extracted_date = None

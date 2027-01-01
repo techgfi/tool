@@ -1,12 +1,26 @@
 """Shared discovery and enrichment checks for regular job boards."""
 
 import asyncio
+from collections import Counter
 from datetime import date, datetime, timezone
 import re
 
-from scraper_utils import PageGone, VALID_SCRAPE_STATUSES, dedupe_by_url, navigate_pending, retry_call
+from scraper_utils import (
+    ACCESS_ISSUE_REASONS,
+    PageGone,
+    VALID_POLL_FREQUENCIES,
+    VALID_SCRAPE_STATUSES,
+    dedupe_by_url,
+    filter_boards_to_poll,
+    navigate_pending,
+    retry_call,
+    sanitize_log_url,
+)
 
-VALID_POLL_FREQUENCIES = {"daily", "weekly", "paused"}
+MAX_SKIPPED_ONLY = 3
+RETRY_BACKOFF_HOURS = 18
+_ATTEMPTED_GRACE_SECONDS = 60
+_MAX_FAILURE_SAMPLES = 20
 
 
 def normalize_scrape_rows(scrapes):
@@ -48,28 +62,68 @@ def _iso_date(value, *, allow_timestamp=False, max_date=None):
     return parsed.isoformat() if max_date is None or parsed <= max_date else None
 
 
-def filter_boards_to_poll(rows, now=None):
-    """Respect ats_website.poll_frequency: daily (default), weekly (Mondays UTC), or paused."""
-    now = now or datetime.now(timezone.utc)
-    weekly_window = now.weekday() == 0
+def _parse_ts(value) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _is_previously_attempted(job: dict) -> bool:
+    created = _parse_ts(job.get("created_at"))
+    updated = _parse_ts(job.get("updated_at"))
+    if created is None or updated is None:
+        return False
+    return (updated - created).total_seconds() > _ATTEMPTED_GRACE_SECONDS
+
+
+def filter_backoff_jobs(rows: list[dict], *, now=None, backoff_hours: int = RETRY_BACKOFF_HOURS) -> list[dict]:
+    """Skip pending rows that already failed recently (using existing created_at/updated_at)."""
+    if not rows:
+        return []
+    ref = now or datetime.now(timezone.utc)
+    cutoff_seconds = backoff_hours * 3600
     selected = []
-    paused = 0
-    off_schedule = 0
+    backed_off = 0
     for row in rows:
-        raw_freq = row.get("poll_frequency")
-        freq = str(raw_freq).strip().lower() if raw_freq not in (None, "") else "daily"
-        if freq not in VALID_POLL_FREQUENCIES:
-            print(f"::warning::Unknown poll_frequency {freq!r} for board {row.get('id')}; treating as daily.")
-            freq = "daily"
-        if freq == "paused":
-            paused += 1
-        elif freq == "weekly" and not weekly_window:
-            off_schedule += 1
-        else:
-            selected.append(row)
-    if paused or off_schedule:
-        print(f"Skipping {paused} paused and {off_schedule} off-schedule weekly boards (poll_frequency).")
+        if _is_previously_attempted(row):
+            updated = _parse_ts(row.get("updated_at"))
+            if updated is not None and (ref - updated).total_seconds() < cutoff_seconds:
+                backed_off += 1
+                continue
+        selected.append(row)
+    if backed_off:
+        print(f"Skipping {backed_off} recently-attempted pending jobs (retry backoff={backoff_hours}h).")
     return selected
+
+
+def select_pending_jobs(query_factory, limit: int, *, now=None, backoff_hours: int = RETRY_BACKOFF_HOURS) -> list[dict]:
+    """Fetch pending jobs without letting stuck rows starve newer or older untouched rows."""
+    newest = retry_call(lambda: query_factory().order("id", desc=True).limit(limit).execute()).data or []
+    if len(newest) < limit:
+        return filter_backoff_jobs(newest, now=now, backoff_hours=backoff_hours)
+
+    oldest_attempt = retry_call(
+        lambda: query_factory().order("updated_at", desc=False).order("id", desc=True).limit(limit).execute()
+    ).data or []
+    merged = {}
+    for row in newest + oldest_attempt:
+        rid = row.get("id")
+        if rid is not None and rid not in merged:
+            merged[rid] = row
+    eligible = filter_backoff_jobs(list(merged.values()), now=now, backoff_hours=backoff_hours)
+    eligible.sort(
+        key=lambda r: (
+            1 if _is_previously_attempted(r) else 0,
+            (_parse_ts(r.get("updated_at")).timestamp() if _is_previously_attempted(r) and _parse_ts(r.get("updated_at")) else 0.0),
+            -(r.get("id") or 0),
+        )
+    )
+    return eligible[:limit]
 
 
 def resolve_published_date(extracted, existing, created_at, *, now=None):
@@ -163,6 +217,58 @@ class EnrichmentBatch:
         self.updated = 0
         self.closed = 0
         self.write_failures = 0
+        self.skips = Counter()
+        self.errors = Counter()
+        self._skip_samples = []
+        self._error_samples = []
+
+    def _record_sample(self, bucket: list, job: dict, label: str):
+        if len(bucket) < _MAX_FAILURE_SAMPLES:
+            url = sanitize_log_url(job.get("job_url"))
+            suffix = f"({url})" if url else ""
+            bucket.append(f"{job.get('id')}:{label}{suffix}")
+
+    async def touch_attempt(self, job: dict):
+        """Stamp updated_at on a still-pending row so repeated failures back off and rotate."""
+        job_id = job.get("id")
+        job_url = job.get("job_url")
+        if job_id is None or not job_url:
+            return
+        values = {"updated_at": datetime.now(timezone.utc).isoformat()}
+        try:
+            await asyncio.to_thread(
+                retry_call,
+                lambda: (
+                    self.supabase.table("jobs")
+                    .update(values)
+                    .eq("id", job_id)
+                    .eq("job_url", job_url)
+                    .eq("is_active", True)
+                    .is_("original_description", "null")
+                    .execute()
+                ),
+            )
+        except Exception as exc:
+            print(f"::warning::Job {job_id} retry-backoff stamp failed ({type(exc).__name__})")
+
+    async def skip(self, job: dict, reason: str, *, detail: str = ""):
+        self.skips[reason] += 1
+        self._record_sample(self._skip_samples, job, reason)
+        url = sanitize_log_url(job.get("job_url"))
+        extra = f", {detail}" if detail else ""
+        print(f"::warning::Job {job.get('id')} skipped ({reason}, url={url}{extra})")
+        await self.touch_attempt(job)
+
+    def _failure_summary(self) -> str:
+        parts = []
+        if self.skips:
+            parts.append("skips: " + ", ".join(f"{k}={v}" for k, v in sorted(self.skips.items())))
+        if self.errors:
+            parts.append("errors: " + ", ".join(f"{k}={v}" for k, v in sorted(self.errors.items())))
+        samples = self._skip_samples + self._error_samples
+        if samples:
+            parts.append("jobs: " + ", ".join(samples[:_MAX_FAILURE_SAMPLES]))
+        return "; ".join(parts)
 
     async def save(self, job_id, payload):
         values = {k: v for k, v in payload.items() if v is not None and v != ""}
@@ -223,19 +329,39 @@ class EnrichmentBatch:
             if isinstance(result, PageGone):
                 await self.retire(job)
             elif isinstance(result, Exception):
+                err_name = type(result).__name__
+                self.errors[err_name] += 1
+                self._record_sample(self._error_samples, job, err_name)
                 detail = _format_worker_error(result)
                 suffix = f": {detail}" if detail else ""
                 print(
-                    f"::warning::Job {job['id']} extraction failed ({type(result).__name__}{suffix})"
+                    f"::warning::Job {job['id']} extraction failed ({err_name}{suffix})"
                 )
+                await self.touch_attempt(job)
 
-    def finish(self):
+    def finish(self, *, max_skipped_only: int = MAX_SKIPPED_ONLY):
+        skipped = sum(self.skips.values())
+        error_count = sum(self.errors.values())
         print(
-            f"Stage 2 done (updated={self.updated}/{self.total}, closed={self.closed}, write_failed={self.write_failures})."
+            f"Stage 2 done (updated={self.updated}/{self.total}, closed={self.closed}, "
+            f"skipped={skipped}, errors={error_count}, write_failed={self.write_failures})."
         )
+        summary = self._failure_summary()
+        if summary:
+            print(f"Stage 2 failure summary: {summary}")
         if self.write_failures:
             raise RuntimeError(f"{self.write_failures} job updates failed")
+        blocked = sum(v for k, v in self.skips.items() if k in ACCESS_ISSUE_REASONS)
+        if (
+            skipped
+            and not self.errors
+            and (skipped <= max_skipped_only or skipped == blocked)
+            and skipped + self.closed == self.total
+        ):
+            print(f"::warning::Stage 2 skipped {skipped} unreadable jobs. Keeping them active for retry.")
+            return
         if self.total > self.closed and not self.updated:
+            detail = f" ({summary})" if summary else ""
             raise RuntimeError(
-                f"No descriptions saved for {self.total - self.closed} pending jobs"
+                f"No descriptions saved for {self.total - self.closed} pending jobs{detail}"
             )

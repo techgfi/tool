@@ -3798,7 +3798,7 @@ class TestReliabilityFixes(unittest.TestCase):
         }
         ctx = {
             "domain": "acme.io", "info": {"company_name": "Acme", "company_website": "https://acme.io", "source_table": "jobs", "jobs_30d": 1, "departments": {"Sales"}},
-            "old": old, "prior_discovery": {}, "errors": ["crawl:Timeout"],
+            "old": old, "prior_discovery": {"getprospect_skipped": {"alice martin": {"email": "alice@acme.io", "reason": "blocked", "at": "2027-01-01T00:00:00+00:00"}}}, "errors": ["crawl:Timeout"],
             "mx_valid": None, "mail_provider": None,
             "site_info": {"emails": [], "people": [], "departments": ["Sales"]},
             "free_hc_info": {}, "web_info": {}, "company_li_source": None, "merged_email_sources": {},
@@ -3819,6 +3819,10 @@ class TestReliabilityFixes(unittest.TestCase):
             row = ce._enrich_finalize(ctx, None, None, None)
         self.assertEqual(row["primary_email"], "sam@acme.io")
         self.assertEqual(row["primary_email_verified"], "verified")
+        self.assertEqual(
+            row["discovery"]["getprospect_skipped"],
+            {"alice martin": {"email": "alice@acme.io", "reason": "blocked", "at": "2027-01-01T00:00:00+00:00"}},
+        )
 
     def test_smoke_test_reports_configured_search_keys_and_daemon_pool_timeout(self):
         with patch.dict(os.environ, {"EXA_API_KEY": "x", "BRIGHT_DATA_API_KEY": "b", "FIRECRAWL_API_KEY": "f"}, clear=True):
@@ -3835,6 +3839,136 @@ class TestReliabilityFixes(unittest.TestCase):
         res, stopped = ce._run_free_checks_parallel([("slow.io", {})], _slow, 1, ce.time.monotonic() + 0.05)
         self.assertTrue(stopped)
         self.assertEqual(res, {})
+
+    def test_audit_state_breakers_hits_and_getprospect_subdomain_raw_descs(self):
+        import argparse
+        import threading
+        import free_headcount as fh
+
+        # 1. Cross-domain free_headcount circuit-breaker skips blocked nordic_registry on domain 2.
+        f_state, f_lock = {}, threading.Lock()
+        f_calls = []
+
+        def fake_fetch(url, **_kw):
+            f_calls.append(url)
+            return 403, "blocked", {}, url
+
+        r1 = fh.lookup_free_headcount(
+            "alpha.se", "Alpha AB", countries=["SE"], sources=("nordic_registry",),
+            fetch_fn=fake_fetch, is_safe_url=lambda _u: True, state=f_state, state_lock=f_lock,
+        )
+        self.assertEqual(r1["source_statuses"]["nordic_registry"], "blocked")
+        after_first = len(f_calls)
+        r2 = fh.lookup_free_headcount(
+            "beta.se", "Beta AB", countries=["SE"], sources=("nordic_registry",),
+            fetch_fn=fake_fetch, is_safe_url=lambda _u: True, state=f_state, state_lock=f_lock,
+        )
+        self.assertEqual(r2["source_statuses"]["nordic_registry"], "skipped")
+        self.assertEqual(len(f_calls), after_first)
+
+        # 2. Transient blocked status in free_headcount_statuses does NOT disable Apollo<=2 recheck.
+        now = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+        jobs = [{
+            "source_table": "jobs", "job_id": 1, "id": 1, "company_name": "Tiny Co",
+            "company_website": "https://tiny.se", "title": "Engineer", "department": "Engineering",
+            "published_at": "2026-12-28", "is_synced": True,
+        }]
+        blocked_apollo = {
+            "domain": "tiny.se", "employee_count": 1, "headcount_source": "apollo",
+            "manual_override": False, "enriched_at": now.isoformat(),
+            "discovery": {
+                "version": 3, "paid_attempted_at": now.isoformat(),
+                "free_headcount_statuses": {"nordic_registry": "blocked"},
+            },
+        }
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])), \
+             patch.object(ce, "lookup_free_headcount", return_value={
+                 "claims": [], "headcount_claims": [], "size_bands": [],
+                 "source_statuses": {"open_role_floor": "ok", "wikipedia": "not_found"},
+             }) as fhc_mock, \
+             patch.object(ce, "discover_web_contacts", return_value={
+                 "queries_run": [], "people": [], "emails": [], "excluded_people": [],
+                 "source_urls": [], "statuses": {"exa": "ok"},
+             }):
+            res, _, summary = ce._run_enrichment_core(
+                jobs, {}, {"tiny.se": blocked_apollo},
+                dry_run=True, skip_site_crawl=True, skip_wikidata=True, skip_llm=True,
+                max_workers=1, now=now,
+            )
+        self.assertTrue(fhc_mock.called)
+        self.assertNotIn("nordic_registry", res[0]["discovery"]["free_headcount_statuses"])
+        self.assertEqual(summary["free_headcount_hits"], 1)
+        self.assertEqual(summary["free_headcount_external_hits"], 0)
+        self.assertEqual(summary["free_headcount_hits_by_source"], {"open_role_floor": 1})
+        self.assertEqual(summary["web_discovery_hits"], 1)
+        self.assertEqual(summary["web_discovery_people_hits"], 0)
+        self.assertEqual(summary["web_discovery_hits_by_source"], {"exa": 1})
+
+        # 3. rediscovered_at is NOT stamped when search_plan() == [].
+        redisc_row = {
+            "domain": "tiny.se", "employee_count": 200, "headcount_source": "wikipedia",
+            "mx_valid": True, "source_provider": None, "enriched_at": now.isoformat(),
+            "discovery": {"version": 3, "rediscovered_at": "2026-01-01T00:00:00+00:00"},
+        }
+        with patch.object(ce, "check_mx_details", return_value=(True, None, [])), \
+             patch.object(ce, "search_plan", return_value=[]), \
+             patch.object(ce, "discover_web_contacts", return_value={
+                 "queries_run": ["should_not_count"], "people": [], "emails": [],
+                 "excluded_people": [], "source_urls": [], "statuses": {"exa": "ok"},
+             }):
+            r_rows, _, _ = ce._run_enrichment_core(
+                jobs, {}, {"tiny.se": redisc_row},
+                dry_run=True, skip_site_crawl=True, skip_wikidata=True,
+                skip_free_headcount=True, skip_llm=True, rediscover=True, max_workers=1, now=now,
+            )
+        self.assertEqual(r_rows[0]["discovery"]["rediscovered_at"], "2026-01-01T00:00:00+00:00")
+
+        # 4. Budget-exhausted tracker skips redundant daily re-discovery without forging paid_attempted_at.
+        exhausted_tracker = ce.CreditTracker(dry_run=True, limits={"apollo": 10, "hunter": 10, "snov": 10})
+        exhausted_tracker.used = {"apollo": 10, "hunter": 10, "snov": 10}
+        apollo_ex = MagicMock(disabled=False, tracker=exhausted_tracker)
+        apollo_ex.name = "apollo"
+        fresh_free = {
+            "domain": "tiny.se", "employee_count": 200, "headcount_source": "wikipedia",
+            "mx_valid": True, "source_provider": None, "enriched_at": now.isoformat(),
+            "discovery": {"version": 3, "site_search_version": 1, "departments": ["Engineering"], "manager_names": []},
+        }
+        ex_rows, _, ex_summary = ce._run_enrichment_core(
+            jobs, {}, {"tiny.se": fresh_free},
+            dry_run=True, skip_site_crawl=True, skip_wikidata=True,
+            skip_free_headcount=True, skip_web_discovery=True, skip_llm=True,
+            apollo=apollo_ex, tracker=exhausted_tracker, now=now,
+        )
+        self.assertEqual(ex_rows, [])
+        self.assertEqual(ex_summary["companies_processed"], 0)
+
+        # 5. run_pipeline GetProspect path loads raw_descs even when company.mx_valid is None/False.
+        args = argparse.Namespace(
+            days=0, refresh_days=90, limit=0, llm_only=False, rediscover=False,
+            getprospect_backfill=True, max_workers=1, dry_run=False, skip_site_crawl=False,
+            skip_wikidata=False, skip_free_headcount=False, skip_web_discovery=False,
+            skip_llm=True, llm_max_calls=0, only_missing_headcount=False, only_missing_contacts=False,
+            csv_out="", job_csv_out="", email_csv_out="", priority_csv_out="",
+            priority_gaps_csv_out="", summary_out="", skip_paid=False, smoke_test=False,
+            apollo_max_org_enrich=None,
+        )
+        mock_db = MagicMock()
+        mock_db.table.return_value.select.return_value.range.return_value.execute.return_value = MagicMock(data=[])
+        mock_db.rpc.return_value.execute.return_value = MagicMock(data=0)
+        gp_mock = MagicMock()
+        sub_jobs = [{
+            "source_table": "jobs", "job_id": 7, "id": 7, "company_name": "Sub Co",
+            "company_website": "https://sub.io", "title": "Engineer",
+        }]
+        sub_existing = {"sub.io": {"domain": "sub.io", "employee_count": 100, "mx_valid": None}}
+        with patch.dict(os.environ, {"GETPROSPECT_API_KEY": "gp"}, clear=False), \
+             patch.object(ce, "GetProspect", return_value=gp_mock), \
+             patch.object(ce, "load_live_jobs", return_value=sub_jobs), \
+             patch.object(ce, "load_existing_company_contacts", return_value=sub_existing), \
+             patch.object(ce, "load_raw_descriptions", return_value={}) as load_descs, \
+             patch.object(ce, "_run_enrichment_core", return_value=([], [], {})):
+            ce.run_pipeline(args, db=mock_db)
+        self.assertEqual(load_descs.call_args.args[1], sub_jobs)
 
 
 if __name__ == "__main__":

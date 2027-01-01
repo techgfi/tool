@@ -227,7 +227,11 @@ _HR_RE = re.compile(
     re.I,
 )
 _DEPT_HEAD_RE = re.compile(
-    r"\b(?:head|svp|evp|vice\s+president|v[.]?p|director|manager|team lead|chief\s+(?!executive\b)\w+\s+officer|cto|coo|cfo|cmo|cio|cpo|cso|ciso|cro|clo)\b",
+    r"\b(?:head|svp|evp|vice\s+president|v[.]?p|director|manager|team\s+lead(?:er)?|"
+    r"(?:marknads|försäljnings|ekonomi|produkt|drifts|it-|avdelnings|enhets|grupp|sektions|"
+    r"affärsområdes|områdes|projekt|bygg|konstruktions|el|miljö|hållbarhets|produktions|"
+    r"kvalitets|inköps|teknik)chef|"
+    r"chief\s+(?!executive\b)\w+\s+officer|cto|coo|cfo|cmo|cio|cpo|cso|ciso|cro|clo)\b",
     re.I,
 )
 _EXCLUDED_ROLE_RE = re.compile(
@@ -391,19 +395,31 @@ def _clean_linkedin(url):
     return f"https://www.linkedin.com/{parts[0]}/{slug}"
 
 
-def _looks_like_person_name(raw_name, brand_tokens=()):
+def _looks_like_person_name(raw_name, brand_tokens=(), *, allow_single_token=False):
     name = re.sub(r"\s+", " ", str(raw_name or "")).strip(" .,;:|—–-")
-    if not (4 <= len(name) <= 50):
+    min_len = 2 if allow_single_token else 4
+    if not (min_len <= len(name) <= 50):
         return False
     low_name = name.casefold()
     if low_name in _NON_NAME_PHRASES:
         return False
     tokens = name.split(" ")
+    brand_set = {b.lower() for b in brand_tokens if len(b) >= 4}
+    if allow_single_token and len(tokens) == 1:
+        tok = tokens[0]
+        low = tok.lower().rstrip(".")
+        return (
+            2 <= len(low) <= 28
+            and role_category(name) == "other"
+            and low not in _NON_NAME_WORDS
+            and low not in _GENERIC_LOCALS
+            and low not in brand_set
+            and bool(_PERSON_TOKEN_RE.match(tok))
+        )
     if not (2 <= len(tokens) <= 4):
         return False
     if role_category(name) != "other":
         return False
-    brand_set = {b.lower() for b in brand_tokens if len(b) >= 4}
     full_tokens = 0
     for idx, tok in enumerate(tokens):
         low = tok.lower().rstrip(".")

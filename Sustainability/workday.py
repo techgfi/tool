@@ -24,6 +24,8 @@ from scraper_utils import (
     clean_text,
     create_supabase_from_env,
     fetch_all_rows,
+    fetch_sustain_companies,
+    filter_boards_to_poll,
     html_to_text,
     inspect_page_issue,
     is_sustainability_title,
@@ -31,7 +33,9 @@ from scraper_utils import (
     normalize_job_type,
     parse_posted_date,
     record_sustain_scrapes,
+    retry_after_delay,
     safe_url,
+    sanitize_log_url,
     SustainabilityBatch,
     upsert_jobs_batched,
 )
@@ -41,10 +45,11 @@ load_dotenv()
 SEARCH_KEYWORD = "india"
 CONCURRENCY = 5
 BATCH_SIZE = 20
-MAX_PAGES = 40
+MAX_PAGES = 60
 CXS_LIMIT = 20
 CXS_TIMEOUT = 20
-CXS_RETRIES = 3
+CXS_RETRIES = 4
+CXS_PAGE_DELAY = 0.25
 _LOCALE_PREFIX_RE = re.compile(r"^/[a-z]{2}(?:-[A-Za-z]{2})?(?=/|$)")
 _THREAD_LOCAL = threading.local()
 
@@ -89,7 +94,10 @@ def _cxs_session() -> requests.Session:
 
 def _cxs_request(method: str, url: str, payload: dict | None = None) -> dict | None:
     session = _cxs_session()
+    _THREAD_LOCAL.last_status = None
+    last_reason = None
     for attempt in range(CXS_RETRIES):
+        resp = None
         try:
             if method == "POST":
                 resp = session.post(url, json=payload, timeout=CXS_TIMEOUT)
@@ -98,12 +106,18 @@ def _cxs_request(method: str, url: str, payload: dict | None = None) -> dict | N
             if resp.status_code == 200:
                 data = resp.json()
                 return data if isinstance(data, dict) else None
+            _THREAD_LOCAL.last_status = resp.status_code
+            last_reason = f"HTTP {resp.status_code}"
             if resp.status_code not in (429, 500, 502, 503, 504):
-                return None
-        except Exception:
-            pass
+                break
+        except Exception as exc:
+            last_reason = type(exc).__name__
         if attempt < CXS_RETRIES - 1:
-            time.sleep(2**attempt)
+            base = 2.0 if _THREAD_LOCAL.last_status == 429 else 1.0
+            cap = 30.0 if _THREAD_LOCAL.last_status == 429 else 15.0
+            time.sleep(retry_after_delay(resp, attempt, base=base, cap=cap))
+    if last_reason:
+        print(f"::warning::[Workday CXS] Request failed for {sanitize_log_url(url)} ({last_reason})")
     return None
 
 
@@ -113,7 +127,7 @@ def _discover_via_cxs(
     existing_urls: set[str],
     existing_keys: set[tuple[str, str]],
 ) -> tuple[str, list[dict]]:
-    """Return (status, jobs) where status is 'ok', 'empty', or 'unavailable'."""
+    """Return (status, jobs) where status is 'ok', 'empty', 'partial', 'rate_limited', or 'unavailable'."""
     parsed = _parse_workday_url(target["url"])
     if not parsed:
         return "unavailable", []
@@ -124,9 +138,14 @@ def _discover_via_cxs(
     total_seen = 0
     truncated = False
     for page_idx in range(MAX_PAGES):
+        if page_idx > 0:
+            time.sleep(CXS_PAGE_DELAY)
+        _THREAD_LOCAL.last_status = None
         data = _cxs_request("POST", list_url, {"limit": CXS_LIMIT, "offset": offset, "searchText": SEARCH_KEYWORD})
         if data is None or not isinstance(data.get("jobPostings"), list):
             if offset == 0:
+                if getattr(_THREAD_LOCAL, "last_status", None) == 429:
+                    return "rate_limited", []
                 return "unavailable", []
             truncated = True
             print(f"::warning::[Workday CXS] Truncated for {target['company']} at offset {offset}")
@@ -373,20 +392,20 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int, in
 
 def run():
     supabase = create_supabase_from_env()
-    rows = fetch_all_rows(
-        lambda: supabase.table("companies_sustain")
-        .select("id, company_name, jobs_page_url, ats_detected")
-        .order("id")
+    rows = fetch_sustain_companies(supabase, fetch_fn=fetch_all_rows)
+    targets = filter_boards_to_poll(
+        [
+            {
+                "id": r["id"],
+                "company": (r.get("company_name") or "Unknown").strip(),
+                "url": (r.get("jobs_page_url") or "").strip(),
+                "company_sustain_id": r["id"],
+                "poll_frequency": r.get("poll_frequency"),
+            }
+            for r in rows
+            if r.get("jobs_page_url") and "workday" in (r.get("ats_detected") or "").lower()
+        ]
     )
-    targets = [
-        {
-            "company": (r.get("company_name") or "Unknown").strip(),
-            "url": (r.get("jobs_page_url") or "").strip(),
-            "company_sustain_id": r["id"],
-        }
-        for r in rows
-        if r.get("jobs_page_url") and "workday" in (r.get("ats_detected") or "").lower()
-    ]
     if not targets:
         print("No Workday companies found.")
         return
@@ -406,13 +425,29 @@ def run():
         status, jobs = _discover_via_cxs(target, seen_keys, existing_urls, existing_keys)
         if status == "unavailable":
             pw_targets.append((target, started_at))
+        elif status == "rate_limited":
+            finished_at = datetime.now(timezone.utc).isoformat()
+            counts["failed"] += 1
+            counts["cxs"] += 1
+            observations[target["company_sustain_id"]] = {
+                "url": target["url"],
+                "company": target["company"],
+                "company_sustain_id": target["company_sustain_id"],
+                "status": "failed",
+                "reason": "http_429",
+                "started_at": started_at,
+                "finished_at": finished_at,
+            }
         else:
             finished_at = datetime.now(timezone.utc).isoformat()
             counts["failed" if status == "partial" else status] += 1
             counts["cxs"] += 1
             observations[target["company_sustain_id"]] = {
                 "url": target["url"],
+                "company": target["company"],
+                "company_sustain_id": target["company_sustain_id"],
                 "status": "success" if status == "ok" else ("empty" if status == "empty" else "failed"),
+                "reason": "truncated" if status == "partial" else None,
                 "started_at": started_at,
                 "finished_at": finished_at,
             }
@@ -428,6 +463,7 @@ def run():
                     context = browser.new_context(user_agent=USER_AGENT)
                     context.route("**/*", block_non_essential_resources)
                     page = context.new_page()
+                    obs_reason = None
                     try:
                         status = discover_jobs_for_company(
                             page, target, seen_keys, existing_urls, existing_keys, pw_discovered
@@ -435,15 +471,21 @@ def run():
                         counts[status] += 1
                         if status != "failed":
                             counts["pw"] += 1
+                        else:
+                            obs_reason = "pw_failed"
                     except Exception as exc:
                         status = "failed"
+                        obs_reason = type(exc).__name__
                         counts["failed"] += 1
                         print(f"::warning::[Workday] Aborting {target['company']}: {exc}")
                     finally:
                         context.close()
                     observations[target["company_sustain_id"]] = {
                         "url": target["url"],
+                        "company": target["company"],
+                        "company_sustain_id": target["company_sustain_id"],
                         "status": "success" if status == "ok" else status,
+                        "reason": obs_reason,
                         "started_at": started_at,
                         "finished_at": datetime.now(timezone.utc).isoformat(),
                     }
@@ -485,6 +527,7 @@ def run():
         for cid, attempted in cxs_attempted.items():
             if attempted and cxs_ok[cid] == 0 and cxs_failed[cid] > 0 and cid in observations:
                 observations[cid]["status"] = "failed"
+                observations[cid]["reason"] = "details_failed"
 
     if pw_discovered:
         s, fl, df = asyncio.run(_fetch_details(supabase, pw_discovered))

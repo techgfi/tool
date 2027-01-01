@@ -14,7 +14,7 @@ REVIEWS = "publication_reviews"
 
 
 def closure_action(row, prior, status, now):
-    if status != "closed":
+    if status not in ("closed", "gone"):
         return "reset" if prior else None
     if prior and prior["job_url"] == row["job_url"]:
         age = now - datetime.fromisoformat(prior["checked_at"].replace("Z", "+00:00"))
@@ -104,9 +104,18 @@ def pages(db, table, key, size=100, action=None, tie_breaker=None):
             tb_cursor = rows[-1].get(tie_breaker)
 
 
-def run(db, apply=False, repairs=False, check_links=True):
+def run(
+    db,
+    apply=False,
+    repairs=False,
+    check_links=True,
+    max_check_seconds=2400,
+    max_tenant_unknowns=5,
+):
     now = datetime.now(timezone.utc)
+    started = time.monotonic()
     stats = Counter()
+    tenant_unknowns = Counter()
     prior = {}
     repaired = set()
     recorded_actions = set()
@@ -145,96 +154,136 @@ def run(db, apply=False, repairs=False, check_links=True):
             url = row["job_url"]
             if not url:
                 continue
-            key = requisition(url)
-            event = {
-                "publication_id": row["id"],
-                "source_table": row["source_table"],
-                "job_id": row["job_id"],
-                "job_url": url,
-            }
-            prev = prior.get(row["id"])
-            if check_links and key and key[0] == "zoho":
-                if ("closed", row["id"]) in recorded_actions:
-                    stats["closure_signals"] += 1
-                    continue
-                status = listing_status(url)
-                time.sleep(0.8)
-                stats["checked"] += 1
-                stats["zoho_" + status] += 1
-                action = closure_action(row, prev, status, now)
-                if action == "reset" and prev and apply:
-                    execute(
-                        db.table(REVIEWS)
-                        .delete()
-                        .eq("publication_id", row["id"])
-                        .eq("action", "suspect")
-                    )
-                if action == "closed" and ("closed", row["id"]) in recorded_actions:
-                    stats["closure_signals"] += 1
-                    continue
-                if action in ("suspect", "closed"):
-                    print(f"{action} publication {row['id']}")
-                    stats[action] += 1
-                    if apply:
-                        if action == "suspect" and prev:
-                            # Atomic in-place refresh so a failed write never drops the prior suspect window.
-                            updated = execute(
-                                db.table(REVIEWS)
-                                .update(
-                                    {
-                                        "source_table": row["source_table"],
-                                        "job_id": row["job_id"],
-                                        "job_url": url,
-                                        "checked_at": now.isoformat(),
-                                    }
-                                )
-                                .eq("publication_id", row["id"])
-                                .eq("action", "suspect")
-                            )
-                            if not updated:
-                                execute(db.table(REVIEWS).insert(dict(event, action=action)))
+            try:
+                key = requisition(url)
+                event = {
+                    "publication_id": row["id"],
+                    "source_table": row["source_table"],
+                    "job_id": row["job_id"],
+                    "job_url": url,
+                }
+                prev = prior.get(row["id"])
+                if check_links and key and key[0] in ("zoho", "smart"):
+                    if ("closed", row["id"]) in recorded_actions:
+                        stats["closure_signals"] += 1
+                        continue
+                    tenant = key[:2]
+                    if (
+                        time.monotonic() - started < max_check_seconds
+                        and tenant_unknowns[tenant] < max_tenant_unknowns
+                    ):
+                        status = listing_status(url)
+                        time.sleep(0.8)
+                        stats["checked"] += 1
+                        stats[f"{key[0]}_{status}"] += 1
+                        if status == "unknown":
+                            tenant_unknowns[tenant] += 1
                         else:
-                            execute(db.table(REVIEWS).insert(dict(event, action=action)))
-                        if action == "closed":
-                            recorded_actions.add(("closed", row["id"]))
-                if status == "closed":
-                    stats["closure_signals"] += 1
-                    continue
-            dup_key = key or ("url", canonical_job_url(url))
-            if row["source_table"] == "jobs_sustain" and vehicle_finance_title(
-                row["title"]
-            ):
-                action = "irrelevant"
-            elif dup_key in originals and key:
-                action = "duplicate"
-            else:
-                if key or dup_key[1]:
-                    originals.add(dup_key)
-                if not repairs or row["id"] in repaired:
-                    continue
-                patch = repair(row, raw.get((row["source_table"], row["job_id"])))
-                if (
-                    "###" in (row["generated_description"] or "")
-                    and "generated_description" not in patch
+                            tenant_unknowns[tenant] = 0
+                        action = closure_action(row, prev, status, now)
+                        if action == "reset" and prev and apply:
+                            try:
+                                execute(
+                                    db.table(REVIEWS)
+                                    .delete()
+                                    .eq("publication_id", row["id"])
+                                    .eq("action", "suspect")
+                                )
+                            except Exception as exc:
+                                stats["row_errors"] += 1
+                                print(
+                                    f"::warning::Failed reset for publication {row['id']}: {exc}"
+                                )
+                        if action in ("suspect", "closed"):
+                            print(f"{action} publication {row['id']}")
+                            if apply:
+                                try:
+                                    if action == "suspect" and prev:
+                                        # Atomic in-place refresh so a failed write never drops the prior suspect window.
+                                        updated = execute(
+                                            db.table(REVIEWS)
+                                            .update(
+                                                {
+                                                    "source_table": row["source_table"],
+                                                    "job_id": row["job_id"],
+                                                    "job_url": url,
+                                                    "checked_at": now.isoformat(),
+                                                }
+                                            )
+                                            .eq("publication_id", row["id"])
+                                            .eq("action", "suspect")
+                                        )
+                                        if not updated:
+                                            execute(
+                                                db.table(REVIEWS).insert(
+                                                    dict(event, action=action)
+                                                )
+                                            )
+                                    else:
+                                        execute(
+                                            db.table(REVIEWS).insert(
+                                                dict(event, action=action)
+                                            )
+                                        )
+                                    stats[action] += 1
+                                    if action == "closed":
+                                        recorded_actions.add(("closed", row["id"]))
+                                except Exception as exc:
+                                    stats["row_errors"] += 1
+                                    print(
+                                        f"::warning::Failed {action} for publication {row['id']}: {exc}"
+                                    )
+                            else:
+                                stats[action] += 1
+                        if status in ("closed", "gone"):
+                            stats["closure_signals"] += 1
+                            continue
+                dup_key = key or ("url", canonical_job_url(url))
+                if row["source_table"] == "jobs_sustain" and vehicle_finance_title(
+                    row["title"]
                 ):
-                    stats["manual_description_review"] += 1
-                    print(f"Review legacy description for publication {row['id']}")
-                if not patch:
+                    action = "irrelevant"
+                elif dup_key in originals and key:
+                    action = "duplicate"
+                else:
+                    if key or dup_key[1]:
+                        originals.add(dup_key)
+                    if not repairs or row["id"] in repaired:
+                        continue
+                    patch = repair(row, raw.get((row["source_table"], row["job_id"])))
+                    if (
+                        "###" in (row["generated_description"] or "")
+                        and "generated_description" not in patch
+                    ):
+                        stats["manual_description_review"] += 1
+                        print(f"Review legacy description for publication {row['id']}")
+                    if not patch:
+                        continue
+                    event.update(changes=patch, before_values={k: row[k] for k in patch})
+                    action = "repair"
+                if not repairs:
                     continue
-                event.update(changes=patch, before_values={k: row[k] for k in patch})
-                action = "repair"
-            if not repairs:
-                continue
-            if action in ("duplicate", "irrelevant") and (action, row["id"]) in recorded_actions:
-                continue
-            stats[action] += 1
-            print(
-                f"{action} publication {row['id']} {sorted(event.get('changes', {}))}"
-            )
-            if apply and repairs:
-                execute(db.table(REVIEWS).insert(dict(event, action=action)))
-                if action in ("duplicate", "irrelevant"):
-                    recorded_actions.add((action, row["id"]))
+                if action in ("duplicate", "irrelevant") and (action, row["id"]) in recorded_actions:
+                    continue
+                print(
+                    f"{action} publication {row['id']} {sorted(event.get('changes', {}))}"
+                )
+                if apply and repairs:
+                    try:
+                        execute(db.table(REVIEWS).insert(dict(event, action=action)))
+                        stats[action] += 1
+                        if action in ("duplicate", "irrelevant"):
+                            recorded_actions.add((action, row["id"]))
+                    except Exception as exc:
+                        stats["row_errors"] += 1
+                        print(
+                            f"::warning::Failed {action} for publication {row['id']}: {exc}"
+                        )
+                else:
+                    stats[action] += 1
+            except Exception as exc:
+                stats["row_errors"] += 1
+                print(f"::warning::Error processing publication {row.get('id')}: {exc}")
     print("Applied" if apply else "Preview", dict(stats))
     return stats
 

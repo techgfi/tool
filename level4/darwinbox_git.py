@@ -14,11 +14,13 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from level4.pipeline import (
     EnrichmentBatch,
+    MAX_SKIPPED_ONLY,
     check_discovery,
     check_navigation,
     filter_boards_to_poll,
     insert_new_jobs,
     resolve_published_date,
+    select_pending_jobs,
 )
 from scraper_utils import (
     ACCESS_ISSUE_REASONS,
@@ -39,6 +41,7 @@ from scraper_utils import (
     parse_posted_date,
     retry_call,
     safe_url,
+    sanitize_log_url,
 )
 
 load_dotenv()
@@ -50,7 +53,6 @@ MAX_LOAD_MORE = 50
 MAX_TABLE_PAGES = 50
 MAX_PENDING_JOBS = 300
 PENDING_DAYS = 90
-MAX_SKIPPED_ONLY = 3
 
 
 def save_scrapes_and_jobs(supabase, scrapes: list[dict], jobs: list[dict]) -> int:
@@ -285,21 +287,18 @@ def run_discovery(supabase) -> int:
 
 def fetch_pending_jobs(supabase) -> list[dict]:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=PENDING_DAYS)).isoformat()
-    res = retry_call(
+    return select_pending_jobs(
         lambda: supabase.table(JOBS_TABLE)
         .select(
-            "id, job_url, location, job_type, department, published_date, created_at, "
+            "id, job_url, location, job_type, department, published_date, created_at, updated_at, "
             "scrapes!inner(ats_website!inner(ats_name))"
         )
         .eq("is_active", True)
         .is_("original_description", "null")
         .gte("created_at", cutoff)
-        .ilike("scrapes.ats_website.ats_name", "%darwinbox%")
-        .order("id", desc=True)
-        .limit(MAX_PENDING_JOBS)
-        .execute()
+        .ilike("scrapes.ats_website.ats_name", "%darwinbox%"),
+        MAX_PENDING_JOBS,
     )
-    return res.data or []
 
 
 async def extract_details_async(page) -> dict:
@@ -359,7 +358,7 @@ async def extract_details_async(page) -> dict:
     return data
 
 
-async def _skip_missing_details(page, job: dict, url: str, skips: Counter, default_reason: str):
+async def _skip_missing_details(page, job: dict, url: str, batch: EnrichmentBatch, default_reason: str):
     try:
         closed = await has_closed_heading(page)
     except Exception:
@@ -375,8 +374,7 @@ async def _skip_missing_details(page, job: dict, url: str, skips: Counter, defau
         reason, title = await inspect_page_issue_async(page, board=False)
         if reason == "timeout":
             reason = default_reason
-    skips[reason] += 1
-    print(f"::warning::Job {job['id']} skipped ({reason}, url={url}, final={page.url.split('?')[0]}, title={title!r})")
+    await batch.skip(job, reason, detail=f"final={sanitize_log_url(page.url)}, title={title!r}")
 
 
 async def run_enrichment(supabase):
@@ -386,7 +384,6 @@ async def run_enrichment(supabase):
         return
     print(f"Enriching {len(jobs)} Darwinbox jobs...")
     batch = EnrichmentBatch(supabase, len(jobs))
-    skips = Counter()
     sem = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
 
     async with async_playwright() as p:
@@ -395,8 +392,7 @@ async def run_enrichment(supabase):
         async def worker(job):
             url = job.get("job_url")
             if not url or not str(url).startswith("http"):
-                skips["invalid_url"] += 1
-                print(f"::warning::Job {job['id']} skipped (invalid_url: {url!r})")
+                await batch.skip(job, "invalid_url")
                 return
             async with sem:
                 # Keep tenant cookies and local storage separate across concurrent jobs.
@@ -407,8 +403,7 @@ async def run_enrichment(supabase):
                     response = await navigate_pending(page, url, timeout=35000, job_detail=True)
                     blocked = http_block_reason(response.status if response is not None else None)
                     if blocked:
-                        skips[blocked] += 1
-                        print(f"::warning::Job {job['id']} skipped ({blocked}, url={url})")
+                        await batch.skip(job, blocked)
                         return
                     check_navigation(response)
                     try:
@@ -420,11 +415,11 @@ async def run_enrichment(supabase):
                             await page.wait_for_selector(".job-details, .section.mobile-section", timeout=5000)
                             await page.wait_for_timeout(1000)
                         except Exception:
-                            await _skip_missing_details(page, job, url, skips, "selector_timeout")
+                            await _skip_missing_details(page, job, url, batch, "selector_timeout")
                             return
                     scraped = await extract_details_async(page)
                     if not scraped["original_description"]:
-                        await _skip_missing_details(page, job, url, skips, "empty_or_short_description")
+                        await _skip_missing_details(page, job, url, batch, "empty_or_short_description")
                         return
 
                     min_exp, max_exp = parse_experience_range(scraped["experience_text"])
@@ -448,16 +443,7 @@ async def run_enrichment(supabase):
             await batch.run_workers(jobs, worker)
         finally:
             await browser.close()
-    if skips:
-        summary = ", ".join(f"{k}={v}" for k, v in sorted(skips.items()))
-        print(f"Stage 2 skips: {summary}")
-    # Tolerate access-blocked batches or a small tail of unreadable pages, never unexpected worker errors.
-    skipped = sum(skips.values())
-    blocked = sum(v for k, v in skips.items() if k in ACCESS_ISSUE_REASONS)
-    if skipped and (skipped <= MAX_SKIPPED_ONLY or skipped == blocked) and skipped + batch.closed == batch.total and not batch.write_failures:
-        print(f"::warning::Stage 2 skipped {skipped} unreadable jobs. Keeping them active for retry.")
-        return
-    batch.finish()
+    batch.finish(max_skipped_only=MAX_SKIPPED_ONLY)
 
 
 if __name__ == "__main__":

@@ -949,6 +949,53 @@ class PressReleaseSitemapAndContractTests(unittest.TestCase):
         )
         self.assertEqual(people[0]["title"], "Chief Sustainability Officer")
 
+    def test_shared_circuit_breakers_stop_ddg_errors_and_github_403_storms(self):
+        import threading
+        state = {"blocked_providers": set()}
+        lock = threading.Lock()
+        ddg_calls = []
+
+        def fetch_ddg_err(url, **kw):
+            ddg_calls.append(url)
+            return _resp(500, "server error", url=url)
+
+        res = wd.discover_web_search(
+            "a.io", "Alpha", fetch_fn=fetch_ddg_err, is_safe_url=lambda _u: True,
+            env={}, max_queries=3, min_delay_sec=0.0, sleep_fn=None, state=state, state_lock=lock,
+        )
+        self.assertEqual(len(ddg_calls), 2)
+        self.assertIn("ddg", state["blocked_providers"])
+        res2 = wd.discover_web_search(
+            "b.io", "Beta", fetch_fn=fetch_ddg_err, is_safe_url=lambda _u: True,
+            env={}, max_queries=3, min_delay_sec=0.0, sleep_fn=None, state=state, state_lock=lock,
+        )
+        self.assertEqual(res2["status"], "blocked")
+        self.assertEqual(len(ddg_calls), 2)
+        self.assertEqual(res["status"], "error")
+
+        gh_state = {"blocked_providers": set()}
+        gh_calls = []
+
+        def fetch_gh_403(url, **kw):
+            gh_calls.append(url)
+            return _resp(403, "forbidden", url=url)
+
+        wd.discover_github(
+            "a.io", "Alpha", fetch_fn=fetch_gh_403, is_safe_url=lambda _u: True,
+            env={}, max_requests=6, state=gh_state, state_lock=lock,
+        )
+        wd.discover_github(
+            "b.io", "Beta", fetch_fn=fetch_gh_403, is_safe_url=lambda _u: True,
+            env={}, max_requests=6, state=gh_state, state_lock=lock,
+        )
+        self.assertIn("github", gh_state["blocked_providers"])
+        calls_after_trip = len(gh_calls)
+        wd.discover_github(
+            "c.io", "Gamma", fetch_fn=fetch_gh_403, is_safe_url=lambda _u: True,
+            env={}, max_requests=6, state=gh_state, state_lock=lock,
+        )
+        self.assertEqual(len(gh_calls), calls_after_trip)
+
 
 if __name__ == "__main__":
     unittest.main()

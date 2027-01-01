@@ -2417,11 +2417,30 @@ def lookup_free_headcount(
     companies_house_api_key=None,
     sec_user_agent=None,
     current_year=None,
+    state=None,
+    state_lock=None,
 ):
     """Run free public headcount discovery without inventing midpoints.
 
     Returns {"claims": [...], "headcount_claims": [...], "size_bands": [...], "source_statuses": {...}}.
     """
+    def _is_source_blocked(source_name):
+        if state is None:
+            return False
+        if state_lock is not None:
+            with state_lock:
+                return source_name in state.get("blocked_sources", ())
+        return source_name in state.get("blocked_sources", ())
+
+    def _mark_source_blocked(source_name):
+        if state is None:
+            return
+        if state_lock is not None:
+            with state_lock:
+                state.setdefault("blocked_sources", set()).add(source_name)
+        else:
+            state.setdefault("blocked_sources", set()).add(source_name)
+
     environ = os.environ if env is None else env
     selected = list(ALL_SOURCES if sources is None else [s for s in sources if s in ALL_SOURCES])
     gate_by_country = (sources is None) or respect_country_filters
@@ -2461,6 +2480,8 @@ def lookup_free_headcount(
                 claim = _make_claim(src, "skipped", raw_text="deadline_exceeded")
             elif not host:
                 claim = _make_claim(src, "skipped", raw_text="missing_domain")
+            elif _is_source_blocked(src):
+                claim = _make_claim(src, "skipped", raw_text="circuit_breaker_open")
             elif src == "sec_edgar":
                 if gate_by_country and norm_countries and "US" not in norm_countries:
                     claim = _make_claim(src, "skipped", raw_text="non_us_country")
@@ -2524,6 +2545,8 @@ def lookup_free_headcount(
             else:
                 continue
 
+            if src != "open_role_floor" and claim["status"] in ("blocked", "rate_limited"):
+                _mark_source_blocked(src)
             claims.append(claim)
             source_statuses[src] = claim["status"]
     finally:

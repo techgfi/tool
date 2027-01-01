@@ -51,6 +51,10 @@ class GetProspect:
             return result
         if action == "verify" and result and result[1] != "accept_all":
             return result
+        primary_verdicts = {}
+        enrow_verdicts = {}
+        if result and result[0] and result[1] in ("valid", "invalid", "accept_all"):
+            primary_verdicts[result[0]] = result
         for provider in (("enrow", "datagma", "minelead") if action == "find" else ("enrow",)):
             key = self.env.get(provider.upper() + "_API_KEY")
             if not key or provider in self.stopped or (deadline and time.monotonic() + 120 >= deadline):
@@ -67,14 +71,26 @@ class GetProspect:
             try:
                 if provider == "enrow":
                     found = self._enrow(action, payload, key)
+                    if action == "verify" and found is not None:
+                        enrow_verdicts[payload["email"]] = found
                 else:
                     email = self._candidate(provider, payload, key)
                     if not email or not work_email(email, payload["domain"]):
                         continue
-                    # Candidate quality fields differ. Always require a separate verdict.
-                    found = self._primary("verify", {"email": email}, deadline)
+                    # Candidate quality fields differ. Always require a separate verdict,
+                    # reusing any verdict already paid for in this lookup.
+                    if email in primary_verdicts:
+                        found = primary_verdicts[email]
+                    else:
+                        found = self._primary("verify", {"email": email}, deadline)
+                        if found is not None:
+                            primary_verdicts[email] = found
                     if found is None or found[1] == "accept_all":
-                        enrow_found = self._enrow_verify(email, deadline)
+                        if email in enrow_verdicts:
+                            enrow_found = enrow_verdicts[email]
+                        else:
+                            enrow_found = self._enrow_verify(email, deadline)
+                            enrow_verdicts[email] = enrow_found
                         if enrow_found is not None:
                             found = enrow_found
                 if found and (found[1] == "valid" or action == "verify" and found[1] == "invalid"):
@@ -286,10 +302,13 @@ def backfill(client, groups, companies, excluded, save, deadline):
         if identity in seen or payload.get("email") in checks:
             return
         misses = dict(discovery.get("getprospect_misses") or {})
+        skipped = dict(discovery.get("getprospect_skipped") or {})
         if person and any((p.get("name") or "").casefold() == identity[1] and p.get("email")
                           for p in company_candidates(company)):
             return
         if person and _is_recent_miss(misses.get(identity[1]), now):
+            return
+        if person and identity[1] in skipped:
             return
         seen.add(identity)
         result = client.lookup(action, payload, deadline)
@@ -305,8 +324,16 @@ def backfill(client, groups, companies, excluded, save, deadline):
         elif email in blocked or not work_email(email, domain) or email in checks:
             if not person:
                 return
-            misses[identity[1]] = now_iso
-            discovery["getprospect_misses"] = misses
+            if status == "valid":
+                reason = (
+                    "blocked" if email in blocked
+                    else ("domain_mismatch" if not work_email(email, domain) else "already_checked")
+                )
+                skipped[identity[1]] = {"email": email, "reason": reason, "at": now_iso}
+                discovery["getprospect_skipped"] = skipped
+            else:
+                misses[identity[1]] = now_iso
+                discovery["getprospect_misses"] = misses
             usable = False
         elif person and status != "valid":
             misses[identity[1]] = now_iso
@@ -314,9 +341,23 @@ def backfill(client, groups, companies, excluded, save, deadline):
             usable = False
         else:
             if person:
-                patch["alt_contacts"] = [*(company.get("alt_contacts") or []), {
-                    **person, "email": email, "email_status": "verified", "provider": client.source,
-                }]
+                new_alt = {**person, "email": email, "email_status": "verified", "provider": client.source}
+                alts = [dict(a) for a in (company.get("alt_contacts") or []) if isinstance(a, dict)]
+                merged = False
+                for idx, existing_alt in enumerate(alts):
+                    ex_em = _clean_email(existing_alt.get("email"))
+                    ex_name = (existing_alt.get("name") or "").strip().casefold()
+                    if ex_em == email or (not ex_em and ex_name and ex_name == identity[1]):
+                        if (existing_alt.get("email_status") or "").strip().lower() != "invalid":
+                            alts[idx] = {
+                                **existing_alt,
+                                **{k: v for k, v in new_alt.items() if v not in (None, "")},
+                            }
+                        merged = True
+                        break
+                if not merged:
+                    alts.append(new_alt)
+                patch["alt_contacts"] = alts
             checks[email] = "verified" if status == "valid" else status
             discovery["checks"] = checks
             discovery["getprospect_checks"] = sorted(set(discovery.get("getprospect_checks") or []) | {email})
@@ -341,7 +382,7 @@ def backfill(client, groups, companies, excluded, save, deadline):
     for queue in ("check_mailbox", "review_role"):
         queue_rows = [
             r for r in rows
-            if r["queue"] == queue and r.get("primary_email_verified") in ("mx_valid", "unverified")
+            if r["queue"] == queue and r.get("primary_email_verified") in ("mx_valid", "unverified", "unknown")
         ]
         queue_rows.sort(key=lambda r: (-jobs_by_domain.get(r["domain"], 0), r["domain"]))
         for row in queue_rows:
@@ -354,7 +395,7 @@ def backfill(client, groups, companies, excluded, save, deadline):
                 or (email_host != domain.casefold() and row.get("primary_email_verified") != "invalid")
             ):
                 process(domain, "verify", {"email": email})
-        if queue == "check_mailbox":
-            for _, _, domain, name, title, details in sorted(names, key=lambda item: (item[0], item[1], item[2], item[3])):
-                process(domain, "find", {"full_name": name, "domain": domain}, {"name": name, "title": title, **details})
+    # Always verify all eligible known mailboxes before spending scarce find credits.
+    for _, _, domain, name, title, details in sorted(names, key=lambda item: (item[0], item[1], item[2], item[3])):
+        process(domain, "find", {"full_name": name, "domain": domain}, {"name": name, "title": title, **details})
     return changed

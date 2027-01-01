@@ -21,6 +21,8 @@ from scraper_utils import (
     create_supabase_from_env,
     extract_jsonld_jobposting,
     fetch_all_rows,
+    fetch_sustain_companies,
+    filter_boards_to_poll,
     html_to_text,
     inspect_page_issue,
     is_sustainability_title,
@@ -28,6 +30,7 @@ from scraper_utils import (
     normalize_job_type,
     parse_posted_date,
     record_sustain_scrapes,
+    retry_after_delay,
     safe_url,
     smart_browser_location,
     smart_location,
@@ -38,7 +41,7 @@ load_dotenv()
 
 BATCH_SIZE = 20
 API_LIMIT = 100
-MAX_API_PAGES = 50
+MAX_API_PAGES = 80
 MAX_LOAD_MORE = 50
 _POSTING_ID_RE = re.compile(r"smartrecruiters\.com/[^/?#]+/(\d+)", re.IGNORECASE)
 _THREAD_LOCAL = threading.local()
@@ -74,18 +77,22 @@ def _get_json(url: str, retries: int = 3) -> dict | None:
     session = _thread_session()
     last_reason = None
     for attempt in range(retries):
+        resp = None
+        status_code = None
         try:
             resp = session.get(url, timeout=20)
-            if resp.status_code == 200:
+            status_code = resp.status_code
+            if status_code == 200:
                 data = resp.json()
                 return data if isinstance(data, dict) else None
-            last_reason = f"HTTP {resp.status_code}"
-            if resp.status_code not in (429, 500, 502, 503, 504):
+            last_reason = f"HTTP {status_code}"
+            if status_code not in (429, 500, 502, 503, 504):
                 break
         except Exception as exc:
             last_reason = type(exc).__name__
         if attempt < retries - 1:
-            time.sleep(2**attempt)
+            base = 2.0 if status_code == 429 else 1.0
+            time.sleep(retry_after_delay(resp, attempt, base=base, cap=30.0))
     if last_reason:
         print(f"::warning::[SmartRecruiters] API request failed for {url.split('?', 1)[0]} ({last_reason})")
     return None
@@ -293,7 +300,10 @@ def _scrape_pw_fallback(
                     if board_statuses is not None:
                         board_statuses[target["company_sustain_id"]] = {
                             "url": target["url"],
+                            "company": target["company"],
+                            "company_sustain_id": target["company_sustain_id"],
                             "status": status,
+                            "reason": "pw_failed" if status == "failed" else None,
                             "started_at": started_at,
                             "finished_at": datetime.now(timezone.utc).isoformat(),
                         }
@@ -377,20 +387,20 @@ def _scrape_pw_fallback(
 
 def run():
     supabase = create_supabase_from_env()
-    rows = fetch_all_rows(
-        lambda: supabase.table("companies_sustain")
-        .select("id, company_name, jobs_page_url, ats_detected")
-        .order("id")
+    rows = fetch_sustain_companies(supabase, fetch_fn=fetch_all_rows)
+    targets = filter_boards_to_poll(
+        [
+            {
+                "id": r["id"],
+                "company": (r.get("company_name") or "Unknown").strip(),
+                "url": (r.get("jobs_page_url") or "").strip(),
+                "company_sustain_id": r["id"],
+                "poll_frequency": r.get("poll_frequency"),
+            }
+            for r in rows
+            if r.get("jobs_page_url") and "smartrecruiters" in (r.get("ats_detected") or "").lower()
+        ]
     )
-    targets = [
-        {
-            "company": (r.get("company_name") or "Unknown").strip(),
-            "url": (r.get("jobs_page_url") or "").strip(),
-            "company_sustain_id": r["id"],
-        }
-        for r in rows
-        if r.get("jobs_page_url") and "smartrecruiters" in (r.get("ats_detected") or "").lower()
-    ]
     if not targets:
         print("No SmartRecruiters companies found.")
         return
@@ -412,7 +422,10 @@ def run():
             status = "failed" if api_stats.get("truncated") else ("success" if found else "empty")
             observations[target["company_sustain_id"]] = {
                 "url": target["url"],
+                "company": target["company"],
+                "company_sustain_id": target["company_sustain_id"],
                 "status": status,
+                "reason": "truncated" if api_stats.get("truncated") else None,
                 "started_at": started_at,
                 "finished_at": datetime.now(timezone.utc).isoformat(),
             }
@@ -469,14 +482,18 @@ def run():
     for cid, attempted in api_attempted.items():
         if attempted and api_ok[cid] == 0 and pw_ok.get(cid, 0) == 0 and cid in observations:
             observations[cid]["status"] = "failed"
+            observations[cid]["reason"] = "details_failed"
 
     record_sustain_scrapes(supabase, list(observations.values()), label="SmartRecruiters")
+    boards_failed = sum(1 for obs in observations.values() if obs["status"] == "failed")
     print(
         f"SmartRecruiters done (targets={len(targets)}, pw_fallback={len(pw_targets)}, "
-        f"pw_boards_failed={pw_boards_failed}, saved={saved_total}, failed={failed_total})."
+        f"pw_boards_failed={pw_boards_failed}, boards_failed={boards_failed}, saved={saved_total}, failed={failed_total})."
     )
     if pw_boards_failed == len(targets):
         raise RuntimeError(f"All {pw_boards_failed} SmartRecruiters boards failed")
+    if observations and boards_failed == len(observations) and saved_total == 0:
+        raise RuntimeError(f"All {boards_failed} SmartRecruiters boards failed")
     if pending_details and not saved_total and not failed_total:
         raise RuntimeError("No SmartRecruiters descriptions recovered after API failures")
     if failed_total:

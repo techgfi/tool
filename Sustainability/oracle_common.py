@@ -19,12 +19,15 @@ from scraper_utils import (
     clean_text,
     create_supabase_from_env,
     fetch_all_rows,
+    fetch_sustain_companies,
+    filter_boards_to_poll,
     html_to_text,
     is_sustainability_title,
     load_existing_urls,
     normalize_job_type,
     parse_posted_date,
     record_sustain_scrapes,
+    retry_after_delay,
     upsert_jobs_batched,
 )
 
@@ -32,7 +35,7 @@ BATCH_SIZE = 20
 API_LIMIT = 100
 MAX_DETAIL_WORKERS = 8
 DELAY_SEC = 0.25
-MAX_PAGES = 50
+MAX_PAGES = 80
 API_TIMEOUT = 45
 API_RETRIES = 3
 
@@ -155,6 +158,7 @@ def _api_get(url: str, api_base: str, site_name: str) -> dict | None:
     session = _thread_session(cache_key)
     last_err = None
     for attempt in range(API_RETRIES):
+        resp = None
         try:
             resp = session.get(url, timeout=API_TIMEOUT)
             if resp.status_code in (401, 403) and session.cookies:
@@ -165,6 +169,12 @@ def _api_get(url: str, api_base: str, site_name: str) -> dict | None:
             if resp.status_code in (400, 404, 410):
                 print(f"::warning::[Oracle API error] {url.split('?', 1)[0]}: HTTP {resp.status_code}")
                 return None
+            if resp.status_code in (429, 500, 502, 503, 504):
+                last_err = RuntimeError(f"HTTP {resp.status_code}")
+                if attempt < API_RETRIES - 1:
+                    base = 2.0 if resp.status_code == 429 else 1.0
+                    time.sleep(retry_after_delay(resp, attempt, base=base, cap=30.0))
+                continue
             resp.raise_for_status()
             data = resp.json()
             if isinstance(data, dict):
@@ -173,7 +183,7 @@ def _api_get(url: str, api_base: str, site_name: str) -> dict | None:
         except Exception as exc:
             last_err = exc
             if attempt < API_RETRIES - 1:
-                time.sleep(2 ** (attempt + 1))
+                time.sleep(retry_after_delay(resp, attempt, base=2.0, cap=30.0))
     print(f"::warning::[Oracle API error] {url.split('?', 1)[0]}: {type(last_err).__name__}: {str(last_err)[:160]}")
     return None
 
@@ -417,20 +427,20 @@ def scrape_company(
 
 def run_oracle(ats_matcher, label: str, allow_ocs_fallback: bool = False):
     supabase = create_supabase_from_env()
-    rows = fetch_all_rows(
-        lambda: supabase.table("companies_sustain")
-        .select("id, company_name, jobs_page_url, ats_detected")
-        .order("id")
+    rows = fetch_sustain_companies(supabase, fetch_fn=fetch_all_rows)
+    targets = filter_boards_to_poll(
+        [
+            {
+                "id": r["id"],
+                "company": (r.get("company_name") or "Unknown").strip(),
+                "url": (r.get("jobs_page_url") or "").strip(),
+                "company_sustain_id": r["id"],
+                "poll_frequency": r.get("poll_frequency"),
+            }
+            for r in rows
+            if r.get("jobs_page_url") and ats_matcher((r.get("ats_detected") or "").lower())
+        ]
     )
-    targets = [
-        {
-            "company": (r.get("company_name") or "Unknown").strip(),
-            "url": (r.get("jobs_page_url") or "").strip(),
-            "company_sustain_id": r["id"],
-        }
-        for r in rows
-        if r.get("jobs_page_url") and ats_matcher((r.get("ats_detected") or "").lower())
-    ]
     if not targets:
         print(f"No {label} companies found.")
         return
@@ -468,7 +478,15 @@ def run_oracle(ats_matcher, label: str, allow_ocs_fallback: bool = False):
             boards_failed += 1
             scrape_status = "failed"
         observations.append(
-            {"url": target["url"], "status": scrape_status, "started_at": started_at, "finished_at": finished_at}
+            {
+                "url": target["url"],
+                "company": target["company"],
+                "company_sustain_id": target["company_sustain_id"],
+                "status": scrape_status,
+                "reason": status if scrape_status == "failed" else None,
+                "started_at": started_at,
+                "finished_at": finished_at,
+            }
         )
         api_errors_total += info.get("api_errors", 0)
         detail_errors_total += info.get("detail_errors", 0)

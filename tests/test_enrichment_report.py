@@ -95,7 +95,8 @@ class EnrichmentReportAndWorkflowTests(unittest.TestCase):
         self.assertIn("!inputs.skip_llm && !inputs.dry_run", run_env["GEMINI_API_KEY"])
 
         resume = next(s for s in steps if s.get("name") == "Resume pending mailbox checks after full discovery")
-        self.assertIn("!cancelled()", resume["if"])
+        self.assertIn("success()", resume["if"])
+        self.assertNotIn("!cancelled()", resume["if"])
         self.assertIn("-f artifacts/summary.json", resume["run"])
         py_src = resume["run"].split("<<'PYMERGE'\n", 1)[1].rsplit("\nPYMERGE", 1)[0]
         compile(py_src, "pymerge.py", "exec")
