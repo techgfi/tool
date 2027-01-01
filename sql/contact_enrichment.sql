@@ -245,6 +245,13 @@ with normalized as (
 ), checked as (
     select *,
         coalesce(role <> 'unknown' and role = result->>'target_role', false) as role_ok,
+        coalesce(
+            role = 'unknown'
+            and result->>'match_status' = 'missing_headcount'
+            and result->>'source_provider' in ('jd_direct', 'llm_jd')
+            and nullif(result->>'review_email', '') is not null,
+            false
+        ) as unknown_hc_review_ok,
         coalesce(role <> 'unknown' and role = result->>'target_role'
             and result->>'match_status' = 'matched'
             and result->>'primary_email_verified' in ('verified','mx_valid')
@@ -268,11 +275,11 @@ select source_table,job_id,published_at,company_name,domain,title,department,loc
     case when matched then result->>'confidence' else 'none' end as confidence,
     hiring_clue,enriched_at,
     coalesce(result->>'match_status','pending') as match_status, result->>'match_evidence' as match_evidence,
-    case when role_ok then result->>'review_email' end as review_email,
+    case when role_ok or unknown_hc_review_ok then result->>'review_email' end as review_email,
     case when lower(listing_result->>'restricted') in ('true','false')
          then (listing_result->>'restricted')::boolean else false end as outreach_restricted,
-    case when role_ok and not matched and nullif(result->>'review_email','') is not null then result->>'primary_name' end as review_name,
-    case when role_ok and not matched and nullif(result->>'review_email','') is not null then result->>'primary_title' end as review_title,
+    case when (role_ok or unknown_hc_review_ok) and not matched and nullif(result->>'review_email','') is not null then result->>'primary_name' end as review_name,
+    case when (role_ok or unknown_hc_review_ok) and not matched and nullif(result->>'review_email','') is not null then result->>'primary_title' end as review_title,
     contact_index, decision->>'department' as mapped_department, headcount_source, employee_min, employee_max
 from checked;
 revoke all on public.v_job_outreach_contacts from public, anon, authenticated;
