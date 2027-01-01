@@ -59,6 +59,40 @@ def security_role(title, department=None):
     )
 
 
+# Specific role phrases outrank broad ATS divisions such as "Engineering" or
+# "Management". Keep these labels aligned with the job seeker preferences.
+_TITLE_ROLES = [
+    (re.compile(r"\b(?:" + pattern + r")\b", re.I), category)
+    for category, pattern in (
+        ("Data Science & AI/ML", r"data scien(?:ce|tist)|ai\s*[/&-]\s*ml|machine learning|"
+         r"(?:ml|ai|artificial intelligence|computer vision|data analytics?) (?:engineer|analyst|scientist|specialist)|data analyst"),
+        ("Climate Finance & Impact Investing", r"(?:climate|sustainable|green|carbon) finance|impact investing|green bonds?"),
+        ("Energy Storage & Battery Systems", r"bess|battery (?:management|packs?|systems?|storage|product|design|"
+         r"testing|cells?|validation|engineer\w*|simulation|recycling)|energy storage systems?|li[- ]ion batter\w*"),
+        ("Electric Vehicles & Charging Infrastructure", r"ev charging|charging infrastructure|electric vehicles?|"
+         r"ev (?:chargers?|powertrain|systems?|design|integration|engineer\w*)|electric mobility"),
+        ("Project & Program Management", r"(?:project|program(?:me)?) (?:manager|management|coordinator|lead|director|officer|associate|specialist)|pmo"),
+        ("Design & Creative", r"video editor|videographer|graphic designer|motion design\w*|visual designer|ux designer"),
+        ("Marketing & Communications", r"social media|digital marketing|communications? (?:manager|lead|specialist|associate)|content writer"),
+        ("Green Building & Engineering", r"(?:highway|bridge|structural|geotechnical|civil) (?:design|engineer\w*)|"
+         r"design\b.*\b(?:highways?|roadways?|railway bridge|ports? (?:and|&) marine)"),
+        ("Engineering & Technical Solutions", r"(?:mechanical|electrical|manufacturing|chemical|process) engine{2,3}r(?:ing)?"),
+        ("Environmental, ESG & Sustainability", r"esg (?:reporting|compliance|manager|consultant)|"
+         r"(?:sustainability|carbon|ghg) (?:reporting|accounting)|decarboni[sz]ation|climate (?:policy|adaptation|mitigation)"),
+        ("Finance & Accounting", r"finance (?:manager|and accounts)|financial (?:analyst|controller)|chartered accountant|fp&a"),
+        ("Legal, Compliance & Risk", r"regulatory compliance|legal counsel|compliance (?:officer|analyst|counsel)"),
+        ("Human Resources & Talent", r"talent acquisition|human resources|hr business partner"),
+        ("Product Management", r"product (?:manager|owner|management)"),
+        ("Software Engineering", r"software (?:engineer|developer)|(?:front[ -]?end|back[ -]?end|full[ -]?stack) developer"),
+    )
+]
+
+
+def title_department(title):
+    text = " ".join(str(title or "").split())
+    return next((category for pattern, category in _TITLE_ROLES if pattern.search(text)), None)
+
+
 def listing_status(url):
     # Never follow a redirect or issue a request to an arbitrary stored host.
     key = requisition(url)

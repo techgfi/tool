@@ -746,7 +746,7 @@ def publish(
                     continue
             identity = requisition(row.get("job_url"))
             status = "unknown"
-            if identity and identity[0] == "zoho":
+            if identity and identity[0] in ("zoho", "smart"):
                 status, check_budget = _check_listing(
                     row["job_url"], identity, check_budget, tenant_failures
                 )
@@ -829,10 +829,6 @@ def publish(
             else:
                 if obj.get("department"):
                     dept_counts[obj["department"]] += 1
-                if identity and identity[0] == "smart":
-                    status, check_budget = _check_listing(
-                        row["job_url"], identity, check_budget, tenant_failures
-                    )
                 if status == "listed":
                     listed_ids.add(obj["job_id"])
                 obj.update(experience_patch(obj, row.get("original_description")))

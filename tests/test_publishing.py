@@ -975,6 +975,7 @@ class TransferTests(unittest.TestCase):
         built = []
 
         jobs = [
+            dict(id=6, original_description=TEXT, published_date=today, job_url="https://jobs.smartrecruiters.com/Acme/1234567890123-designer", location="Mumbai, India", publish_skip_reason=None),
             dict(id=5, original_description=TEXT, published_date=today, job_url="https://acme.example/5", location="Berlin, Germany", publish_skip_reason="non_english"),
             dict(id=4, original_description=None, published_date=today, job_url="https://acme.example/4", location="Mumbai, India", publish_skip_reason=None),
             dict(id=3, original_description="too short", published_date=today, job_url="https://acme.example/3", location="Mumbai, India", publish_skip_reason=None),
@@ -1000,7 +1001,7 @@ class TransferTests(unittest.TestCase):
             )
         self.assertEqual(built, [])
         self.assertEqual(stats["skipped_cached"], 1)
-        self.assertEqual(stats["closed"], 1)
+        self.assertEqual(stats["closed"], 2)
         self.assertEqual(stats["short"], 2)
         self.assertEqual(stats["location_filtered"], 1)
         self.assertEqual(
@@ -1022,7 +1023,7 @@ class TransferTests(unittest.TestCase):
                     json={"code": "42703", "message": "column does not exist", "details": "", "hint": ""},
                 )
             if request.url.path.endswith("/jobs_sustain") and "id" not in request.url.params:
-                return httpx.Response(200, json=[jobs[2]])
+                return httpx.Response(200, json=[jobs[-3]])
             return httpx.Response(200, json=[])
 
         stats_no_col = publish(

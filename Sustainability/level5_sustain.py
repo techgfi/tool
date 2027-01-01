@@ -15,6 +15,7 @@ from location_utils import (
     is_india_location,
     standardize_location,
 )
+from job_quality import title_department
 from publishing import Enrichment, clean_company_website, publish
 from scraper_utils import is_sustainability_title, normalize_job_type, vehicle_finance_title
 
@@ -145,6 +146,9 @@ def classify_job_department(row):
     title = _clean_val(row.get("title"))
     if title is not None and vehicle_finance_title(str(title)):
         return "Unclassified", "vehicle_finance", "title", None
+    direct = title_department(row.get("title"))
+    if direct:
+        return direct, "keyword", "title", None
     dept = _clean_val(row.get("department"))
     if dept is not None and str(dept).strip().lower() not in GENERIC_DEPARTMENTS:
         if vehicle_finance_title(str(dept)):

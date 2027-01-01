@@ -14,7 +14,7 @@ from location_utils import (
     generate_slug,
     standardize_location,
 )
-from job_quality import security_role
+from job_quality import security_role, title_department
 from publishing import Enrichment, clean_company_website, publish
 from scraper_utils import normalize_job_type
 
@@ -168,6 +168,9 @@ def classify_job_department(row):
     if security_role(row.get("title"), row.get("department")):
         source = "title" if security_role(row.get("title")) else "department"
         return "IT & Systems", "keyword", source, None
+    direct = title_department(row.get("title"))
+    if direct:
+        return direct, "keyword", "title", None
     dept = _clean_val(row.get("department"))
     if dept is not None and str(dept).strip().lower() not in GENERIC_DEPARTMENTS:
         category, method, score = classify_department(dept)

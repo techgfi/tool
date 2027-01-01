@@ -103,7 +103,7 @@ def _get_json_list(session: requests.Session, url: str, params: dict, retries: i
     return None
 
 
-def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str) -> tuple[list[dict] | None, str]:
+def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str, *, confirmed=None) -> tuple[list[dict] | None, str]:
     board = _parse_lever_board(ats_url)
     if not board:
         return None, "fallback"
@@ -169,6 +169,10 @@ def fetch_lever_api(session: requests.Session, ats_url: str, scrape_uuid: str) -
             except (OverflowError, OSError, ValueError):
                 published_date = None
         description = _format_lever_description(post)
+        # Only the employer timestamp is evidence for a historical record.
+        # Never give a previously seen role today's date on a repeat crawl.
+        if confirmed is not None and published_date and description:
+            confirmed[job_url] = (published_date, description)
         if not published_date and description:
             published_date = today_iso
 
@@ -255,6 +259,34 @@ def save_scrapes_and_jobs(supabase, scrapes: list[dict], jobs: list[dict]) -> in
     return insert_new_jobs(supabase, jobs)
 
 
+def recover_missing_dates(supabase, confirmed):
+    """Repair jobs still on Lever whose initial crawl saved only the introduction."""
+    urls = list(confirmed)
+    recovered = 0
+    for i in range(0, len(urls), 20):
+        rows = retry_call(lambda: (
+            supabase.table(JOBS_TABLE).select("id,job_url,original_description")
+            .in_("job_url", urls[i:i + 20]).eq("is_active", True)
+            .is_("published_date", "null").execute()
+        )).data
+        for row in rows:
+            url = row["job_url"]
+            if url not in confirmed:
+                continue
+            date, description = confirmed[url]
+            patch = {"published_date": date}
+            old = clean_text(row.get("original_description"))
+            if not old or (clean_text(description).startswith(old) and len(clean_text(description)) > len(old)):
+                patch["original_description"] = description
+            result = retry_call(lambda: (
+                supabase.table(JOBS_TABLE).update(patch).eq("id", row["id"])
+                .eq("job_url", url).eq("is_active", True).is_("published_date", "null").execute()
+            ))
+            recovered += len(result.data or [])
+    print(f"Recovered {recovered} live Lever publication dates.")
+    return recovered
+
+
 def run_discovery(supabase) -> int:
     start = time.time()
     companies = fetch_all_rows(
@@ -272,6 +304,7 @@ def run_discovery(supabase) -> int:
     all_scrapes = []
     all_jobs = []
     pw_pending = []
+    confirmed = {}
 
     for row in lever_companies:
         ats_url = row.get("ats_url")
@@ -279,7 +312,7 @@ def run_discovery(supabase) -> int:
             continue
         scrape_uuid = str(uuid.uuid4())
         now_iso = datetime.now(timezone.utc).isoformat()
-        jobs, status = fetch_lever_api(session, ats_url, scrape_uuid)
+        jobs, status = fetch_lever_api(session, ats_url, scrape_uuid, confirmed=confirmed)
         if jobs is None:
             pw_pending.append((row, scrape_uuid, now_iso))
             continue
@@ -321,6 +354,7 @@ def run_discovery(supabase) -> int:
 
     failed = save_scrapes_and_jobs(supabase, all_scrapes, all_jobs)
     check_discovery(all_scrapes)
+    recover_missing_dates(supabase, confirmed)
     print(f"Stage 1 done in {time.time() - start:.1f}s (discovered={len(all_jobs)}, insert_failed={failed})")
     return failed
 
