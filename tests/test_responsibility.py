@@ -248,3 +248,19 @@ def test_best_fits_keyed_by_email_and_domain_and_prefers_mapped_department():
     ])
     assert ("alice@northgrid.io", "northgrid.io") in compat
 
+
+def test_nordic_chef_and_team_leader_match_department_lead_and_inferred_fit():
+    from contact_matching import department_match, role_category
+    assert role_category("Marknadschef") == "dept_head"
+    assert role_category("Ekonomichef") == "dept_head"
+    assert role_category("IT-chef") == "dept_head"
+    assert role_category("Team Leader") == "dept_head"
+    assert role_category("Sous Chef") == "other"
+    assert role_category("Personalchef") != "dept_head"
+    assert department_match("Marknadschef", ["Marketing"]) is True
+    assert department_match("Ekonomichef", ["Finance"]) is True
+    assert department_match("IT-chef", ["IT"]) is True
+    fit = inferred_fit(review(title="Growth Marketer", department="Marketing",
+                              mapped_department="Marketing", review_title="Marknadschef"))
+    assert fit and fit[0] == 70
+

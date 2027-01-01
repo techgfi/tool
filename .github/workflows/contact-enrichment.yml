@@ -195,7 +195,7 @@ jobs:
 
       - name: Resume pending mailbox checks after full discovery
         if: >-
-          !cancelled() && inputs.stage == 'normal' && !inputs.skip_paid && !inputs.dry_run &&
+          success() && inputs.stage == 'normal' && !inputs.skip_paid && !inputs.dry_run &&
           !inputs.smoke_test && !inputs.zoho_verify && !inputs.getprospect_backfill &&
           !inputs.rediscover && !inputs.only_missing_contacts && !inputs.only_missing_headcount &&
           inputs.days == '0' && inputs.limit == '0'

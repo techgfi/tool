@@ -68,13 +68,46 @@ create or replace function public.reserve_enrichment_credit(
 ) returns numeric language plpgsql security invoker set search_path = '' as $$
 declare
     total numeric;
+    expected_period text;
 begin
     if p_provider is null or p_month is null or p_limit is null or p_cost is null
-       or p_provider not in ('apollo','hunter','snov')
-       or p_month <> to_char(now() at time zone 'utc', 'YYYY-MM')
-       or p_cost not in (0.5, 1) or p_limit < p_cost or p_limit >= 'Infinity'::numeric then
+       or p_limit = 'NaN'::numeric or p_cost = 'NaN'::numeric
+       or p_limit >= 'Infinity'::numeric or p_cost >= 'Infinity'::numeric
+       or p_cost <= 0 or p_limit < p_cost then
         return -1;
     end if;
+
+    if p_provider in ('apollo','hunter','snov') then
+        expected_period := to_char(now() at time zone 'utc', 'YYYY-MM');
+        if p_cost not in (0.5, 1) then
+            return -1;
+        end if;
+    elsif p_provider in ('tinysearch','tinyfetch') then
+        expected_period := to_char(now() at time zone 'utc', 'YYYY-MM-DD');
+        if p_cost > 10 then
+            return -1;
+        end if;
+    elsif p_provider = 'getprospect_verify' then
+        expected_period := 'lifetime';
+        if p_cost > 10 then
+            return -1;
+        end if;
+    elsif p_provider in (
+        'tavily','brightdata','exa','firecrawl',
+        'getprospect_find','datagma','minelead','enrow'
+    ) then
+        expected_period := to_char(now() at time zone 'utc', 'YYYY-MM');
+        if p_cost > 10 then
+            return -1;
+        end if;
+    else
+        return -1;
+    end if;
+
+    if p_month <> expected_period then
+        return -1;
+    end if;
+
     insert into public.enrichment_api_usage as usage
         (provider,month,credits_used,monthly_limit,last_status)
     values (p_provider,p_month,p_cost,p_limit,'reserved')

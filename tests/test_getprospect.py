@@ -106,13 +106,13 @@ def test_wallet_preflight_caps_finds_and_stops_zero_balance_checks():
 def test_nonvalid_and_unusable_finds_are_recorded_once(monkeypatch):
     monkeypatch.setattr("getprospect.time.sleep", lambda _s: None)
     cases = [
-        ("accept_all", "alice@northgrid.io", {}),
-        ("invalid", "alice@northgrid.io", {}),
-        ("valid", "alice@unrelated.com", {}),
-        ("valid", "alice@northgrid.io", {"discovery": {"blocked_emails": ["alice@northgrid.io"]}}),
-        ("valid", "alice@northgrid.io", {"discovery": {"checks": {"alice@northgrid.io": "invalid"}}}),
+        ("accept_all", "alice@northgrid.io", {}, "getprospect_misses"),
+        ("invalid", "alice@northgrid.io", {}, "getprospect_misses"),
+        ("valid", "alice@unrelated.com", {}, "getprospect_skipped"),
+        ("valid", "alice@northgrid.io", {"discovery": {"blocked_emails": ["alice@northgrid.io"]}}, "getprospect_skipped"),
+        ("valid", "alice@northgrid.io", {"discovery": {"checks": {"alice@northgrid.io": "invalid"}}}, "getprospect_skipped"),
     ]
-    for status, email, extra in cases:
+    for status, email, extra, bucket in cases:
         domain = "northgrid.io"
         companies = {domain: {"domain": domain, "employee_count": 100, "mx_valid": True, **extra}}
         jd = {"source_table": "test", "job_id": 1, "updated_at": "2026-12-31", "domain": domain,
@@ -128,7 +128,10 @@ def test_nonvalid_and_unusable_finds_are_recorded_once(monkeypatch):
             backfill(client, {domain: {"openings": [(job, jd)]}}, companies, set(),
                      lambda patch, old: {**old, **patch}, None)
         assert session.post.call_count == 1, (status, email, extra)
-        assert "alice martin" in companies[domain]["discovery"]["getprospect_misses"]
+        disc = companies[domain]["discovery"]
+        assert "alice martin" in disc[bucket], (status, email, extra, disc)
+        if bucket == "getprospect_skipped":
+            assert "alice martin" not in (disc.get("getprospect_misses") or {})
         assert not companies[domain].get("alt_contacts")
         assert client.stats["getprospect_valid"] == 0
 
@@ -262,3 +265,55 @@ def test_find_accepts_subdomain_and_prioritizes_by_jobs_30d():
     backfill(client, groups, companies, set(), lambda patch, old: {**old, **patch}, None)
     assert seen_names == ["Alice High"]
     assert companies[domain_hi]["alt_contacts"][0]["email"] == "alice@eu.big.io"
+
+
+def test_verify_review_unknown_runs_before_find_and_no_double_verify(monkeypatch):
+    monkeypatch.setattr("getprospect.time.sleep", lambda _s: None)
+    # 1. review_role unknown email on subdomain is verified BEFORE find runs.
+    domain = "northgrid.io"
+    job = {"title": "Software Engineer", "department": "Engineering"}
+    rev_cand = {
+        "name": "Eve Review", "provider": "site_crawl", "title": "Head of Engineering",
+        "email": "eve@eu.northgrid.io", "email_status": "unknown",
+    }
+    jd = {"source_table": "t", "job_id": 1, "updated_at": "2027-01-01", "domain": domain,
+          "manager_names": ["Alice Find"], "candidates": [rev_cand]}
+    companies = {domain: {
+        "domain": domain, "employee_count": 100, "mx_valid": True,
+        "alt_contacts": [{"name": "Alice Find", "title": "Hiring Manager", "linkedin_url": "https://linkedin.com/in/alice"}],
+    }}
+    calls = []
+    session = Mock()
+
+    def post(url, **kw):
+        action = url.rsplit("/", 1)[-1]
+        data = kw["json"]["data"]
+        calls.append((action, data))
+        if action == "verify":
+            return Mock(status_code=200, json=lambda: {"success": True, "data": {"status": "valid", "email": data["email"]}})
+        return Mock(status_code=200, json=lambda: {"success": True, "data": {"status": "valid", "email": "alice@northgrid.io"}})
+
+    session.post.side_effect = post
+    client = GetProspect("test", session)
+    backfill(client, {domain: {"openings": [(job, jd)]}}, companies, set(),
+             lambda patch, old: {**old, **patch}, None)
+    assert [c[0] for c in calls] == ["verify", "find"]
+    assert calls[0][1] == {"email": "eve@eu.northgrid.io"}
+    # Existing email-less alt_contact merged in place instead of duplicated.
+    alts = companies[domain]["alt_contacts"]
+    assert len(alts) == 1
+    assert alts[0]["email"] == "alice@northgrid.io"
+    assert alts[0]["linkedin_url"] == "https://linkedin.com/in/alice"
+
+    # 2. Primary accept_all find is NOT re-verified via GetProspect verify when datagma/minelead return the same email.
+    usage = Mock()
+    usage.reserve.return_value = True
+    s2 = Mock()
+    s2.post.return_value = Mock(status_code=200, json=lambda: {
+        "success": True, "data": {"status": "accept_all", "email": "alice@northgrid.io"},
+    })
+    s2.get.return_value = Mock(status_code=200, json=lambda: {"data": {"email": "alice@northgrid.io"}})
+    c2 = GetProspect("test", s2, usage=usage, env={"DATAGMA_API_KEY": "d", "MINELEAD_API_KEY": "m"})
+    c2.lookup("find", {"full_name": "Alice Martin", "domain": "northgrid.io"}, None)
+    assert s2.post.call_count == 1
+    assert c2.stats["verify_attempts"] == 0
