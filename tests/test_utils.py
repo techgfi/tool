@@ -10,8 +10,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from location_utils import (
+    calculate_experience_string,
     clean_location,
     clean_utm_url,
+    extract_experience_from_description,
     is_india_location,
     standardize_location,
 )
@@ -203,6 +205,23 @@ class LocationFixTests(unittest.TestCase):
         self.assertEqual(
             clean_utm_url("https://PIXXEL.DARWINBOX.IN/jobs/1?utm_source=x"),
             "https://PIXXEL.DARWINBOX.IN/jobs/1",
+        )
+
+    def test_calculate_experience_string_and_html_extractor(self):
+        self.assertEqual(calculate_experience_string(0, 0), "0 years")
+        self.assertIsNone(calculate_experience_string(None, None))
+        self.assertIsNone(calculate_experience_string(0, None))
+        self.assertIsNone(calculate_experience_string(None, 0))
+        self.assertEqual(calculate_experience_string(0, 2), "0-2 years")
+        self.assertEqual(calculate_experience_string(3, None), "3+ years")
+        self.assertEqual(calculate_experience_string(3, 5), "3-5 years")
+        self.assertEqual(
+            extract_experience_from_description("<p>Established 100 years ago.</p><ul><li>Minimum 5 years of solar engineering experience</li></ul>"),
+            (5, None),
+        )
+        self.assertEqual(
+            extract_experience_from_description("20 years in the industry serving global clients"),
+            (None, None),
         )
 
 

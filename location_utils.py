@@ -1,5 +1,6 @@
 """Shared location normalization, India filtering, and listing format helpers."""
 
+import html as _html
 import random
 import re
 import string
@@ -469,10 +470,9 @@ def standardize_location(raw_location, llm_complete=None, cache=None, fallback_t
 def offline_india_check(raw_location: str) -> bool | None:
     """Return True/False/None from raw location text.
 
-    Negated India phrases return False. Unambiguous Indian cities/states accept
-    multi-location postings ("Bengaluru, UK", "Pune | Berlin"), while ambiguous
-    homonyms ("Hyderabad, Pakistan", "Salem, OR", "Delhi, NY") yield to foreign
-    fragments.
+    Negated India phrases return False. Ambiguous homonyms ("Hyderabad, Pakistan",
+    "Salem, OR", "Delhi, NY") and mixed foreign pairs without an explicit "India"
+    token ("Bengaluru, UK", "Pune | Berlin") yield to hard foreign fragments.
     """
     if _is_missing(raw_location):
         return False
@@ -590,14 +590,91 @@ def clean_utm_url(url):
         return url
 
 
+_EXP_YEARS_RE = re.compile(
+    r"(?<![\d.,/\-–])\b(?P<low>\d{1,2})"
+    r"(?:\s*(?:[-–—]|to)\s*(?P<high>\d{1,2}))?\s*(?P<plus>\+)?\s*"
+    r"(?:years?|yrs?)\b[’']?",
+    re.IGNORECASE,
+)
+_EXP_MOD_STOP = r"(?:about|ago|delivering|providing|creating|building|offering|with|has|have|had|was|were|in|for|of|the|a|an)"
+_EXP_AFTER_RE = re.compile(
+    rf"^\s*(?:of\s+)?(?:(?!{_EXP_MOD_STOP}\b)[a-z][a-z0-9&/+.-]*\s+){{0,3}}"
+    r"(?:experience|exp\b)",
+    re.IGNORECASE,
+)
+_EXP_BEFORE_REQ_RE = re.compile(
+    r"\b(?:overall |work |relevant )?experience\s*(?:of\s*|[:\-]\s*)$"
+    r"|\bexperience\s*[:\-]\s*(?:minimum|min\.?|at\s+least)\s*(?:of\s+)?$",
+    re.IGNORECASE,
+)
+_EXP_MIN_QUAL_RE = re.compile(r"\b(?:minimum|min\.?|at\s+least)\s+(?:of\s+)?$", re.IGNORECASE)
+_EXP_AFTER_DOMAIN_RE = re.compile(
+    r"^\s+(?:in\s+(?!the\s+industry\b)|with|working|managing|leading|building|developing|designing|hands-on)\b"
+    r"|^\s*(?:[,.;!\n]|$)",
+    re.IGNORECASE,
+)
+_EXP_BAD_BEFORE_RE = re.compile(
+    r"\b(?:company|firm|organization|organisation|group|business|established|founded|history|legacy|heritage|"
+    r"serving|operating|celebrating|for over|for the past|"
+    r"(?:our\s+(?:company|team|firm)|we)\s+(?:have|has|brings?|offers?|(?:were\s+)?founded)|"
+    r"we've|combined|collective|over the last|next|past|up to|under|maximum|less than|"
+    r"contract|bond|lock[\s-]?in|warranty|guarantee|notice|lease|tenure|commitment)\b[^.!?\n]*$",
+    re.IGNORECASE,
+)
+_EXP_BAD_AFTER_RE = re.compile(r"\b(?:preferred|optional|desirable|a plus)\b", re.IGNORECASE)
+
+
+def extract_experience_from_description(source) -> tuple[int | None, int | None]:
+    """Conservatively extract a unique candidate (min_years, max_years) from a JD."""
+    if _is_missing(source):
+        return None, None
+    text = str(source)
+    if "<" in text:
+        text = re.sub(r"(?is)<(?:script|style|noscript|template)[^>]*>.*?</(?:script|style|noscript|template)>", " ", text)
+        text = re.sub(r"(?i)</?(?:p|div|br|li|tr|td|th|h[1-6])\b[^>]*>", "\n", text)
+        text = _html.unescape(re.sub(r"<[^>]+>", " ", text))
+    text = re.split(
+        r"(?im)^\s*(?:job description|responsibilities)\s*$", text, maxsplit=1
+    )[-1]
+    choices = set()
+    for match in _EXP_YEARS_RE.finditer(text):
+        before = text[max(0, match.start() - 100) : match.start()].lower()
+        after = text[match.end() : match.end() + 100]
+        if _EXP_BAD_BEFORE_RE.search(before):
+            continue
+        has_exp_context = bool(
+            _EXP_AFTER_RE.search(after) or _EXP_BEFORE_REQ_RE.search(before)
+        )
+        has_min_context = bool(
+            _EXP_MIN_QUAL_RE.search(before) and _EXP_AFTER_DOMAIN_RE.search(after)
+        )
+        if not (has_exp_context or has_min_context):
+            continue
+        clause = re.split(r"\n|[.!?](?:\s|$)", after, maxsplit=1)[0]
+        if _EXP_BAD_AFTER_RE.search(clause):
+            continue
+        low = int(match["low"])
+        high = int(match["high"]) if match["high"] else None
+        if low > 40 or (high is not None and not low <= high <= 40):
+            continue
+        # "8–12+" specifies no hard upper bound.
+        choices.add((low, None if match["plus"] else high))
+    return choices.pop() if len(choices) == 1 else (None, None)
+
+
 def calculate_experience_string(min_exp, max_exp) -> str | None:
+    has_min, has_max = not _is_missing(min_exp), not _is_missing(max_exp)
+    if not has_min and not has_max:
+        return None
     try:
-        mn = int(float(min_exp)) if not _is_missing(min_exp) else 0
-        mx = int(float(max_exp)) if not _is_missing(max_exp) else 0
+        mn = int(float(min_exp)) if has_min else 0
+        mx = int(float(max_exp)) if has_max else 0
     except (ValueError, TypeError):
         return None
-    if mn < 1 and mx < 1:
+    if mn < 0 or mx < 0:
         return None
+    if mn == 0 and mx == 0:
+        return "0 years" if has_min and has_max else None
     if mx > mn:
         return f"{mn}-{mx} years"
     return f"{mn}+ years"

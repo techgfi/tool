@@ -66,6 +66,13 @@ class QualityTests(unittest.TestCase):
             ("8 to 12+ years of relevant experience", (8, None)),
             ("At least 10 years of work experience", (10, None)),
             ("Requirements: 5-7 years of recruiting experience", (5, 7)),
+            ("Minimum 5 years of engineering experience", (5, None)),
+            ("3-5 years of solar PV experience", (3, 5)),
+            ("5+ years of hands-on Python experience", (5, None)),
+            ("At least 2 years working with AutoCAD", (2, None)),
+            ("Minimum 5 years in renewable energy", (5, None)),
+            ("Experience of 3-5 years", (3, 5)),
+            ("Experience: minimum 5 years", (5, None)),
             (
                 "We have 20 years of experience.\nJob Description\n5+ years experience",
                 (5, None),
@@ -88,6 +95,10 @@ class QualityTests(unittest.TestCase):
             ("Our team brings 15 years of experience", (None, None)),
             ("We bring 10 years of combined experience", (None, None)),
             ("We've 12 years of experience", (None, None)),
+            ("20 years in the industry", (None, None)),
+            ("Established 100 years ago with deep experience", (None, None)),
+            ("100 years of excellence", (None, None)),
+            ("Contract for minimum 2 years", (None, None)),
             ("5 years of experience preferred", (None, None)),
             ("5+ years experience in B.Tech preferred", (None, None)),
             (
@@ -181,9 +192,12 @@ class QualityTests(unittest.TestCase):
         get.assert_not_called()
         response = get.return_value.__enter__.return_value
         response.raw.read.return_value = CLOSED.encode()
-        for code in [301, 403, 404, 429, 500]:
+        for code in [301, 403, 429, 500]:
             response.status_code = code
             self.assertEqual(listing_status(URL), "unknown")
+        for code in [404, 410]:
+            response.status_code = code
+            self.assertEqual(listing_status(URL), "gone")
         response.status_code = 200
         self.assertEqual(listing_status(URL), "closed")
         self.assertFalse(get.call_args.kwargs["allow_redirects"])
@@ -191,6 +205,14 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(listing_status(URL), "listed")
         response.raw.read.return_value = (CLOSED + OPEN).encode()
         self.assertNotEqual(listing_status(URL), "closed")
+        smart_url = "https://jobs.smartrecruiters.com/AFRY/744000166647619-engineer"
+        response.status_code = 404
+        self.assertEqual(listing_status(smart_url), "gone")
+        response.status_code = 200
+        response.raw.read.return_value = b"<h1>This job posting is no longer available.</h1>"
+        self.assertEqual(listing_status(smart_url), "closed")
+        response.raw.read.return_value = b'<h1 class="job-title">Eng</h1><a id="st-apply" data-sr-track="apply">Apply</a>'
+        self.assertEqual(listing_status(smart_url), "listed")
 
     def test_independent_checks_and_recovery(self):
         now = datetime.now(timezone.utc)
@@ -203,6 +225,7 @@ class QualityTests(unittest.TestCase):
         ]:
             prior = dict(row, checked_at=(now - timedelta(hours=hours)).isoformat())
             self.assertEqual(closure_action(row, prior, "closed", now), action)
+            self.assertEqual(closure_action(row, prior, "gone", now), action)
             self.assertEqual(closure_action(row, prior, "unknown", now), "reset")
             self.assertEqual(
                 closure_action({"job_url": "changed"}, prior, "closed", now), "suspect"
@@ -407,3 +430,39 @@ class QualityTests(unittest.TestCase):
             recover_missing_dates(db, [{"job_url": u} for u in urls])
             self.assertEqual(fetch.call_count, 11)
         self.assertEqual(updates, [("eq.11", {"published_date": "2026-12-10"})])
+
+    @patch("maintenance.time.sleep")
+    @patch("maintenance.listing_status")
+    def test_maintenance_isolates_row_errors_and_checks_smartrecruiters_gone(self, status, _sleep):
+        smart_url = "https://jobs.smartrecruiters.com/AFRY/744000166647619-engineer"
+        status.side_effect = lambda u: "gone" if u == smart_url else "listed"
+        posted = []
+
+        def handler(request):
+            if request.method == "POST":
+                body = json.loads(request.content)
+                if body["publication_id"] == 2:
+                    return httpx.Response(400, json={"code": "P0001", "message": "No retained original"})
+                posted.append(body)
+                return httpx.Response(201, json=[body])
+            if request.url.path.endswith("jobs_uploadable_wp") and request.url.params["id"] == "gt.0":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {"id": 1, "source_table": "jobs", "job_id": 10, "is_synced": True, "expiry_date": None, "job_url": URL, "title": "Eng", "generated_description": ""},
+                        {"id": 2, "source_table": "jobs", "job_id": 11, "is_synced": True, "expiry_date": None, "job_url": URL + "-dup?utm=1", "title": "Eng", "generated_description": ""},
+                        {"id": 3, "source_table": "jobs", "job_id": 12, "is_synced": True, "expiry_date": None, "job_url": smart_url, "title": "Smart Eng", "generated_description": ""},
+                    ],
+                )
+            return httpx.Response(200, json=[])
+
+        db = SyncPostgrestClient(
+            "https://example.invalid",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        stats = run(db, apply=True, repairs=True, check_links=True)
+        self.assertEqual(stats["row_errors"], 1)
+        self.assertEqual(stats["smart_gone"], 1)
+        self.assertEqual(stats["suspect"], 1)
+        self.assertEqual(stats["closure_signals"], 1)
+        self.assertEqual([(p["publication_id"], p["action"]) for p in posted], [(3, "suspect")])

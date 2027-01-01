@@ -7,8 +7,8 @@ import requests
 from bs4 import BeautifulSoup
 from urllib3.exceptions import HTTPError
 
-from location_utils import calculate_experience_string
-from scraper_utils import html_to_text, requisition
+from location_utils import calculate_experience_string, extract_experience_from_description
+from scraper_utils import _CLOSED_HEADING, clean_text, html_to_text, requisition
 
 
 def interleave(rows, extract_meta):
@@ -25,59 +25,10 @@ def interleave(rows, extract_meta):
     ]
 
 
-# Match a candidate requirement, never an arbitrary number in a job description.
-_YEARS = re.compile(
-    r"(?<![\d.,/\-–])\b(?P<low>\d{1,2})"
-    r"(?:\s*(?:[-–—]|to)\s*(?P<high>\d{1,2}))?\s*(?P<plus>\+)?\s*"
-    r"(?:years?|yrs?)\b[’']?",
-    re.IGNORECASE,
-)
-_CONTEXT = re.compile(
-    r"^\s*(?:of\s+)?(?:(?:relevant|related|industry|professional|overall|total|"
-    r"hands-on|prior|work|working|recruiting|practical|demonstrated|proven|Canadian or international)\s+){0,3}"
-    r"(?:experience|exp\b)",
-    re.IGNORECASE,
-)
-
-
 def required_experience(source):
     if not source:
         return None, None
-    text = html_to_text(source)
-    text = re.split(
-        r"(?im)^\s*(?:job description|responsibilities)\s*$", text, maxsplit=1
-    )[-1]
-    choices = set()
-    for match in _YEARS.finditer(text):
-        before = text[max(0, match.start() - 100) : match.start()].lower()
-        after = text[match.end() : match.end() + 100]
-        if re.search(
-            r"\b(?:company|(?:our\s+(?:company|team|firm)|we)\s+(?:have|has|brings?|offers?|(?:were\s+)?founded)|"
-            r"we've|combined|collective|founded|over the last|"
-            r"next|past|up to|under|maximum|less than)\b[^.!?\n]*$",
-            before,
-        ):
-            continue
-        if not (
-            _CONTEXT.search(after)
-            or re.search(
-                r"\b(?:overall |work |relevant )?experience\s*[:\-]?\s*$", before
-            )
-        ):
-            continue
-        if re.search(
-            r"\b(?:preferred|optional|desirable|a plus)\b",
-            re.split(r"\n|[.!?](?:\s|$)", after, maxsplit=1)[0],
-            re.IGNORECASE,
-        ):
-            continue
-        low = int(match["low"])
-        high = int(match["high"]) if match["high"] else None
-        if low > 40 or (high is not None and not low <= high <= 40):
-            continue
-        # "8–12+" specifies no hard upper bound.
-        choices.add((low, None if match["plus"] else high))
-    return choices.pop() if len(choices) == 1 else (None, None)
+    return extract_experience_from_description(html_to_text(source))
 
 
 def experience_patch(row, source):
@@ -117,6 +68,8 @@ def listing_status(url):
         with requests.get(
             url, timeout=(4, 10), allow_redirects=False, stream=True
         ) as response:
+            if response.status_code in (404, 410):
+                return "gone"
             if response.status_code != 200:
                 return "unknown"
             body = response.raw.read(1_000_000, decode_content=True)
@@ -126,11 +79,17 @@ def listing_status(url):
     if key[0] == "smart":
         if soup.select_one("h1.job-title") and soup.select_one("#st-apply[data-sr-track=apply]"):
             return "listed"
+        if not soup.select_one("#st-apply[data-sr-track=apply], div.job-sections, section.job-description"):
+            if any(
+                _CLOSED_HEADING.fullmatch(clean_text(h.get_text(" ", strip=True)))
+                for h in soup.select("h1, h2, h4, [role=alert]")
+            ):
+                return "closed"
         return "unknown"
     notice = soup.select_one("div.sorry-block > h4")
     if (
         notice
-        and notice.get_text(strip=True) == "This job posting is no longer available."
+        and _CLOSED_HEADING.fullmatch(clean_text(notice.get_text(" ", strip=True)))
         and not soup.select_one(
             "div.cw-jobdescription, #spandesc, .cw-crawlable-job, div.job-dec-block_new, div.temp4-content, div.tem3ContentBlock"
         )
