@@ -22,9 +22,9 @@ from level4.pipeline import (
     normalize_scrape_rows,
     open_pending_job,
     resolve_published_date,
+    select_pending_jobs,
 )
 from scraper_utils import (
-    ACCESS_ISSUE_REASONS,
     USER_AGENT,
     block_non_essential_resources,
     block_non_essential_resources_async,
@@ -34,10 +34,12 @@ from scraper_utils import (
     fetch_all_rows,
     html_to_text,
     inspect_page_issue,
+    inspect_page_issue_async,
     normalize_job_type,
     parse_posted_date,
     retry_call,
     safe_url,
+    sanitize_log_url,
 )
 
 load_dotenv()
@@ -204,11 +206,11 @@ def _scrape_site_playwright(page, url: str, scrape_uuid: str) -> tuple[list[dict
         try:
             page.wait_for_selector("div.posting a.posting-title", timeout=15000)
         except Exception:
-            reason, _ = inspect_page_issue(page, board=True)
-            if reason in ACCESS_ISSUE_REASONS:
-                print(f"::warning::Lever board blocked ({reason}): {url}")
-                return [], "failed"
-            return [], "empty"
+            reason, title = inspect_page_issue(page, board=True)
+            if reason == "empty":
+                return [], "empty"
+            print(f"::warning::Lever board failed ({reason}, title={title!r}): {url}")
+            return [], "failed"
         jobs = []
         now_iso = datetime.now(timezone.utc).isoformat()
         items = page.locator("div.posting")
@@ -373,21 +375,18 @@ async def _extract_details_playwright(page) -> dict:
 
 async def backfill_pending(supabase):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=PENDING_DAYS)).isoformat()
-    res = retry_call(
+    jobs = select_pending_jobs(
         lambda: supabase.table(JOBS_TABLE)
         .select(
-            "id, job_url, location, job_type, department, published_date, created_at, "
+            "id, job_url, location, job_type, department, published_date, created_at, updated_at, "
             "scrapes!inner(ats_website!inner(ats_name))"
         )
         .eq("is_active", True)
         .is_("original_description", "null")
         .gte("created_at", cutoff)
-        .ilike("scrapes.ats_website.ats_name", "%lever%")
-        .order("id", desc=True)
-        .limit(MAX_PENDING_JOBS)
-        .execute()
+        .ilike("scrapes.ats_website.ats_name", "%lever%"),
+        MAX_PENDING_JOBS,
     )
-    jobs = res.data or []
     if not jobs:
         print("No legacy Lever jobs pending enrichment.")
         return
@@ -401,10 +400,14 @@ async def backfill_pending(supabase):
         await context.route("**/*", block_non_essential_resources_async)
 
         async def worker(job):
+            url = job.get("job_url")
+            if not url or not str(url).startswith("http"):
+                await batch.skip(job, "invalid_url")
+                return
             async with sem:
                 page = await context.new_page()
                 try:
-                    await open_pending_job(page, job["job_url"], timeout=45000)
+                    await open_pending_job(page, url, timeout=45000)
                     try:
                         await page.wait_for_selector(
                             'div.section.page-centered[data-qa="job-description"]', timeout=8000
@@ -413,6 +416,10 @@ async def backfill_pending(supabase):
                         pass
                     scraped = await _extract_details_playwright(page)
                     if not scraped["original_description"]:
+                        reason, title = await inspect_page_issue_async(page, board=False)
+                        if reason == "timeout":
+                            reason = "empty_or_short_description"
+                        await batch.skip(job, reason, detail=f"final={sanitize_log_url(page.url)}, title={title!r}")
                         return
                     payload = {
                         "original_description": scraped["original_description"],

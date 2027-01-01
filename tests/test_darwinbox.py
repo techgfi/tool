@@ -296,7 +296,9 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, "No descriptions saved"):
                         await scraper.run_enrichment(db)
-            db.table.assert_not_called()
+            updates = [c.args[0] for c in db.table.return_value.update.call_args_list]
+            self.assertEqual(len(updates), size)
+            self.assertTrue(all(set(u) == {"updated_at"} for u in updates))
             self.assertEqual(browser.new_context.await_count, size)
             self.assertEqual(browser.new_context.return_value.close.await_count, size)
 
@@ -397,7 +399,8 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
             )
             with self.assertRaisesRegex(RuntimeError, "No descriptions saved"):
                 await darwinbox_git.run_enrichment(db)
-        db.table.return_value.update.assert_not_called()
+        updates = [c.args[0] for c in db.table.return_value.update.call_args_list]
+        self.assertTrue(all(set(u) == {"updated_at"} for u in updates))
         out = buf.getvalue()
         self.assertIn("challenge=1", out)
         self.assertIn("empty_or_short_description=1", out)
@@ -582,13 +585,14 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
                 if outcome in ("timeout", "broken"):
                     with self.assertRaisesRegex(RuntimeError, "Job board visits failed: 1"):
                         sustain.run()
+                elif outcome == "blocked":
+                    with self.assertRaisesRegex(RuntimeError, "All 2 Darwinbox boards failed or blocked access"):
+                        sustain.run()
+                    self.assertIn("blocked=2, failed=0", output.getvalue())
+                    self.assertIn("::warning::All Darwinbox boards blocked", output.getvalue())
                 else:
                     sustain.run()
-                    if outcome == "empty":
-                        self.assertIn("empty=1, blocked=1, failed=0", output.getvalue())
-                    else:
-                        self.assertIn("blocked=2, failed=0", output.getvalue())
-                        self.assertIn("::warning::All Darwinbox boards blocked", output.getvalue())
+                    self.assertIn("empty=1, blocked=1, failed=0", output.getvalue())
             sleep.assert_called_once_with(60)
             self.assertEqual(browser.new_context.call_count, 4)
             for context in contexts:

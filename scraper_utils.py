@@ -1,10 +1,12 @@
 """Shared stdlib-first helpers for Level 1-4 and Sustainability scrapers."""
 
 import asyncio
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from html import unescape
 import json
 import os
+import random
 import re
 import time
 from urllib.parse import urljoin, urlparse, urlsplit
@@ -822,6 +824,87 @@ async def block_non_essential_resources_async(route):
 
 
 VALID_SCRAPE_STATUSES = frozenset({"success", "empty", "failed"})
+VALID_POLL_FREQUENCIES = frozenset({"daily", "weekly", "paused"})
+
+
+def sanitize_log_url(url) -> str:
+    """Strip query string and fragment before printing URLs to logs."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    return raw.split("?", 1)[0].split("#", 1)[0]
+
+
+def retry_after_delay(response, attempt: int, *, base: float = 1.0, cap: float = 30.0) -> float:
+    """Compute exponential backoff with jitter, honoring numeric Retry-After headers."""
+    delay = None
+    headers = getattr(response, "headers", None)
+    if headers:
+        raw = headers.get("Retry-After")
+        if raw is not None:
+            try:
+                parsed = float(str(raw).strip())
+                if parsed > 0:
+                    delay = min(cap, max(0.5, parsed))
+            except (TypeError, ValueError):
+                delay = None
+    if delay is None:
+        delay = min(cap, base * (2**attempt))
+    return min(cap, delay + random.uniform(0.1, 0.75))
+
+
+def filter_boards_to_poll(rows, now=None):
+    """Respect poll_frequency: daily (default when absent/null), weekly (Mondays UTC), or paused."""
+    now = now or datetime.now(timezone.utc)
+    weekly_window = now.weekday() == 0
+    selected = []
+    paused = 0
+    off_schedule = 0
+    for row in rows:
+        raw_freq = row.get("poll_frequency")
+        freq = str(raw_freq).strip().lower() if raw_freq not in (None, "") else "daily"
+        if freq not in VALID_POLL_FREQUENCIES:
+            print(f"::warning::Unknown poll_frequency {freq!r} for board {row.get('id')}; treating as daily.")
+            freq = "daily"
+        if freq == "paused":
+            paused += 1
+        elif freq == "weekly" and not weekly_window:
+            off_schedule += 1
+        else:
+            selected.append(row)
+    if paused or off_schedule:
+        print(f"Skipping {paused} paused and {off_schedule} off-schedule weekly boards (poll_frequency).")
+    return selected
+
+
+def _is_missing_poll_frequency_error(exc: Exception) -> bool:
+    code = str(getattr(exc, "code", "") or "").upper()
+    msg = str(exc).lower()
+    if code == "42703" and "poll_frequency" in msg:
+        return True
+    if code == "PGRST204" and "poll_frequency" in msg:
+        return True
+    return "poll_frequency" in msg and (
+        "does not exist" in msg or "could not find" in msg or "schema cache" in msg
+    )
+
+
+def fetch_sustain_companies(supabase, fetch_fn=fetch_all_rows) -> list[dict]:
+    """Load companies_sustain rows, falling back cleanly if poll_frequency column is absent."""
+    base_cols = "id, company_name, jobs_page_url, ats_detected"
+    try:
+        return fetch_fn(
+            lambda: supabase.table("companies_sustain")
+            .select(f"{base_cols}, poll_frequency")
+            .order("id")
+        )
+    except Exception as exc:
+        if not _is_missing_poll_frequency_error(exc):
+            raise
+        print("::warning::companies_sustain.poll_frequency column absent; defaulting all boards to daily.")
+        return fetch_fn(lambda: supabase.table("companies_sustain").select(base_cols).order("id"))
+
+
 _MULTI_TENANT_ATS_HOSTS = frozenset(
     {
         "jobs.smartrecruiters.com",
@@ -870,10 +953,35 @@ def scrape_board_key(url) -> tuple[str, ...] | None:
     return (host,)
 
 
+def _telemetry_event(obs: dict, mapping: str) -> dict:
+    event = {
+        "url": sanitize_log_url(obs.get("url")),
+        "status": obs.get("status"),
+        "mapping": mapping,
+    }
+    for key in ("company", "company_sustain_id", "reason", "started_at", "finished_at"):
+        val = obs.get(key)
+        if val not in (None, ""):
+            event[key] = val
+    return event
+
+
+def _emit_telemetry_json(tag: str, label: str, logged: int, unmapped: int, ambiguous: int, events: list[dict]):
+    payload = {
+        "label": label,
+        "logged": logged,
+        "unmapped": unmapped,
+        "ambiguous": ambiguous,
+        "boards": events,
+    }
+    print(f"{tag}SCRAPE_TELEMETRY_JSON={json.dumps(payload, sort_keys=True)}")
+
+
 def record_sustain_scrapes(supabase, observations: list[dict], *, label: str = "") -> tuple[int, int]:
     """Best-effort public.scrapes telemetry for Sustainability boards matching ats_website.
 
     Never creates fake ats_website rows and never writes ambiguous or invalid FKs.
+    Emits structured SCRAPE_TELEMETRY_JSON covering mapped, unmapped, and ambiguous boards.
     Returns (written_count, unmapped_count).
     """
     if not observations:
@@ -885,6 +993,8 @@ def record_sustain_scrapes(supabase, observations: list[dict], *, label: str = "
         )
     except Exception as exc:
         print(f"::warning::{tag}Scrape telemetry skipped (ats_website lookup failed: {type(exc).__name__})")
+        events = [_telemetry_event(obs, "lookup_failed") for obs in observations]
+        _emit_telemetry_json(tag, label, 0, len(observations), 0, events)
         return 0, len(observations)
 
     key_to_ids: dict[tuple[str, ...], list] = {}
@@ -898,7 +1008,9 @@ def record_sustain_scrapes(supabase, observations: list[dict], *, label: str = "
     import uuid
 
     payload = []
+    events = []
     unmapped = 0
+    unmapped_statuses = Counter()
     ambiguous = 0
     for obs in observations:
         status = obs.get("status")
@@ -908,10 +1020,14 @@ def record_sustain_scrapes(supabase, observations: list[dict], *, label: str = "
         matches = key_to_ids.get(key, ()) if key else ()
         if not matches:
             unmapped += 1
+            unmapped_statuses[status] += 1
+            events.append(_telemetry_event(obs, "unmapped"))
             continue
         if len(matches) > 1:
             ambiguous += 1
+            events.append(_telemetry_event(obs, "ambiguous"))
             continue
+        events.append(_telemetry_event(obs, "mapped"))
         started = obs.get("started_at") or datetime.now(timezone.utc).isoformat()
         finished = obs.get("finished_at") or started
         payload.append(
@@ -932,8 +1048,13 @@ def record_sustain_scrapes(supabase, observations: list[dict], *, label: str = "
             written = len(payload)
         except Exception as exc:
             print(f"::warning::{tag}Scrape telemetry upsert failed ({type(exc).__name__})")
+    unmapped_detail = ""
+    if unmapped_statuses:
+        breakdown = ", ".join(f"{k}={v}" for k, v in sorted(unmapped_statuses.items()))
+        unmapped_detail = f" ({breakdown})"
     extra = f", ambiguous={ambiguous}" if ambiguous else ""
-    print(f"{tag}Scrape telemetry: logged={written}, unmapped={unmapped}{extra}")
+    print(f"{tag}Scrape telemetry: logged={written}, unmapped={unmapped}{unmapped_detail}{extra}")
+    _emit_telemetry_json(tag, label, written, unmapped, ambiguous, events)
     return written, unmapped
 
 

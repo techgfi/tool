@@ -21,6 +21,7 @@ from level4.pipeline import (
     insert_new_jobs,
     open_pending_job,
     resolve_published_date,
+    select_pending_jobs,
 )
 from zoho_detail import parse_detail as _parse_detail_soup
 from scraper_utils import (
@@ -329,18 +330,15 @@ async def run_discovery(supabase, live_jobs=None) -> int:
 
 async def run_enrichment(supabase):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=PENDING_DAYS)).isoformat()
-    res = retry_call(
+    jobs = select_pending_jobs(
         lambda: supabase.table(JOBS_TABLE)
-        .select("id, job_url, published_date, created_at, scrapes!inner(ats_website!inner(ats_name))")
+        .select("id, job_url, published_date, created_at, updated_at, scrapes!inner(ats_website!inner(ats_name))")
         .eq("is_active", True)
         .is_("original_description", "null")
         .gte("created_at", cutoff)
-        .ilike("scrapes.ats_website.ats_name", "zoho recruit")
-        .order("id", desc=True)
-        .limit(MAX_PENDING_JOBS)
-        .execute()
+        .ilike("scrapes.ats_website.ats_name", "zoho recruit"),
+        MAX_PENDING_JOBS,
     )
-    jobs = res.data or []
     if not jobs:
         print("No pending Zoho Recruit jobs.")
         return
@@ -358,9 +356,11 @@ async def run_enrichment(supabase):
             url = job.get("job_url")
             job_id = job.get("id")
             if not url or not str(url).startswith("http"):
+                await batch.skip(job, "invalid_url")
                 return
             async with sem:
                 details = None
+                pw_html = None
                 html = await asyncio.to_thread(_http_get_html, url, 20)
                 if html:
                     details = _parse_detail_soup(BeautifulSoup(html, "html.parser"))
@@ -370,6 +370,13 @@ async def run_enrichment(supabase):
                     if pw_html:
                         details = _parse_detail_soup(BeautifulSoup(pw_html, "html.parser"))
                 if not details or not details["description"]:
+                    if html is None and pw_html is None:
+                        reason = "fetch_failed"
+                    elif pw_html is None:
+                        reason = "pw_unavailable_empty_description"
+                    else:
+                        reason = "empty_or_short_description"
+                    await batch.skip(job, reason)
                     return
 
                 min_exp, max_exp = parse_experience_range(details["experience"])

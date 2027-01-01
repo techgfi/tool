@@ -22,6 +22,8 @@ from scraper_utils import (
     create_supabase_from_env,
     dedupe_by_url,
     fetch_all_rows,
+    fetch_sustain_companies,
+    filter_boards_to_poll,
     inspect_page_issue_async,
     is_sustainability_title,
     load_existing_urls,
@@ -221,7 +223,15 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
                 if not got_page:
                     counts["boards_failed"] += 1
                     observations.append(
-                        {"url": target["url"], "status": "failed", "started_at": started_at, "finished_at": finished_at}
+                        {
+                            "url": target["url"],
+                            "company": target["company"],
+                            "company_sustain_id": target["company_sustain_id"],
+                            "status": "failed",
+                            "reason": "challenge" if state == "challenge" else "load_failed",
+                            "started_at": started_at,
+                            "finished_at": finished_at,
+                        }
                     )
                     print(f"::warning::[Zoho] Failed to load {target['company']} ({target['url'].split('?', 1)[0]})")
                     return
@@ -229,6 +239,8 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
                 observations.append(
                     {
                         "url": target["url"],
+                        "company": target["company"],
+                        "company_sustain_id": target["company_sustain_id"],
                         "status": "success" if jobs else "empty",
                         "started_at": started_at,
                         "finished_at": finished_at,
@@ -290,20 +302,20 @@ async def _run_async(supabase, targets: list[dict], existing_urls: set[str]) -> 
 
 def run():
     supabase = create_supabase_from_env()
-    rows = fetch_all_rows(
-        lambda: supabase.table("companies_sustain")
-        .select("id, company_name, jobs_page_url, ats_detected")
-        .order("id")
+    rows = fetch_sustain_companies(supabase, fetch_fn=fetch_all_rows)
+    targets = filter_boards_to_poll(
+        [
+            {
+                "id": r["id"],
+                "company": (r.get("company_name") or "Unknown").strip(),
+                "url": (r.get("jobs_page_url") or "").strip(),
+                "company_sustain_id": r["id"],
+                "poll_frequency": r.get("poll_frequency"),
+            }
+            for r in rows
+            if r.get("jobs_page_url") and "zoho" in (r.get("ats_detected") or "").lower()
+        ]
     )
-    targets = [
-        {
-            "company": (r.get("company_name") or "Unknown").strip(),
-            "url": (r.get("jobs_page_url") or "").strip(),
-            "company_sustain_id": r["id"],
-        }
-        for r in rows
-        if r.get("jobs_page_url") and "zoho" in (r.get("ats_detected") or "").lower()
-    ]
     if not targets:
         print("No Zoho companies found.")
         return

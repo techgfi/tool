@@ -19,6 +19,8 @@ from scraper_utils import (
     clean_text,
     create_supabase_from_env,
     fetch_all_rows,
+    fetch_sustain_companies,
+    filter_boards_to_poll,
     inspect_page_issue,
     is_sustainability_title,
     load_existing_urls,
@@ -99,20 +101,20 @@ async def _fetch_details(supabase, discovered: list[dict]) -> tuple[int, int, in
 
 def run():
     supabase = create_supabase_from_env()
-    rows = fetch_all_rows(
-        lambda: supabase.table("companies_sustain")
-        .select("id, company_name, jobs_page_url, ats_detected")
-        .order("id")
+    rows = fetch_sustain_companies(supabase, fetch_fn=fetch_all_rows)
+    targets = filter_boards_to_poll(
+        [
+            {
+                "id": r["id"],
+                "company": (r.get("company_name") or "Unknown").strip(),
+                "url": (r.get("jobs_page_url") or "").strip(),
+                "company_sustain_id": r["id"],
+                "poll_frequency": r.get("poll_frequency"),
+            }
+            for r in rows
+            if r.get("jobs_page_url") and "eightfold" in (r.get("ats_detected") or "").lower()
+        ]
     )
-    targets = [
-        {
-            "company": (r.get("company_name") or "Unknown").strip(),
-            "url": (r.get("jobs_page_url") or "").strip(),
-            "company_sustain_id": r["id"],
-        }
-        for r in rows
-        if r.get("jobs_page_url") and "eightfold" in (r.get("ats_detected") or "").lower()
-    ]
     if not targets:
         print("No Eightfold companies found.")
         return
@@ -139,7 +141,10 @@ def run():
                         observations.append(
                             {
                                 "url": target["url"],
+                                "company": target["company"],
+                                "company_sustain_id": target["company_sustain_id"],
                                 "status": "failed",
+                                "reason": f"http_{status}",
                                 "started_at": started_at,
                                 "finished_at": datetime.now(timezone.utc).isoformat(),
                             }
@@ -158,6 +163,7 @@ def run():
                     seen_sigs = set()
                     total_seen = 0
                     blocked_reason = None
+                    empty_reason = None
                     for _ in range(MAX_PAGES):
                         try:
                             page.wait_for_selector('[data-test-id="job-listing"]', timeout=10000)
@@ -167,6 +173,10 @@ def run():
                                 if reason in ACCESS_ISSUE_REASONS:
                                     blocked_reason = reason
                                     print(f"::warning::[Eightfold] Board blocked ({reason}) for {target['company']}")
+                                else:
+                                    empty_reason = reason
+                                    if reason != "empty":
+                                        print(f"[Eightfold] {target['company']} returned no cards ({reason})")
                             break
                         cards = page.locator('[data-test-id="job-listing"]')
                         count = cards.count()
@@ -232,7 +242,10 @@ def run():
                     observations.append(
                         {
                             "url": target["url"],
+                            "company": target["company"],
+                            "company_sustain_id": target["company_sustain_id"],
                             "status": "success" if outcome == "ok" else outcome,
+                            "reason": blocked_reason or empty_reason,
                             "started_at": started_at,
                             "finished_at": datetime.now(timezone.utc).isoformat(),
                         }
@@ -242,7 +255,10 @@ def run():
                     observations.append(
                         {
                             "url": target["url"],
+                            "company": target["company"],
+                            "company_sustain_id": target["company_sustain_id"],
                             "status": "failed",
+                            "reason": type(exc).__name__,
                             "started_at": started_at,
                             "finished_at": datetime.now(timezone.utc).isoformat(),
                         }

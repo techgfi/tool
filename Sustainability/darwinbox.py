@@ -19,6 +19,8 @@ from scraper_utils import (
     clean_text,
     create_supabase_from_env,
     fetch_all_rows,
+    fetch_sustain_companies,
+    filter_boards_to_poll,
     has_closed_heading,
     http_block_reason,
     inspect_page_issue,
@@ -208,20 +210,20 @@ def _board_visits(targets, retry):
 
 def run():
     supabase = create_supabase_from_env()
-    rows = fetch_all_rows(
-        lambda: supabase.table("companies_sustain")
-        .select("id, company_name, jobs_page_url, ats_detected")
-        .order("id")
+    rows = fetch_sustain_companies(supabase, fetch_fn=fetch_all_rows)
+    targets = filter_boards_to_poll(
+        [
+            {
+                "id": r["id"],
+                "company": (r.get("company_name") or "Unknown").strip(),
+                "url": (r.get("jobs_page_url") or "").strip(),
+                "company_sustain_id": r["id"],
+                "poll_frequency": r.get("poll_frequency"),
+            }
+            for r in rows
+            if r.get("jobs_page_url") and "darwinbox" in (r.get("ats_detected") or "").lower()
+        ]
     )
-    targets = [
-        {
-            "company": (r.get("company_name") or "Unknown").strip(),
-            "url": (r.get("jobs_page_url") or "").strip(),
-            "company_sustain_id": r["id"],
-        }
-        for r in rows
-        if r.get("jobs_page_url") and "darwinbox" in (r.get("ats_detected") or "").lower()
-    ]
     if not targets:
         print("No Darwinbox companies found.")
         return
@@ -239,6 +241,7 @@ def run():
             for target, retried in _board_visits(targets, retry):
                 started_at = datetime.now(timezone.utc).isoformat()
                 obs_status = None
+                obs_reason = None
                 context = browser.new_context(viewport={"width": 1920, "height": 1080}, user_agent=USER_AGENT)
                 context.route("**/*", block_non_essential_resources)
                 page = context.new_page()
@@ -281,16 +284,19 @@ def run():
                         else:
                             counts["blocked"] += 1
                             obs_status = "failed"
+                            obs_reason = restricted
                             print(f"::warning::[discovery] {target['company']} skipped after retry ({restricted})")
                         continue
                     if reason:
                         if reason == "empty":
                             counts["empty"] += 1
                             obs_status = "empty"
+                            obs_reason = "empty"
                             print(f"[discovery] {target['company']} empty (final={page.url.split('?')[0]}, title={title!r})")
                         else:
                             counts["failed"] += 1
                             obs_status = "failed"
+                            obs_reason = reason
                             print(
                                 f"::warning::[discovery] {target['company']} failed "
                                 f"({reason}, url={target['url']}, final={page.url.split('?')[0]}, title={title!r})"
@@ -378,12 +384,16 @@ def run():
                     counts["failed"] += 1
                     counts["errors"] += 1
                     obs_status = "failed"
+                    obs_reason = type(exc).__name__
                     print(f"::warning::[discovery] {target['company']} error ({target['url']}): {exc}")
                 finally:
                     if obs_status is not None:
                         observations[target["company_sustain_id"]] = {
                             "url": target["url"],
+                            "company": target["company"],
+                            "company_sustain_id": target["company_sustain_id"],
                             "status": obs_status,
+                            "reason": obs_reason,
                             "started_at": started_at,
                             "finished_at": datetime.now(timezone.utc).isoformat(),
                         }
@@ -404,6 +414,11 @@ def run():
         raise RuntimeError(f"{failed} Darwinbox upserts failed")
     if counts["errors"] or (counts["failed"] and not (counts["success"] or counts["empty"])):
         raise RuntimeError(f"Job board visits failed: {counts['failed']}")
+    if counts["blocked"] + counts["failed"] == len(targets):
+        raise RuntimeError(
+            f"All {len(targets)} Darwinbox boards failed or blocked access "
+            f"(blocked={counts['blocked']}, failed={counts['failed']})"
+        )
 
 
 if __name__ == "__main__":
