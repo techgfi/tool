@@ -3798,7 +3798,7 @@ class TestReliabilityFixes(unittest.TestCase):
         }
         ctx = {
             "domain": "acme.io", "info": {"company_name": "Acme", "company_website": "https://acme.io", "source_table": "jobs", "jobs_30d": 1, "departments": {"Sales"}},
-            "old": old, "prior_discovery": {}, "errors": ["crawl:Timeout"],
+            "old": old, "prior_discovery": {"getprospect_skipped": {"alice martin": {"email": "alice@acme.io", "reason": "blocked", "at": "2027-01-01T00:00:00+00:00"}}}, "errors": ["crawl:Timeout"],
             "mx_valid": None, "mail_provider": None,
             "site_info": {"emails": [], "people": [], "departments": ["Sales"]},
             "free_hc_info": {}, "web_info": {}, "company_li_source": None, "merged_email_sources": {},
@@ -3819,6 +3819,10 @@ class TestReliabilityFixes(unittest.TestCase):
             row = ce._enrich_finalize(ctx, None, None, None)
         self.assertEqual(row["primary_email"], "sam@acme.io")
         self.assertEqual(row["primary_email_verified"], "verified")
+        self.assertEqual(
+            row["discovery"]["getprospect_skipped"],
+            {"alice martin": {"email": "alice@acme.io", "reason": "blocked", "at": "2027-01-01T00:00:00+00:00"}},
+        )
 
     def test_smoke_test_reports_configured_search_keys_and_daemon_pool_timeout(self):
         with patch.dict(os.environ, {"EXA_API_KEY": "x", "BRIGHT_DATA_API_KEY": "b", "FIRECRAWL_API_KEY": "f"}, clear=True):

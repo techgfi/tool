@@ -4895,6 +4895,7 @@ def _enrich_finalize(ctx, apollo, hunter, snov):
             **({"rediscover_attempted_at": prior_discovery["rediscover_attempted_at"]} if prior_discovery.get("rediscover_attempted_at") else {}),
             "getprospect_checks": prior_discovery.get("getprospect_checks", []),
             "getprospect_misses": prior_discovery.get("getprospect_misses", {}),
+            "getprospect_skipped": prior_discovery.get("getprospect_skipped", {}),
             "departments": sorted(info["departments"]),
             "manager_names": list(manager_names),
             "paid_attempted_at": now_iso if paid_attempted else prior_paid_at,
