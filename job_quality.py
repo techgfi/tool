@@ -64,7 +64,11 @@ def security_role(title, department=None):
 _TITLE_ROLES = [
     (re.compile(r"\b(?:" + pattern + r")\b", re.I), category)
     for category, pattern in (
-        ("Data Science & AI/ML", r"data scien(?:ce|tist)|ai\s*[/&-]\s*ml|machine learning|"
+        ("EHS / HSE (Environmental Health & Safety)", r"ehs|hse|hsse|occupational health and safety"),
+        ("Ecology & Biodiversity", r"ecologists?"),
+        ("Operations & Supply Chain", r"production planning|officer [-–] stores|stock keepers?|supply chain planner"),
+        ("Quality Assurance & Testing", r"(?:module|supplier|manufacturing|process &|solar) quality|quality assurance"),
+        ("Data Science & AI/ML", r"data engineer(?:ing)?|data scien(?:ce|tist)|ai\s*[/&-]\s*ml|machine learning|"
          r"(?:ml|ai|artificial intelligence|computer vision|data analytics?) (?:engineer|analyst|scientist|specialist)|data analyst"),
         ("Climate Finance & Impact Investing", r"(?:climate|sustainable|green|carbon) finance|impact investing|green bonds?"),
         ("Energy Storage & Battery Systems", r"bess|battery (?:management|packs?|systems?|storage|product|design|"
@@ -79,9 +83,9 @@ _TITLE_ROLES = [
         ("Engineering & Technical Solutions", r"(?:mechanical|electrical|manufacturing|chemical|process) engine{2,3}r(?:ing)?"),
         ("Environmental, ESG & Sustainability", r"esg (?:reporting|compliance|manager|consultant)|"
          r"(?:sustainability|carbon|ghg) (?:reporting|accounting)|decarboni[sz]ation|climate (?:policy|adaptation|mitigation)"),
-        ("Finance & Accounting", r"finance (?:manager|and accounts)|financial (?:analyst|controller)|chartered accountant|fp&a"),
+        ("Finance & Accounting", r"finance (?:manager|and accounts)|financial (?:analyst|controller)|chartered accountant|fp&a|m&a|project finance"),
         ("Legal, Compliance & Risk", r"regulatory compliance|legal counsel|compliance (?:officer|analyst|counsel)"),
-        ("Human Resources & Talent", r"talent acquisition|human resources|hr business partner"),
+        ("Human Resources & Talent", r"talent acquisition|human resources|hr business partner|recruitment|recruiter"),
         ("Product Management", r"product (?:manager|owner|management)"),
         ("Software Engineering", r"software (?:engineer|developer)|(?:front[ -]?end|back[ -]?end|full[ -]?stack) developer"),
     )

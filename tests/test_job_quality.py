@@ -484,3 +484,20 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(stats["suspect"], 1)
         self.assertEqual(stats["closure_signals"], 1)
         self.assertEqual([(p["publication_id"], p["action"]) for p in posted], [(3, "suspect")])
+
+
+def test_employer_specialties_win_over_generic_management():
+    from job_quality import title_department
+    for title, department in [
+        ("Associate (HSE)", "EHS / HSE (Environmental Health & Safety)"),
+        ("Principal Ecologist", "Ecology & Biodiversity"),
+        ("Officer - Stores", "Operations & Supply Chain"),
+        ("Assistant Manager - Module Quality", "Quality Assurance & Testing"),
+        ("Dy. Manager- Recruitment", "Human Resources & Talent"),
+        ("Data Engineer", "Data Science & AI/ML"),
+        ("Consultant- M&A", "Finance & Accounting"),
+        ("Deputy Manager - PPC (Production Planning & Control)", "Operations & Supply Chain"),
+        ("Manager - PPC Advertising", None),
+        ("Water Quality Specialist", None),
+    ]:
+        assert title_department(title) == department, title
