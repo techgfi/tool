@@ -17,6 +17,7 @@ import requests
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from location_utils import offline_india_check
 from scraper_utils import (
     ACCESS_ISSUE_REASONS,
     USER_AGENT,
@@ -214,6 +215,10 @@ def _fetch_detail_cxs(job: dict) -> dict | None:
     if not description:
         return None
     raw_jt = clean_text(info.get("timeType"))
+    primary = clean_text(info.get("location")) or job.get("location") or None
+    locations = [primary, *(info.get("additionalLocations") or [])]
+    local = dict.fromkeys(clean_text(place) for place in locations
+                          if isinstance(place, str) and offline_india_check(place) is True)
     published_date = _posted_date(info.get("postedOn"), job.get("posted_raw"), info.get("startDate"))
     deadline = (info.get("endDate") or "")[:10] or None
     if not published_date or info.get("canApply") is False or info.get("posted") is False:
@@ -225,7 +230,7 @@ def _fetch_detail_cxs(job: dict) -> dict | None:
         "company_sustain_id": job["company_sustain_id"],
         "title": clean_text(info.get("title")) or job["title"],
         "job_url": job["url"],
-        "location": clean_text(info.get("location")) or job.get("location") or None,
+        "location": "; ".join(local) or primary,
         "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
         "published_date": published_date,
         "application_deadline": deadline,
@@ -417,7 +422,8 @@ def run():
         ]
     )
     if os.getenv("ESG_FOCUS") == "true":
-        employers = {"morningstar", "spgi", "nasdaq", "issgovernance", "pwc", "jll"}
+        employers = {"morningstar", "spgi", "nasdaq", "issgovernance", "pwc", "jll",
+                     "columbiasportswearcompany", "mgpru", "iff", "theapexgroup", "lseg"}
         targets = [t for t in targets if (urlparse(t["url"]).hostname or "").split(".")[0] in employers]
     if not targets:
         print("No Workday companies found.")

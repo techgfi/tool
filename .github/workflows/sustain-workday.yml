@@ -33,14 +33,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .venv
-          key: venv-${{ github.event.repository.name }}-scraper-ubuntu-24.04-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements-scraper.txt') }}
+          key: venv-${{ github.event.repository.name }}-workday-location-ubuntu-24.04-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements-scraper.txt') }}
 
       - name: Install dependencies
         if: steps.cache-venv.outputs.cache-hit != 'true'
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/pip install -r requirements-scraper.txt
+          .venv/bin/pip install -r requirements-scraper.txt RapidFuzz==3.14.3
 
       - name: Restore Playwright chromium
         id: cache-playwright

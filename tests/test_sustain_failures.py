@@ -160,6 +160,8 @@ class SustainSilentFailureTests(unittest.IsolatedAsyncioTestCase):
             rec = wd._fetch_detail_cxs(job)
             self.assertEqual(rec["published_date"], "2026-12-10")
             self.assertEqual(rec["application_deadline"], "2030-03-11")
+            info.update(location="London, UK", additionalLocations=["Hyderabad, India", "Mumbai", "Austin, TX"])
+            self.assertEqual(wd._fetch_detail_cxs(job)["location"], "Hyderabad, India; Mumbai")
             info.update(canApply=False)
             self.assertIsNone(wd._fetch_detail_cxs(job))
             info.update(canApply=True, endDate="2026-12-16")
