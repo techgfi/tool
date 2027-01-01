@@ -2651,6 +2651,15 @@ def crawl_company_site(
             s.close()
 
 
+def _is_error_status(status):
+    s = str(status or "")
+    return (
+        s.startswith(("http_", "circuit_open_", "oauth_"))
+        or s in {"error", "timeout", "ledger_error", "not_logged_in"}
+        or "_error_" in s
+    )
+
+
 class CreditTracker:
     """Tracks per-provider monthly API credits in Supabase (or in-memory during dry runs)."""
 
@@ -2665,6 +2674,7 @@ class CreditTracker:
             "snov": float(os.getenv("SNOV_MONTHLY_LIMIT", "50") or 50),
         }
         self.used = {k: 0.0 for k in self.limits}
+        self.external_remaining = {}
         self.last_status = {}
         self.run_spend = defaultdict(float)
         self.run_spend_detail = defaultdict(float)
@@ -2705,8 +2715,14 @@ class CreditTracker:
             self.last_status["ledger"] = "load_failed"
             print(f"::warning::Paid discovery paused. Could not load enrichment_api_usage ({type(exc).__name__})")
 
+    def cap_remaining(self, provider, available):
+        self.external_remaining[provider] = max(0.0, float(available))
+
     def remaining(self, provider):
-        return max(0.0, self.limits.get(provider, 0.0) - self.used.get(provider, 0.0))
+        local_rem = max(0.0, self.limits.get(provider, 0.0) - self.used.get(provider, 0.0))
+        if provider in self.external_remaining:
+            return min(local_rem, max(0.0, self.external_remaining[provider]))
+        return local_rem
 
     def can_spend(self, provider, cost=1.0):
         return self.available and 0 < cost <= self.remaining(provider)
@@ -2719,7 +2735,7 @@ class CreditTracker:
         """
         month = self._sync_month()
         if not self.can_spend(provider, cost):
-            if self.available:
+            if self.available and not _is_error_status(self.last_status.get(provider)):
                 self.last_status[provider] = "budget_exhausted"
             return False
         total = self.used[provider] + cost
@@ -2731,7 +2747,8 @@ class CreditTracker:
                 }).execute().data
                 if receipt is None or float(receipt) < 0:
                     self.used[provider] = self.limits[provider]
-                    self.last_status[provider] = "budget_exhausted"
+                    if not _is_error_status(self.last_status.get(provider)):
+                        self.last_status[provider] = "budget_exhausted"
                     return False
                 total = float(receipt)
                 if not cost <= total <= self.limits[provider]:
@@ -2742,6 +2759,8 @@ class CreditTracker:
                 print(f"::warning::Paid discovery paused. Credit reservation failed ({type(exc).__name__})")
                 return False
         self.used[provider] = total
+        if provider in self.external_remaining:
+            self.external_remaining[provider] = max(0.0, self.external_remaining[provider] - cost)
         self.run_spend[provider] += cost
         if endpoint:
             self.run_spend_detail[f"{provider}:{endpoint}"] += cost
@@ -2789,6 +2808,20 @@ class ApolloProvider:
             raise ValueError("max_org_enrich must be >= 0")
         self.max_org_enrich = cap
         self._org_enrich_calls = 0
+        self._org_enrich_target = 0
+        self.outcomes = Counter()
+        self.unbilled_or_failed_calls = 0
+        self._consecutive_match_failures = 0
+        self.match_circuit_open = False
+
+    def set_org_enrich_reserve(self, count):
+        self._org_enrich_target = max(0, min(self.max_org_enrich, int(count or 0)))
+
+    def _can_spend_match(self):
+        if self.disabled or self.match_circuit_open:
+            return False
+        org_left = max(0, self._org_enrich_target - self._org_enrich_calls)
+        return self.tracker.can_spend(self.name, 1.0) and self.tracker.remaining(self.name) >= org_left + 1.0
 
     def _headers(self):
         return {"X-Api-Key": self.api_key, "Content-Type": "application/json"}
@@ -2825,7 +2858,16 @@ class ApolloProvider:
 
     def _call(self, endpoint, payload, stage, *, paid=True):
         self._last_call_ok = False
-        if self.disabled or (paid and not self.tracker.spend(self.name, endpoint=endpoint)):
+        if self.disabled or (stage == "match" and self.match_circuit_open):
+            return {}
+        if paid and endpoint == "people/match" and not self._can_spend_match():
+            if not _is_error_status(self.tracker.last_status.get(self.name)):
+                if self.tracker.can_spend(self.name, 1.0):
+                    self.tracker.record_status(self.name, "org_reserve_active")
+                elif self.tracker.available:
+                    self.tracker.record_status(self.name, "budget_exhausted")
+            return {}
+        if paid and not self.tracker.spend(self.name, endpoint=endpoint):
             return {}
         get = endpoint == "organizations/enrich"
         if get:
@@ -2851,15 +2893,46 @@ class ApolloProvider:
             if paid and (response.status_code == 200 or (response.status_code == 404 and stage == "org")):
                 self.last_call_attempted = True
             if response.status_code != 200:
+                self.outcomes[f"http_{response.status_code}"] += 1
+                if paid:
+                    self.unbilled_or_failed_calls += 1
                 if response.status_code in {401, 402, 403, 429}:
                     self.disabled = True
+                if stage == "match":
+                    self._consecutive_match_failures += 1
+                    if self._consecutive_match_failures >= 5:
+                        self.match_circuit_open = True
+                        self.tracker.record_status(self.name, f"circuit_open_{response.status_code}_{stage}")
+                        print(
+                            f"::warning::Apollo people/match circuit opened after "
+                            f"{self._consecutive_match_failures} consecutive failures (last=http_{response.status_code})"
+                        )
+                        return {}
                 self.tracker.record_status(self.name, f"http_{response.status_code}_{stage}")
                 return {}
             result = response.json()
             self._last_call_ok = True
+            if stage == "match":
+                self._consecutive_match_failures = 0
+            else:
+                self.outcomes[f"200_{stage}"] += 1
             self.tracker.record_status(self.name, "ok")
             return result if isinstance(result, dict) else {}
         except (requests.RequestException, ValueError) as exc:
+            err_key = "timeout" if isinstance(exc, requests.Timeout) else "error"
+            self.outcomes[err_key] += 1
+            if paid:
+                self.unbilled_or_failed_calls += 1
+            if stage == "match":
+                self._consecutive_match_failures += 1
+                if self._consecutive_match_failures >= 5:
+                    self.match_circuit_open = True
+                    self.tracker.record_status(self.name, f"circuit_open_{err_key}_{stage}")
+                    print(
+                        f"::warning::Apollo people/match circuit opened after "
+                        f"{self._consecutive_match_failures} consecutive failures (last={err_key})"
+                    )
+                    return {}
             self.tracker.record_status(self.name, f"{stage}_error_{type(exc).__name__}")
             return {}
 
@@ -2872,14 +2945,24 @@ class ApolloProvider:
         else:
             return None
         data = self._call("people/match", payload, "match")
+        if not self._last_call_ok:
+            return None
         person = data.get("person") or {}
-        if not person or data.get("match_confidence") in {"none", "low"}:
+        if data.get("match_confidence") in {"none", "low"}:
+            self.outcomes["200_low_conf"] += 1
+            return None
+        if not person:
+            self.outcomes["200_no_email"] += 1
             return None
         if person_id and person.get("id") and person["id"] != person_id:
+            self.outcomes["200_low_conf"] += 1
             return None
         if name and not _same_person_name(person.get("name"), name):
+            self.outcomes["200_low_conf"] += 1
             return None
-        return self._candidate(person, domain)
+        cand = self._candidate(person, domain)
+        self.outcomes["200_email" if cand else "200_no_email"] += 1
+        return cand
 
     @staticmethod
     def _candidate(person, domain):
@@ -2905,7 +2988,8 @@ class ApolloProvider:
         self.last_call_depts = []
         self.last_call_managers = []
         if not self.tracker.can_spend(self.name):
-            self.tracker.record_status(self.name, "budget_exhausted")
+            if not _is_error_status(self.tracker.last_status.get(self.name)):
+                self.tracker.record_status(self.name, "budget_exhausted")
             return None, None, []
         if not self.check_health():
             return None, None, []
@@ -2921,13 +3005,15 @@ class ApolloProvider:
         if employee_count and bounds and not bounds["employee_min"] <= employee_count <= bounds["employee_max"]:
             return employee_count, company_li, []
         role = classify_size(employee_count)[1] if employee_count else target_role
-        if role == "unknown" or self.disabled or not self.tracker.can_spend(self.name):
+        if role == "unknown" or not self._can_spend_match():
             return employee_count, company_li, []
 
         results = []
         attempts = 0
         if role == "hiring_manager":
             for name in manager_names[:2]:
+                if not self._can_spend_match():
+                    break
                 attempts += 1
                 person = self._reveal(domain, name=name)
                 if self._last_call_ok:
@@ -2935,7 +3021,7 @@ class ApolloProvider:
                     self.last_call_managers.append(name)
                 if person and role_category(person.get("title")) not in {"recruiter", "hr"}:
                     results.append(person)
-        if attempts >= 2 or results or self.disabled or not self.tracker.can_spend(self.name):
+        if attempts >= 2 or results or not self._can_spend_match():
             return employee_count, company_li, results
 
         titles = search_titles(role, departments, reporting_titles)
@@ -2957,6 +3043,7 @@ class ApolloProvider:
         # for a family that the first match already covers.
         covered = set()
         reveal_failed = False
+        any_reveal_ok = False
         for person in sorted(candidates, key=lambda p: provider_rank(p, departments, reporting_titles)):
             functions = {d for d in departments if department_match(person.get("title"), [d])}
             if results and (role == "founder" or not functions - covered):
@@ -2965,19 +3052,21 @@ class ApolloProvider:
             if not match:
                 if attempts >= 2:
                     break
-                if not self.tracker.can_spend(self.name) or self.disabled:
+                if not self._can_spend_match():
                     reveal_failed = True
                     break
                 if not person.get("id"):
                     continue
                 attempts += 1
                 match = self._reveal(domain, person_id=person["id"])
-                if not self._last_call_ok:
+                if self._last_call_ok:
+                    any_reveal_ok = True
+                else:
                     reveal_failed = True
             if match and matches_target(match.get("title"), role, departments):
                 results.append(match)
                 covered.update(functions)
-        if search_ok and not reveal_failed:
+        if (search_ok and not reveal_failed) or any_reveal_ok:
             self.last_call_attempted = True
             if role == "hiring_manager":
                 self.last_call_depts = list(departments)
@@ -2997,10 +3086,73 @@ class HunterProvider:
         self.last_call_attempted = False
         self.last_call_depts = []
         self.last_call_managers = []
+        self.errors = Counter()
+        self.account_info = {}
+        self._account_synced = False
+        self._split_remaining = None
+
+    def sync_account(self):
+        """Sync real remaining credits and reset_date via free GET /v2/account once per run."""
+        if self.disabled or self._account_synced:
+            return self.account_info
+        self._account_synced = True
+        try:
+            resp = self.session.get(
+                f"{self.BASE}/account", headers={"X-API-KEY": self.api_key},
+                timeout=10, allow_redirects=False,
+            )
+            if resp.status_code != 200:
+                self.account_info = {"ok": False, "status": f"http_{resp.status_code}"}
+                return self.account_info
+            data = (resp.json() or {}).get("data")
+            if not isinstance(data, dict):
+                self.account_info = {"ok": False, "status": "invalid_response"}
+                return self.account_info
+            reset_date = data.get("reset_date")
+            reqs = data.get("requests") if isinstance(data.get("requests"), dict) else {}
+            info = {"ok": True, "status": "ok", "reset_date": reset_date}
+            def _rem(block):
+                if not isinstance(block, dict) or block.get("available") is None:
+                    return None
+                return max(0.0, float(block["available"]) - float(block.get("used") or 0))
+            if (rem := _rem(reqs.get("credits"))) is not None:
+                info["remaining"] = round(rem, 2)
+                info["source"] = "requests.credits"
+                self.tracker.cap_remaining(self.name, rem)
+            elif (rem := _rem(data.get("calls"))) is not None:
+                info["remaining"] = round(rem, 2)
+                info["source"] = "calls"
+                self.tracker.cap_remaining(self.name, rem)
+            else:
+                s_rem = _rem(reqs.get("searches"))
+                v_rem = _rem(reqs.get("verifications"))
+                if s_rem is not None or v_rem is not None:
+                    info["source"] = "requests.split"
+                    self._split_remaining = {}
+                    if s_rem is not None:
+                        info["searches_remaining"] = round(s_rem, 2)
+                        info["remaining"] = round(s_rem, 2)
+                        self._split_remaining["domain-search"] = s_rem
+                    if v_rem is not None:
+                        info["verifications_remaining"] = round(v_rem, 2)
+                        self._split_remaining["email-verifier"] = v_rem
+                    if v_rem is None and s_rem is not None:
+                        self.tracker.cap_remaining(self.name, s_rem)
+            self.account_info = info
+            return info
+        except (requests.RequestException, ValueError, TypeError) as exc:
+            self.account_info = {"ok": False, "status": f"error_{type(exc).__name__}"}
+            return self.account_info
 
     def _lookup(self, endpoint, cost, params):
         self._last_call_ok = False
-        if self.disabled or not self.tracker.spend(self.name, cost, endpoint=endpoint):
+        if self.disabled:
+            return {}
+        if self._split_remaining is not None and endpoint in self._split_remaining and self._split_remaining[endpoint] < cost:
+            if not _is_error_status(self.tracker.last_status.get(self.name)):
+                self.tracker.record_status(self.name, "budget_exhausted")
+            return {}
+        if not self.tracker.spend(self.name, cost, endpoint=endpoint):
             return {}
         try:
             resp = self.session.get(
@@ -3016,15 +3168,19 @@ class HunterProvider:
                     timeout=15, allow_redirects=False,
                 )
             if resp.status_code != 200:
+                self.errors[f"http_{resp.status_code}"] += 1
                 if resp.status_code in {401, 402, 403, 429}:
                     self.disabled = True
                 self.tracker.record_status(self.name, f"http_{resp.status_code}_{endpoint}")
                 return {}
             data = (resp.json() or {}).get("data") or {}
             self._last_call_ok = True
+            if self._split_remaining is not None and endpoint in self._split_remaining:
+                self._split_remaining[endpoint] = max(0.0, self._split_remaining[endpoint] - cost)
             self.tracker.record_status(self.name, "ok" if data else "ok_empty")
             return data
         except (requests.RequestException, ValueError) as exc:
+            self.errors["timeout" if isinstance(exc, requests.Timeout) else "error"] += 1
             self.tracker.record_status(self.name, f"error_{type(exc).__name__}")
             return {}
 
@@ -3087,6 +3243,7 @@ class SnovProvider:
         self.last_call_attempted = False
         self.last_call_depts = []
         self.last_call_managers = []
+        self.errors = Counter()
 
     def _get_token(self):
         if self._token:
@@ -3174,10 +3331,12 @@ class SnovProvider:
                     return {}
             self.tracker.record_status(self.name, "poll_timeout")
         except (requests.RequestException, ValueError) as exc:
+            self.errors["timeout" if isinstance(exc, requests.Timeout) else "error"] += 1
             self.tracker.record_status(self.name, f"error_{type(exc).__name__}")
         return {}
 
     def _error(self, code, stage):
+        self.errors[f"http_{code}"] += 1
         if code in {401, 402, 403, 429}:
             self.disabled = True
         self.tracker.record_status(self.name, f"http_{code}_{stage}")
@@ -3554,8 +3713,12 @@ def _should_process_domain(
     return _is_stale(existing, refresh_days, now)
 
 
+def _is_new_priority_domain(info):
+    return bool(info.get("has_new_job"))
+
+
 def _domain_priority_key(item):
-    """Spend limited credits where they convert best: named JD -> <30 -> 30-300 -> >300 -> unknown."""
+    """Prioritize today's new jobs first, then named JD -> <30 -> 30-300 -> >300 -> unknown."""
     dom, info = item
     existing = info.get("existing") or {}
     bucket = company_size(existing)[0]
@@ -3566,7 +3729,7 @@ def _domain_priority_key(item):
         3 if bucket == "enterprise_gt300" else
         4
     )
-    return (tier, -info.get("uncovered", 0), -info["jobs_30d"], dom)
+    return (0 if _is_new_priority_domain(info) else 1, tier, -info.get("uncovered", 0), -info["jobs_30d"], dom)
 
 
 def write_summary(summary, path):
@@ -4942,7 +5105,9 @@ def enrich_company(
 
 
 def group_jobs_by_domain(jobs, today=None):
-    cutoff_30d = ((today or date.today()) - timedelta(days=30)).isoformat()
+    ref_today = today or date.today()
+    cutoff_30d = (ref_today - timedelta(days=30)).isoformat()
+    cutoff_new = (ref_today - timedelta(days=1)).isoformat()
     groups = {}
     skipped_no_domain = 0
     for j in jobs:
@@ -4970,6 +5135,7 @@ def group_jobs_by_domain(jobs, today=None):
                 "company_website": clean_site,
                 "source_table": j.get("source_table"),
                 "jobs_30d": 0,
+                "has_new_job": False,
                 "departments": set(),
                 "company_description": set(), "job_description": set(), "openings": [],
                 "listing_bands": set(), "job_titles": set(),
@@ -4978,6 +5144,8 @@ def group_jobs_by_domain(jobs, today=None):
         pub = str(j.get("published_at") or "")[:10]
         if not pub or pub >= cutoff_30d:
             g["jobs_30d"] += 1
+        if pub and pub >= cutoff_new:
+            g["has_new_job"] = True
         if j.get("title"):
             g["job_titles"].add(j["title"].strip().casefold())
         if j.get("department"):
@@ -5482,7 +5650,9 @@ def _run_enrichment_core(
         for cached in cached_jds:
             _merge_llm_jd(*cached)
 
-        ready_by_vol = sorted(ready_todo, key=lambda pair: (-pair[1]["jobs_30d"], pair[0]))
+        ready_by_vol = sorted(
+            ready_todo, key=lambda pair: (0 if _is_new_priority_domain(pair[1]) else 1, -pair[1]["jobs_30d"], pair[0])
+        )
         llm_site_done = set()
 
         def _try_llm_site(dom, info):
@@ -5522,7 +5692,8 @@ def _run_enrichment_core(
         amb_seen_email = set()
         amb_per_dom = Counter()
         for dom, amb_em, j, jd_row, raw in sorted(
-            ambiguous_jd_items, key=lambda item: (-groups[item[0]]["jobs_30d"], item[0])
+            ambiguous_jd_items,
+            key=lambda item: (0 if _is_new_priority_domain(groups[item[0]]) else 1, -groups[item[0]]["jobs_30d"], item[0]),
         ):
             if not _llm_budget_left() or time.monotonic() >= llm_deadline:
                 break
@@ -5559,7 +5730,9 @@ def _run_enrichment_core(
         cl_by_dom = defaultdict(list)
         for dom, j, jd_row, raw in contactless_jd_items:
             cl_by_dom[dom].append((j, jd_row, raw))
-        dom_order = sorted(cl_by_dom, key=lambda d: (-groups[d]["jobs_30d"], d))
+        dom_order = sorted(
+            cl_by_dom, key=lambda d: (0 if _is_new_priority_domain(groups[d]) else 1, -groups[d]["jobs_30d"], d)
+        )
         round_idx = 0
         while dom_order and _llm_budget_left() and time.monotonic() < llm_deadline:
             next_order = []
@@ -5644,6 +5817,16 @@ def _run_enrichment_core(
         prepared_ctxs.append((dom, info, ctx))
 
     # Step 3b: Sequential paid discovery + incremental DB flush per domain.
+    # Reserve Apollo organizations/enrich budget for unresolved domains before people/match runs.
+    if apollo and not getattr(apollo, "disabled", False) and hasattr(apollo, "set_org_enrich_reserve"):
+        missing_hc_todo = sum(
+            1 for _, inf, ctx in prepared_ctxs
+            if not inf.get("web_only_refresh")
+            and ctx.get("target_role") == "unknown"
+            and ctx.get("headcount_source") != "conflict"
+            and ctx.get("mx_valid") is not False
+        )
+        apollo.set_org_enrich_reserve(missing_hc_todo)
     # If the deadline hits mid-run, still persist any ctx that gained paid Hunter verdicts in 3a.
     for dom, info, ctx in prepared_ctxs:
         timed_out = run_deadline is not None and time.monotonic() >= run_deadline
@@ -5869,6 +6052,166 @@ def _run_enrichment_core(
         else:
             headcount_miss_reasons["free_hc_skipped_or_error"] += 1
 
+    raw_ap_outcomes = getattr(apollo, "outcomes", None)
+    apollo_outcomes = dict(raw_ap_outcomes) if isinstance(raw_ap_outcomes, dict) else {}
+    raw_ap_unbilled = getattr(apollo, "unbilled_or_failed_calls", 0)
+    apollo_unbilled = raw_ap_unbilled if isinstance(raw_ap_unbilled, int) and not isinstance(raw_ap_unbilled, bool) else 0
+    apollo_non_200 = {k: v for k, v in apollo_outcomes.items() if k.startswith("http_") or k in {"timeout", "error"}}
+    if apollo_non_200:
+        print(
+            f"::warning::Apollo non-200/error outcomes: {json.dumps(apollo_non_200, sort_keys=True)} "
+            f"(unbilled_or_failed_calls={apollo_unbilled})"
+        )
+    raw_hu_errors = getattr(hunter, "errors", None)
+    hunter_errors = dict(raw_hu_errors) if isinstance(raw_hu_errors, dict) else {}
+    raw_sn_errors = getattr(snov, "errors", None)
+    snov_errors = dict(raw_sn_errors) if isinstance(raw_sn_errors, dict) else {}
+    raw_hu_account = getattr(hunter, "account_info", None)
+    hunter_account = dict(raw_hu_account) if isinstance(raw_hu_account, dict) else {}
+
+    cutoff_new = (today - timedelta(days=1)).isoformat()
+    new_pairs = [
+        (job, jd, pr) for job, jd, pr in zip(jobs, jd_rows, primary_rows)
+        if str(job.get("published_at") or "")[:10] >= cutoff_new
+    ]
+    new_total = len(new_pairs)
+    new_no_jc = sum(
+        1 for job, _, pr in new_pairs
+        if not pr.get("match_status") or company_domain(job.get("company_website")) in failed_domains
+    )
+    new_target_ver = new_review_ver = 0
+    new_miss = Counter({"missing_headcount": 0, "missing_contact": 0, "restricted": 0})
+    for _, jd, pr in new_pairs:
+        is_rest = bool(pr.get("restricted") or pr.get("recipient_restricted"))
+        if is_rest:
+            new_miss["restricted"] += 1
+            continue
+        if pr.get("primary_email") and pr.get("primary_email_verified") == "verified":
+            new_target_ver += 1
+        elif (
+            (pr.get("review_email") and pr.get("primary_email_verified") == "verified")
+            or any(
+                ac.get("review_email") and ac.get("primary_email_verified") == "verified"
+                for ac in (jd["outreach"].get("additional_contacts") or ())
+            )
+        ):
+            new_review_ver += 1
+        elif pr.get("match_status") == "missing_headcount" or pr.get("target_role") == "unknown":
+            new_miss["missing_headcount"] += 1
+        else:
+            new_miss["missing_contact"] += 1
+    new_ver_total = new_target_ver + new_review_ver
+
+    verified_added = Counter()
+    paid_prov_names = {"apollo", "hunter", "snov", "getprospect"}
+    for r in results:
+        old = existing_map.get(r["domain"]) or {}
+        old_checks = (old.get("discovery") or {}).get("checks") or {}
+        old_verified = set()
+        if (oe := _clean_email(old.get("primary_email"))) and _norm_check_status(old_checks.get(oe, old.get("primary_email_verified"))) == "verified":
+            old_verified.add(oe)
+        for oc in company_candidates(old):
+            if (oe := _clean_email(oc.get("email"))) and _norm_check_status(old_checks.get(oe, oc.get("email_status"))) == "verified":
+                old_verified.add(oe)
+        new_checks = (r.get("discovery") or {}).get("checks") or {}
+        seen_em = set()
+        entries = list(company_candidates(r))
+        if r.get("primary_email"):
+            entries.insert(0, {
+                "email": r.get("primary_email"),
+                "email_status": r.get("primary_email_verified"),
+                "provider": r.get("source_provider"),
+            })
+        for c in entries:
+            em = _clean_email(c.get("email"))
+            if not em or em in seen_em or em in old_verified:
+                continue
+            if _norm_check_status(new_checks.get(em, c.get("email_status"))) != "verified":
+                continue
+            seen_em.add(em)
+            prov = str(c.get("provider") or "free").lower()
+            verified_added[prov if prov in paid_prov_names else "free"] += 1
+
+    provider_yield_delta = {
+        "apollo": {
+            "credits_or_attempts": round(tracker.run_spend.get("apollo", 0.0), 2) if tracker else 0.0,
+            "verified_emails_added": verified_added.get("apollo", 0),
+            "http_errors_by_code": apollo_non_200,
+        },
+        "hunter": {
+            "credits_or_attempts": round(tracker.run_spend.get("hunter", 0.0), 2) if tracker else 0.0,
+            "verified_emails_added": verified_added.get("hunter", 0),
+            "http_errors_by_code": hunter_errors,
+        },
+        "snov": {
+            "credits_or_attempts": round(tracker.run_spend.get("snov", 0.0), 2) if tracker else 0.0,
+            "verified_emails_added": verified_added.get("snov", 0),
+            "http_errors_by_code": snov_errors,
+        },
+    }
+    if getprospect or verified_added.get("getprospect"):
+        provider_yield_delta["getprospect"] = {
+            "credits_or_attempts": sum((usage.attempts.get(k, 0) if usage else 0) for k in ("getprospect_find", "getprospect_verify")),
+            "verified_emails_added": verified_added.get("getprospect", 0),
+            "http_errors_by_code": {},
+        }
+    if verified_added.get("free"):
+        provider_yield_delta["free"] = {
+            "credits_or_attempts": 0,
+            "verified_emails_added": verified_added["free"],
+            "http_errors_by_code": {},
+        }
+    for wk in ("tinysearch", "exa", "tavily"):
+        if usage and usage.attempts.get(wk):
+            provider_yield_delta[wk] = {
+                "credits_or_attempts": usage.attempts[wk],
+                "verified_emails_added": 0,
+                "http_errors_by_code": {
+                    k.split(":", 1)[1]: v for k, v in web_disc_status_counts.items()
+                    if k.startswith(f"{wk}:") and k.split(":", 1)[1] not in {"ok", "no_results"}
+                },
+            }
+
+    budget_health = {
+        "apollo": {
+            "remaining_local": round(tracker.remaining("apollo"), 2) if tracker else None,
+            "unbilled_or_failed_calls": apollo_unbilled,
+            "circuit_open": bool(getattr(apollo, "match_circuit_open", False)) if apollo and isinstance(getattr(apollo, "match_circuit_open", False), bool) else False,
+            "outcomes": apollo_outcomes,
+        },
+        "hunter": {
+            "remaining_local": round(tracker.remaining("hunter"), 2) if tracker else None,
+            **(
+                {
+                    "real_remaining": hunter_account.get("remaining"),
+                    "reset_date": hunter_account.get("reset_date"),
+                    "account_ok": hunter_account.get("ok"),
+                    "account_status": hunter_account.get("status"),
+                    **({"searches_remaining": hunter_account["searches_remaining"]} if "searches_remaining" in hunter_account else {}),
+                    **({"verifications_remaining": hunter_account["verifications_remaining"]} if "verifications_remaining" in hunter_account else {}),
+                }
+                if hunter_account else {}
+            ),
+        },
+    }
+    daily_feedback = {
+        "new_jobs_24h": new_total,
+        "new_jobs_no_jc": new_no_jc,
+        "new_jobs_with_verified_email": {
+            "total": new_ver_total,
+            "target": new_target_ver,
+            "review": new_review_ver,
+        },
+        "new_jobs_verified_pct": {
+            "total": round(100.0 * new_ver_total / new_total, 1) if new_total else 0.0,
+            "target": round(100.0 * new_target_ver / new_total, 1) if new_total else 0.0,
+            "review": round(100.0 * new_review_ver / new_total, 1) if new_total else 0.0,
+        },
+        "new_jobs_miss_breakdown": dict(new_miss),
+        "provider_yield_delta": provider_yield_delta,
+        "budget_health": budget_health,
+    }
+
     summary = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "dry_run": bool(dry_run),
@@ -5959,8 +6302,12 @@ def _run_enrichment_core(
         },
         "credits_spent_this_run": dict(tracker.run_spend) if tracker else {},
         "credits_by_endpoint": dict(tracker.run_spend_detail) if tracker else {},
+        "apollo_outcomes": apollo_outcomes,
+        "apollo_unbilled_or_failed_calls": apollo_unbilled,
+        "daily_feedback": daily_feedback,
         "provider_status": dict(tracker.last_status) if tracker else {},
     }
+    print(f"DAILY_FEEDBACK_JSON={json.dumps(daily_feedback, sort_keys=True)}")
     if summary_out:
         write_summary(summary, summary_out)
     return results, jd_rows, summary
@@ -6111,6 +6458,8 @@ def run_pipeline(args, db=None):
             max_org_enrich=getattr(args, "apollo_max_org_enrich", None),
         )
         hunter = HunterProvider(os.getenv("HUNTER_API_KEY"), tracker)
+        if not hunter.disabled:
+            hunter.sync_account()
         snov = SnovProvider(os.getenv("SNOV_CLIENT_ID"), os.getenv("SNOV_CLIENT_SECRET"), tracker)
 
     _, _, summary = _run_enrichment_core(

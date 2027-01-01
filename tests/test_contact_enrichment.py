@@ -3970,6 +3970,272 @@ class TestReliabilityFixes(unittest.TestCase):
             ce.run_pipeline(args, db=mock_db)
         self.assertEqual(load_descs.call_args.args[1], sub_jobs)
 
+    def test_apollo_outcomes_circuit_breaker_partial_fix_and_status_preserved(self):
+        # 1. Exact outcome counters + unbilled_or_failed_calls + partial-failure stamp.
+        tracker = ce.CreditTracker(dry_run=True, limits={"apollo": 10})
+        sess = MagicMock()
+        sess.get.return_value = _fake_resp(200, {"is_logged_in": True})
+        sess.post.side_effect = [
+            _fake_resp(200, {"people": [
+                {"id": "p1", "title": "VP Sales", "has_email": True, "organization": {"primary_domain": "acme.io"}},
+                {"id": "p2", "title": "Director Marketing", "has_email": True, "organization": {"primary_domain": "acme.io"}},
+            ]}),
+            _fake_resp(200, {"match_confidence": "high", "person": {
+                "id": "p1", "name": "Jane Doe", "title": "VP Sales", "email": "jane@acme.io",
+                "email_status": "verified", "organization": {"primary_domain": "acme.io"},
+            }}),
+            _fake_resp(500, {}),
+        ]
+        ap = ce.ApolloProvider("ak", tracker, session=sess)
+        _, _, found = ap.enrich("acme.io", "hiring_manager", departments=["Sales", "Marketing"])
+        self.assertEqual(len(found), 1)
+        self.assertTrue(ap.last_call_attempted)
+        self.assertEqual(ap.last_call_depts, ["Sales", "Marketing"])
+        self.assertEqual(ap.outcomes["200_email"], 1)
+        self.assertEqual(ap.outcomes["http_500"], 1)
+        self.assertEqual(ap.unbilled_or_failed_calls, 1)
+        self.assertFalse(ap.match_circuit_open)
+
+        # 2. 200_low_conf and 200_no_email counters.
+        sess.post.side_effect = [
+            _fake_resp(200, {"match_confidence": "low", "person": {"name": "X"}}),
+            _fake_resp(200, {"match_confidence": "high", "person": {"name": "Y", "title": "VP Sales"}}),
+        ]
+        self.assertIsNone(ap._reveal("acme.io", person_id="p3"))
+        self.assertIsNone(ap._reveal("acme.io", person_id="p4"))
+        self.assertEqual(ap.outcomes["200_low_conf"], 1)
+        self.assertEqual(ap.outcomes["200_no_email"], 1)
+
+        # 3. Five consecutive non-200 / exception people/match calls open the circuit breaker,
+        # without disabling organizations/enrich or overwriting the error status with budget_exhausted.
+        tr_cb = ce.CreditTracker(dry_run=True, limits={"apollo": 6})
+        s_cb = MagicMock()
+        s_cb.get.side_effect = [
+            _fake_resp(200, {"is_logged_in": True}),
+            _fake_resp(200, {"organization": {"estimated_num_employees": 120, "primary_domain": "unk.io"}}),
+        ]
+        s_cb.post.side_effect = [
+            _fake_resp(422, {}),
+            _fake_resp(500, {}),
+            ce.requests.Timeout("slow"),
+            _fake_resp(404, {}),
+            _fake_resp(500, {}),
+        ]
+        cb = ce.ApolloProvider("ak", tr_cb, session=s_cb)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            for i in range(6):
+                cb._reveal("acme.io", person_id=f"id{i}")
+        self.assertTrue(cb.match_circuit_open)
+        self.assertFalse(cb.disabled)
+        self.assertEqual(s_cb.post.call_count, 5)
+        self.assertEqual(cb.outcomes["http_422"], 1)
+        self.assertEqual(cb.outcomes["http_500"], 2)
+        self.assertEqual(cb.outcomes["http_404"], 1)
+        self.assertEqual(cb.outcomes["timeout"], 1)
+        self.assertEqual(cb.unbilled_or_failed_calls, 5)
+        self.assertIn("circuit opened", buf.getvalue())
+        self.assertEqual(tr_cb.last_status["apollo"], "circuit_open_500_match")
+        # Even when spend is refused for insufficient balance, budget_exhausted must NOT overwrite error status.
+        self.assertFalse(tr_cb.spend("apollo", 2.0))
+        self.assertEqual(tr_cb.last_status["apollo"], "circuit_open_500_match")
+        tr_cb.limits["apollo"] = 10.0
+        # organizations/enrich still runs after match circuit opens.
+        emp, _, cands = cb.enrich("unk.io", "unknown")
+        self.assertEqual((emp, cands), (120, []))
+
+    def test_new_jobs_prioritized_first_and_org_enrich_not_starved(self):
+        # _domain_priority_key places today's new published jobs ahead of old enterprise/manager backlog.
+        old_mgr = ("oldmgr.io", {"jobs_30d": 50, "manager_names": ["Boss"], "has_new_job": False, "existing": {"employee_count": 50}})
+        old_ent = ("oldent.io", {"jobs_30d": 40, "manager_names": [], "has_new_job": False, "existing": {"employee_count": 500}})
+        new_unk = ("newunk.io", {"jobs_30d": 1, "manager_names": [], "has_new_job": True, "existing": {}})
+        ordered = [d for d, _ in sorted([old_mgr, old_ent, new_unk], key=ce._domain_priority_key)]
+        self.assertEqual(ordered, ["newunk.io", "oldmgr.io", "oldent.io"])
+
+        # load_live_jobs must NOT select created_at (absent on public.jobs_uploadable_wp).
+        captured_select = []
+        fake_q = MagicMock()
+        def _record_select(cols):
+            captured_select.append(cols)
+            return fake_q
+        fake_q.select.side_effect = _record_select
+        fake_q.eq.return_value = fake_q
+        fake_q.order.return_value = fake_q
+        fake_q.gte.return_value = fake_q
+        fake_db = MagicMock()
+        fake_db.table.return_value = fake_q
+        with patch.object(ce, "_fetch_all_rows", side_effect=lambda fn: (fn(), [])[1]):
+            ce.load_live_jobs(fake_db)
+        self.assertEqual(len(captured_select), 1)
+        self.assertNotIn("created_at", captured_select[0])
+
+        # In _run_enrichment_core, org_enrich reserve protects unknown domains from people/match draining balance to 0.
+        now = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+        jobs = [
+            {"source_table": "jobs", "job_id": 1, "company_name": "Ent", "company_website": "https://ent.io", "title": "Solar Engineer", "published_at": "2026-12-20", "is_synced": True},
+            {"source_table": "jobs", "job_id": 2, "company_name": "Luminous", "company_website": "https://luminous.io", "title": "ESG Analyst", "published_at": "2027-01-01", "is_synced": True},
+        ]
+        existing = {
+            "ent.io": {
+                "domain": "ent.io", "employee_count": 500, "headcount_source": "jsonld",
+                "mx_valid": True, "enriched_at": "2026-09-01T00:00:00+00:00",
+                "discovery": {"version": 3, "headcount_claims": {"jsonld": [500]}},
+            },
+        }
+        # Only 1 credit left: luminous.io (new + unknown) MUST get organizations/enrich, ent.io gets 0.
+        tracker = ce.CreditTracker(dry_run=True, limits={"apollo": 1.0})
+        sess = MagicMock()
+        sess.get.side_effect = [
+            _fake_resp(200, {"is_logged_in": True}),
+            _fake_resp(200, {"organization": {"estimated_num_employees": 1200, "primary_domain": "luminous.io"}}),
+        ]
+        apollo = ce.ApolloProvider("ak", tracker, session=sess, max_org_enrich=10)
+        with patch.object(ce, "check_mx_details", return_value=(True, "Google", [])), redirect_stdout(io.StringIO()):
+            res, _, summary = ce._run_enrichment_core(
+                jobs, {}, existing,
+                dry_run=True, skip_site_crawl=True, skip_wikidata=True,
+                skip_free_headcount=True, skip_web_discovery=True, skip_llm=True, max_workers=1,
+                apollo=apollo, tracker=tracker, today=now.date(), now=now,
+            )
+        self.assertEqual(summary["credits_by_endpoint"].get("apollo:organizations/enrich"), 1.0)
+        self.assertEqual(summary["credits_by_endpoint"].get("apollo:people/match", 0.0), 0.0)
+        lum = next(r for r in res if r["domain"] == "luminous.io")
+        self.assertEqual(lum["employee_count"], 1200)
+
+        # Even when ent.io runs ahead of an OLD unknown domain with 2 credits total, reserve keeps 1 credit for org enrich.
+        jobs2 = [
+            {"source_table": "jobs", "job_id": 1, "company_name": "Ent", "company_website": "https://ent.io", "title": "Sales Manager", "published_at": "2026-12-20", "is_synced": True},
+            {"source_table": "jobs", "job_id": 2, "company_name": "Unk", "company_website": "https://unk.io", "title": "ESG Analyst", "published_at": "2026-12-20", "is_synced": True},
+        ]
+        tracker2 = ce.CreditTracker(dry_run=True, limits={"apollo": 2.0})
+        sess2 = MagicMock()
+        sess2.get.side_effect = [
+            _fake_resp(200, {"is_logged_in": True}),
+            _fake_resp(200, {"organization": {"estimated_num_employees": 80, "primary_domain": "unk.io"}}),
+        ]
+        sess2.post.side_effect = [
+            _fake_resp(200, {"people": [{"id": "e1", "title": "VP Sales", "has_email": True, "organization": {"primary_domain": "ent.io"}}]}),
+            _fake_resp(200, {"match_confidence": "low", "person": {}}),
+        ]
+        apollo2 = ce.ApolloProvider("ak", tracker2, session=sess2, max_org_enrich=10)
+        with patch.object(ce, "check_mx_details", return_value=(True, "Google", [])), redirect_stdout(io.StringIO()):
+            _, _, summary2 = ce._run_enrichment_core(
+                jobs2, {}, existing,
+                dry_run=True, skip_site_crawl=True, skip_wikidata=True,
+                skip_free_headcount=True, skip_web_discovery=True, skip_llm=True, max_workers=1,
+                apollo=apollo2, tracker=tracker2, today=now.date(), now=now,
+            )
+        self.assertEqual(summary2["credits_by_endpoint"].get("apollo:people/match"), 1.0)
+        self.assertEqual(summary2["credits_by_endpoint"].get("apollo:organizations/enrich"), 1.0)
+
+    def test_hunter_sync_account_clamps_spend_and_handles_errors(self):
+        # Unified calls payload clamps local 50 to real remaining (50 - 48 = 2).
+        tr = ce.CreditTracker(dry_run=True, limits={"hunter": 50.0})
+        s = MagicMock()
+        s.get.return_value = _fake_resp(200, {
+            "data": {"reset_date": "2027-01-15", "calls": {"available": 50, "used": 48}}
+        })
+        h = ce.HunterProvider("hk", tr, session=s)
+        info = h.sync_account()
+        self.assertTrue(info["ok"])
+        self.assertEqual(info["remaining"], 2.0)
+        self.assertEqual(info["reset_date"], "2027-01-15")
+        self.assertEqual(tr.remaining("hunter"), 2.0)
+        self.assertEqual(tr.limits["hunter"], 50.0)
+        self.assertTrue(tr.spend("hunter", 2.0))
+        self.assertEqual(tr.remaining("hunter"), 0.0)
+        self.assertFalse(tr.spend("hunter", 1.0))
+
+        # Split requests.searches / requests.verifications tracks independently.
+        tr_split = ce.CreditTracker(dry_run=True, limits={"hunter": 50.0})
+        s_split = MagicMock()
+        s_split.get.side_effect = [
+            _fake_resp(200, {"data": {"reset_date": "2027-02-01", "requests": {
+                "searches": {"available": 25, "used": 25},
+                "verifications": {"available": 50, "used": 49},
+            }}}),
+            _fake_resp(200, {"data": {"status": "valid"}}),
+        ]
+        h_split = ce.HunterProvider("hk", tr_split, session=s_split)
+        split_info = h_split.sync_account()
+        self.assertEqual(split_info["searches_remaining"], 0.0)
+        self.assertEqual(split_info["verifications_remaining"], 1.0)
+        self.assertEqual(h_split.enrich("acme.io", "founder"), [])
+        self.assertEqual(h_split.verify_email("ava@acme.io"), "valid")
+
+        # 404 or network error does not crash or disable Hunter.
+        s_err = MagicMock()
+        s_err.get.return_value = _fake_resp(404, {})
+        h_err = ce.HunterProvider("hk", ce.CreditTracker(dry_run=True, limits={"hunter": 10.0}), session=s_err)
+        err_info = h_err.sync_account()
+        self.assertFalse(err_info["ok"])
+        self.assertEqual(err_info["status"], "http_404")
+        self.assertFalse(h_err.disabled)
+
+    def test_daily_feedback_summary_and_log_line(self):
+        now = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+        jobs = [
+            {
+                "source_table": "jobs", "job_id": 1, "company_name": "Alpha",
+                "company_website": "https://alpha.io", "title": "Solar Engineer",
+                "published_at": "2027-01-01", "is_synced": True,
+            },
+            {
+                "source_table": "jobs", "job_id": 2, "company_name": "Beta",
+                "company_website": "https://beta.io", "title": "ESG Analyst",
+                "published_at": "2027-01-01", "is_synced": True,
+            },
+            {
+                "source_table": "jobs", "job_id": 3, "company_name": "Gamma",
+                "company_website": "https://gamma.io", "title": "Policy Lead",
+                "published_at": "2026-12-10", "is_synced": True,
+            },
+        ]
+        descs = {("jobs", 1): "Please reach ava@alpha.io for details."}
+        existing = {
+            "alpha.io": {
+                "domain": "alpha.io", "employee_count": 10, "headcount_source": "jsonld",
+                "mx_valid": True, "enriched_at": "2026-09-01T00:00:00+00:00",
+                "primary_name": "Ava Rao", "primary_title": "Founder",
+                "primary_email": "ava@alpha.io", "primary_email_verified": "verified",
+                "source_provider": "hunter",
+                "discovery": {"version": 3, "headcount_claims": {"jsonld": [10]}, "checks": {"ava@alpha.io": "verified"}},
+            },
+        }
+        buf = io.StringIO()
+        tr = ce.CreditTracker(dry_run=True, limits={"apollo": 10.0, "hunter": 10.0})
+        hu = ce.HunterProvider("hk", tr, session=MagicMock())
+        hu.disabled = True
+        hu.account_info = {"ok": True, "status": "ok", "remaining": 7.5, "reset_date": "2027-01-20"}
+        ap = ce.ApolloProvider("ak", tr, session=MagicMock())
+        ap.disabled = True
+        ap.outcomes["http_422"] = 2
+        ap.unbilled_or_failed_calls = 2
+        ap._health_checked = True
+        with patch.object(ce, "check_mx_details", return_value=(True, "Google", [])), redirect_stdout(buf):
+            _, _, summary = ce._run_enrichment_core(
+                jobs, descs, existing,
+                dry_run=True, skip_site_crawl=True, skip_wikidata=True,
+                skip_free_headcount=True, skip_web_discovery=True, skip_llm=True, max_workers=1,
+                apollo=ap, hunter=hu, tracker=tr, today=now.date(), now=now,
+            )
+        df = summary["daily_feedback"]
+        self.assertEqual(df["new_jobs_24h"], 2)
+        self.assertEqual(df["new_jobs_with_verified_email"], {"total": 1, "target": 1, "review": 0})
+        self.assertEqual(df["new_jobs_verified_pct"], {"total": 50.0, "target": 50.0, "review": 0.0})
+        self.assertEqual(df["new_jobs_miss_breakdown"], {"missing_headcount": 1, "missing_contact": 0, "restricted": 0})
+        self.assertEqual(df["budget_health"]["apollo"]["unbilled_or_failed_calls"], 2)
+        self.assertEqual(df["budget_health"]["apollo"]["outcomes"], {"http_422": 2})
+        self.assertEqual(df["budget_health"]["hunter"]["real_remaining"], 7.5)
+        self.assertEqual(df["budget_health"]["hunter"]["reset_date"], "2027-01-20")
+        self.assertEqual(summary["apollo_outcomes"], {"http_422": 2})
+        self.assertEqual(summary["apollo_unbilled_or_failed_calls"], 2)
+        self.assertIn("Apollo non-200/error outcomes", buf.getvalue())
+        self.assertIn("DAILY_FEEDBACK_JSON=", buf.getvalue())
+        line = next(l for l in buf.getvalue().splitlines() if l.startswith("DAILY_FEEDBACK_JSON="))
+        parsed_line = json.loads(line.split("=", 1)[1])
+        self.assertEqual(parsed_line["new_jobs_24h"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

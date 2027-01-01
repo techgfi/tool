@@ -881,3 +881,55 @@ class SustainSilentFailureTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(smart, "_get_json", return_value=detail):
             rec = smart._fetch_detail_api(found[0])
         self.assertEqual(rec["industry"], "Clean Energy")
+
+    def test_workday_cxs_s21_404_and_dns_skip_playwright_fallback(self):
+        import requests as req
+        _, _, workday, *_ = _load_sustain_modules()
+        target = {"id": 1, "company": "DeadWD", "url": "https://dead.wd1.myworkdayjobs.com/en-US/Careers", "company_sustain_id": 1}
+
+        s_404 = MagicMock()
+        r_404 = MagicMock(status_code=404)
+        r_404.json.return_value = {"errorCode": "S21", "message": "not found: Job_Posting_Site_ID=Careers"}
+        s_404.post.return_value = r_404
+        with (
+            patch.object(workday, "_cxs_session", return_value=s_404),
+            patch.object(workday.time, "sleep") as sleep,
+            redirect_stdout(io.StringIO()),
+        ):
+            st_404, jobs_404 = workday._discover_via_cxs(target, set(), set(), set())
+        self.assertEqual((st_404, jobs_404), ("not_found", []))
+        self.assertEqual(s_404.post.call_count, 1)
+        sleep.assert_not_called()
+
+        s_dns = MagicMock()
+        s_dns.post.side_effect = req.exceptions.ConnectionError(
+            "HTTPSConnectionPool(host='yokogawa.myworkdayjobs.com', port=443): Failed to resolve 'yokogawa.myworkdayjobs.com'"
+        )
+        with (
+            patch.object(workday, "_cxs_session", return_value=s_dns),
+            patch.object(workday.time, "sleep") as sleep,
+            redirect_stdout(io.StringIO()),
+        ):
+            st_dns, jobs_dns = workday._discover_via_cxs(target, set(), set(), set())
+        self.assertEqual((st_dns, jobs_dns), ("dns_error", []))
+        self.assertEqual(s_dns.post.call_count, 1)
+        sleep.assert_not_called()
+
+        for fake_status, expected_reason in (("not_found", "http_404_s21"), ("dns_error", "dns_error")):
+            buf = io.StringIO()
+            with (
+                patch.object(workday, "create_supabase_from_env"),
+                patch.object(workday, "fetch_all_rows", return_value=[{
+                    "id": 1, "company_name": "DeadWD", "jobs_page_url": target["url"], "ats_detected": "Workday",
+                }]),
+                patch.object(workday, "load_existing_urls", return_value=set()),
+                patch.object(workday, "_discover_via_cxs", return_value=(fake_status, [])),
+                patch.object(workday, "sync_playwright") as pw,
+                patch.object(workday, "record_sustain_scrapes") as telemetry,
+                redirect_stdout(buf),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "All 1 Workday boards failed"):
+                    workday.run()
+            pw.assert_not_called()
+            self.assertEqual(telemetry.call_args.args[1][0]["reason"], expected_reason)
+            self.assertIn("Skipping Playwright fallback", buf.getvalue())

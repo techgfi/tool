@@ -996,6 +996,29 @@ class PressReleaseSitemapAndContractTests(unittest.TestCase):
         )
         self.assertEqual(len(gh_calls), calls_after_trip)
 
+    def test_api_status_ok_not_overwritten_by_budget_exhausted_and_skip_ddg(self):
+        budget = wd.SearchBudget()
+        budget.remaining["tinysearch"] = 1
+        calls = []
+
+        def fetch(url, **kwargs):
+            calls.append(url)
+            if "tinyfish" in url:
+                return _resp(200, json.dumps({"results": [
+                    {"url": "https://assystem.com/team", "title": "Assystem",
+                     "snippet": "Claire Martin, Director of Electrical Engineering. claire.martin@assystem.com"}
+                ]}))
+            return _resp(200, '{"results":[]}')
+
+        res = wd.discover_web_search(
+            "assystem.com", "Assystem", target_role="hiring_manager",
+            departments=("Engineering",), fetch_fn=fetch, is_safe_url=lambda _u: True,
+            env={"TINYFISH_API_KEY": "tiny", "SKIP_DDG": "true"},
+            max_queries=2, sleep_fn=None, state={"search_budget": budget},
+        )
+        self.assertEqual(res["api_statuses"]["tinysearch"], "ok")
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

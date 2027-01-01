@@ -135,6 +135,7 @@ jobs:
           ONLY_MISSING_CONTACTS: ${{ inputs.only_missing_contacts || 'false' }}
           SKIP_FREE_HEADCOUNT: ${{ inputs.skip_free_headcount || 'false' }}
           SKIP_WEB_DISCOVERY: ${{ inputs.skip_web_discovery || 'false' }}
+          SKIP_DDG: ${{ vars.SKIP_DDG || 'true' }}
           SKIP_LLM: ${{ inputs.skip_llm || 'false' }}
           LLM_MAX_CALLS: ${{ inputs.llm_max_calls || '50' }}
           SKIP_PAID: ${{ inputs.skip_paid || 'false' }}

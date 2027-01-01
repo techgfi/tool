@@ -2124,10 +2124,10 @@ def discover_web_search(
                 if st == "ok":
                     out["queries_run"].append(query)
                     req_cache[cache_key] = parsed
-            if parsed or st != "ok":
+            if parsed or (st != "ok" and api_statuses.get(provider) != "ok"):
                 api_statuses[provider] = st
-            else:
-                api_statuses.setdefault(provider, "no_results")
+            elif provider not in api_statuses:
+                api_statuses[provider] = "no_results"
             if st != "ok":
                 apis.pop(0)
                 last_status = st

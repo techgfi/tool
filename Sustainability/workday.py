@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 import re
+import socket
 import sys
 import threading
 import time
@@ -94,9 +95,21 @@ def _cxs_session() -> requests.Session:
     return session
 
 
+def _is_dns_error(exc: Exception) -> bool:
+    if not isinstance(exc, (requests.exceptions.ConnectionError, socket.gaierror)):
+        return False
+    text = f"{type(exc).__name__} {exc!r}".lower()
+    return any(tok in text for tok in (
+        "gaierror", "nameresolutionerror", "failed to resolve",
+        "name or service not known", "nodename nor servname",
+        "getaddrinfo failed", "temporary failure in name resolution",
+    ))
+
+
 def _cxs_request(method: str, url: str, payload: dict | None = None) -> dict | None:
     session = _cxs_session()
     _THREAD_LOCAL.last_status = None
+    _THREAD_LOCAL.last_error = None
     last_reason = None
     for attempt in range(CXS_RETRIES):
         resp = None
@@ -110,10 +123,22 @@ def _cxs_request(method: str, url: str, payload: dict | None = None) -> dict | N
                 return data if isinstance(data, dict) else None
             _THREAD_LOCAL.last_status = resp.status_code
             last_reason = f"HTTP {resp.status_code}"
+            if resp.status_code == 404:
+                try:
+                    err_code = (resp.json() or {}).get("errorCode")
+                except Exception:
+                    err_code = None
+                if err_code == "S21":
+                    _THREAD_LOCAL.last_error = "http_404_s21"
+                    last_reason = "HTTP 404 S21"
             if resp.status_code not in (429, 500, 502, 503, 504):
                 break
         except Exception as exc:
             last_reason = type(exc).__name__
+            if _is_dns_error(exc):
+                _THREAD_LOCAL.last_error = "dns_error"
+                last_reason = f"DNS {last_reason}"
+                break
         if attempt < CXS_RETRIES - 1:
             base = 2.0 if _THREAD_LOCAL.last_status == 429 else 1.0
             cap = 30.0 if _THREAD_LOCAL.last_status == 429 else 15.0
@@ -129,7 +154,7 @@ def _discover_via_cxs(
     existing_urls: set[str],
     existing_keys: set[tuple[str, str]],
 ) -> tuple[str, list[dict]]:
-    """Return (status, jobs) where status is 'ok', 'empty', 'partial', 'rate_limited', or 'unavailable'."""
+    """Return (status, jobs) where status is 'ok', 'empty', 'partial', 'rate_limited', 'not_found', 'dns_error', or 'unavailable'."""
     parsed = _parse_workday_url(target["url"])
     if not parsed:
         return "unavailable", []
@@ -143,11 +168,17 @@ def _discover_via_cxs(
         if page_idx > 0:
             time.sleep(CXS_PAGE_DELAY)
         _THREAD_LOCAL.last_status = None
+        _THREAD_LOCAL.last_error = None
         data = _cxs_request("POST", list_url, {"limit": CXS_LIMIT, "offset": offset, "searchText": SEARCH_KEYWORD})
         if data is None or not isinstance(data.get("jobPostings"), list):
             if offset == 0:
                 if getattr(_THREAD_LOCAL, "last_status", None) == 429:
                     return "rate_limited", []
+                last_err = getattr(_THREAD_LOCAL, "last_error", None)
+                if last_err == "http_404_s21":
+                    return "not_found", []
+                if last_err == "dns_error":
+                    return "dns_error", []
                 return "unavailable", []
             truncated = True
             print(f"::warning::[Workday CXS] Truncated for {target['company']} at offset {offset}")
@@ -444,7 +475,10 @@ def run():
         status, jobs = _discover_via_cxs(target, seen_keys, existing_urls, existing_keys)
         if status == "unavailable":
             pw_targets.append((target, started_at))
-        elif status == "rate_limited":
+        elif status in ("rate_limited", "not_found", "dns_error"):
+            reason = {"rate_limited": "http_429", "not_found": "http_404_s21", "dns_error": "dns_error"}[status]
+            if status in ("not_found", "dns_error"):
+                print(f"::warning::[Workday] Skipping Playwright fallback for {target['company']} ({reason})")
             finished_at = datetime.now(timezone.utc).isoformat()
             counts["failed"] += 1
             counts["cxs"] += 1
@@ -453,7 +487,7 @@ def run():
                 "company": target["company"],
                 "company_sustain_id": target["company_sustain_id"],
                 "status": "failed",
-                "reason": "http_429",
+                "reason": reason,
                 "started_at": started_at,
                 "finished_at": finished_at,
             }
