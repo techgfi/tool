@@ -14,14 +14,18 @@ from outreach_exports import annotate_queue, job_export
 
 
 class GetProspect:
-    def __init__(self, key, session=requests, usage=None, env=None):
+    def __init__(self, key, session=None, usage=None, env=None):
         self.env = env or {}
         self.stopped = set()
         self.source = "getprospect"
         self.usage = usage
         self.key = key.strip()
+        if session is None:
+            session = requests.Session()
+            session.trust_env = False
         self.session = session
         self.remaining = {"verify": 200, "find": 15}
+        self.failures = Counter()
         self.next_find = 0
         self.stats = Counter()
 
@@ -53,6 +57,9 @@ class GetProspect:
                 continue
             if provider == "minelead" and len((payload.get("full_name") or "").split(maxsplit=1)) < 2:
                 continue
+            if provider in ("datagma", "minelead") and not self._has_verifier():
+                self.stats[provider + "_skipped_no_verifier"] += 1
+                continue
             if not self.usage.reserve(provider, 4 if provider == "enrow" and action == "find" else 1):
                 self.stopped.add(provider)
                 continue
@@ -62,20 +69,27 @@ class GetProspect:
                     found = self._enrow(action, payload, key)
                 else:
                     email = self._candidate(provider, payload, key)
-                    if not email or not work_email(email, payload["domain"]) or email.partition("@")[2] != payload["domain"]:
+                    if not email or not work_email(email, payload["domain"]):
                         continue
                     # Candidate quality fields differ. Always require a separate verdict.
                     found = self._primary("verify", {"email": email}, deadline)
-                    if found is None:
-                        found = self._enrow_verify(email, deadline)
+                    if found is None or found[1] == "accept_all":
+                        enrow_found = self._enrow_verify(email, deadline)
+                        if enrow_found is not None:
+                            found = enrow_found
                 if found and (found[1] == "valid" or action == "verify" and found[1] == "invalid"):
                     self.source = provider
                     return found
             except (requests.RequestException, ValueError, KeyError, AttributeError, TypeError, IndexError):
                 self.stopped.add(provider)
                 self.stats[provider + "_failed"] += 1
-                return None
+                continue
         return result
+
+    def _has_verifier(self):
+        if self.key and self.remaining["verify"] > 0:
+            return True
+        return bool(self.env.get("ENROW_API_KEY") and "enrow" not in self.stopped)
 
     def _enrow_verify(self, email, deadline):
         enrow_key = self.env.get("ENROW_API_KEY")
@@ -140,7 +154,7 @@ class GetProspect:
         if not self.key or not self.remaining[action]:
             return None
         delay = max(0, self.next_find - time.monotonic()) if action == "find" else 0
-        if deadline and time.monotonic() + delay + 110 >= deadline:
+        if deadline and time.monotonic() + delay + 65 >= deadline:
             self.stats["deadline"] = 1
             return None
         if delay:
@@ -153,16 +167,25 @@ class GetProspect:
             return None
         self.remaining[action] -= 1
         self.stats[action + "_attempts"] += 1
+        read_timeout = 60
+        if deadline:
+            read_timeout = max(5, min(60, int(deadline - time.monotonic() - 5)))
         try:
             response = self.session.post(
                 f"https://api.getprospect.com/v2/email/{action}",
                 headers={"x-api-key": self.key}, json={"data": payload},
-                timeout=(5, 100), allow_redirects=False,
+                timeout=(5, read_timeout), allow_redirects=False,
             )
             if response.status_code not in (200, 404):
                 self.stats[f"{action}_http_{response.status_code}"] += 1
-                self.remaining[action] = 0
+                if response.status_code in (401, 402, 403):
+                    self.remaining[action] = 0
+                else:
+                    self.failures[action] += 1
+                    if self.failures[action] >= 3:
+                        self.remaining[action] = 0
                 return None
+            self.failures[action] = 0
             body = response.json()
             data = body.get("data") or {}
             status = data.get("status")
@@ -179,20 +202,51 @@ class GetProspect:
             if status == "valid" and (data.get("free_email") or data.get("disposable")):
                 return None
             return email, status
-        except (requests.RequestException, ValueError, TypeError, AttributeError):
+        except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
             self.stats[action + "_error"] += 1
-            self.remaining[action] = 0
+            if isinstance(exc, requests.Timeout):
+                self.stats[action + "_timeout"] += 1
+            self.failures[action] += 1
+            if self.failures[action] >= 3:
+                self.remaining[action] = 0
             return None
+
+
+def _is_recent_miss(stamp, now, days=60):
+    """Support rolling ISO timestamps and legacy YYYY-MM miss entries."""
+    if not stamp or not isinstance(stamp, str):
+        return False
+    text = stamp.strip()
+    if len(text) == 7 and text[4] == "-":
+        try:
+            year, month = int(text[:4]), int(text[5:7])
+            # Treat legacy month stamp as recorded at the end of that month.
+            next_y, next_m = (year + 1, 1) if month == 12 else (year, month + 1)
+            dt = datetime(next_y, next_m, 1, tzinfo=timezone.utc)
+            return (now - dt).days < days
+        except ValueError:
+            return False
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (now - dt).days < days
+    except ValueError:
+        return False
 
 
 def backfill(client, groups, companies, excluded, save, deadline):
     """Re-evaluate every live listing, including companies inside the refresh window."""
     rows, blocked, names = [], set(), []
+    jobs_by_domain = {}
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
     for domain, info in groups.items():
         company = companies.get(domain) or {}
         discovery = company.get("discovery") or {}
         blocked.update(discovery.get("blocked_emails") or [])
         role = company_size(company)[1]
+        jobs_by_domain[domain] = int(info.get("jobs_30d") or len(info.get("openings") or ()))
         for job, jd in info["openings"]:
             blocked.update(jd.get("blocked_emails") or [])
             if jd.get("restricted"):
@@ -213,9 +267,9 @@ def backfill(client, groups, companies, excluded, save, deadline):
                         and (matches_target(title, role, [job_department(job)]) or small_company_founder(title, company))):
                     exact = title.casefold() in {t.casefold() for t in jd.get("reporting_titles", ())}
                     details = {k: p[k] for k in ("linkedin_url", "source_url", "evidence") if p.get(k)}
-                    names.append((1 if exact else 2, domain, name, title, details))
+                    names.append((1 if exact else 2, -jobs_by_domain[domain], domain, name, title, details))
             if role == "hiring_manager":
-                names.extend((0, domain, name, "Hiring Manager", {}) for name in jd.get("manager_names", [])
+                names.extend((0, -jobs_by_domain[domain], domain, name, "Hiring Manager", {}) for name in jd.get("manager_names", [])
                              if _looks_like_person_name(name))
     annotate_queue(rows)
     blocked.update(r.get("primary_email") or r.get("review_email") for r in rows if r["queue"] == "restricted")
@@ -231,32 +285,31 @@ def backfill(client, groups, companies, excluded, save, deadline):
         identity = (domain, (payload.get("email") or payload.get("full_name")).casefold())
         if identity in seen or payload.get("email") in checks:
             return
-        month = datetime.now(timezone.utc).strftime("%Y-%m")
         misses = dict(discovery.get("getprospect_misses") or {})
         if person and any((p.get("name") or "").casefold() == identity[1] and p.get("email")
                           for p in company_candidates(company)):
             return
-        if person and misses.get(identity[1]) == month:
+        if person and _is_recent_miss(misses.get(identity[1]), now):
             return
         seen.add(identity)
         result = client.lookup(action, payload, deadline)
         if not result:
             return
         email, status = result
-        patch = {"domain": domain, "updated_at": datetime.now(timezone.utc).isoformat(), "discovery": discovery}
+        patch = {"domain": domain, "updated_at": now_iso, "discovery": discovery}
         usable = True
         if status == "not_found":
-            misses[identity[1]] = month
+            misses[identity[1]] = now_iso
             discovery["getprospect_misses"] = misses
             usable = False
         elif email in blocked or not work_email(email, domain) or email in checks:
             if not person:
                 return
-            misses[identity[1]] = month
+            misses[identity[1]] = now_iso
             discovery["getprospect_misses"] = misses
             usable = False
-        elif person and (status != "valid" or email.partition("@")[2] != domain):
-            misses[identity[1]] = month
+        elif person and status != "valid":
+            misses[identity[1]] = now_iso
             discovery["getprospect_misses"] = misses
             usable = False
         else:
@@ -286,9 +339,12 @@ def backfill(client, groups, companies, excluded, save, deadline):
             excluded.add(domain)
 
     for queue in ("check_mailbox", "review_role"):
-        for row in rows:
-            if row["queue"] != queue or row.get("primary_email_verified") not in ("mx_valid", "unverified"):
-                continue
+        queue_rows = [
+            r for r in rows
+            if r["queue"] == queue and r.get("primary_email_verified") in ("mx_valid", "unverified")
+        ]
+        queue_rows.sort(key=lambda r: (-jobs_by_domain.get(r["domain"], 0), r["domain"]))
+        for row in queue_rows:
             domain = row["domain"]
             email = work_email(row.get("primary_email") or row.get("review_email"), domain)
             company = companies.get(domain) or {}
@@ -299,6 +355,6 @@ def backfill(client, groups, companies, excluded, save, deadline):
             ):
                 process(domain, "verify", {"email": email})
         if queue == "check_mailbox":
-            for _, domain, name, title, details in sorted(names, key=lambda item: item[0]):
+            for _, _, domain, name, title, details in sorted(names, key=lambda item: (item[0], item[1], item[2], item[3])):
                 process(domain, "find", {"full_name": name, "domain": domain}, {"name": name, "title": title, **details})
     return changed

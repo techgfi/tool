@@ -137,11 +137,18 @@ class SustainSilentFailureTests(unittest.IsolatedAsyncioTestCase):
                 "postedOn": "Posted 2 Days Ago",
             }
         }
+        from scraper_utils import parse_posted_date
+
         with patch.object(workday, "_cxs_request", return_value=detail_resp):
             rec = workday._fetch_detail_cxs(found[0])
-        self.assertEqual(rec["published_date"], "2026-12-26")
+        self.assertEqual(rec["published_date"], parse_posted_date("Posted 2 Days Ago", prefer_day_first=False))
         self.assertEqual(rec["job_type"], "Full Time")
         self.assertIn("GHG reporting", rec["original_description"])
+
+        detail_no_posted = {"jobPostingInfo": {**detail_resp["jobPostingInfo"], "postedOn": ""}}
+        with patch.object(workday, "_cxs_request", return_value=detail_no_posted):
+            rec2 = workday._fetch_detail_cxs({**found[0], "posted_raw": ""})
+        self.assertEqual(rec2["published_date"], "2026-12-26")
 
     def test_workday_isolates_pw_contexts_and_fails_when_all_boards_fail(self):
         _, _, workday, *_ = _load_sustain_modules()
@@ -798,3 +805,62 @@ class SustainSilentFailureTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(len(saved_batches), 1)
         self.assertIsNone(saved_batches[0]["department"])
+        self.assertEqual(saved_batches[0]["industry"], "Financial Services")
+
+    def test_workable_and_keka_fail_only_when_all_boards_fail(self):
+        import importlib
+
+        with patch.dict(sys.modules, {"playwright.async_api": MagicMock(), "playwright.sync_api": MagicMock()}):
+            workable_mod = importlib.import_module("Sustainability.workable")
+            keka_mod = importlib.import_module("Sustainability.keka")
+
+        rows = [
+            {"id": 1, "company_name": "A", "jobs_page_url": "https://apply.workable.com/a/", "ats_detected": "workable"},
+            {"id": 2, "company_name": "B", "jobs_page_url": "https://apply.workable.com/b/", "ats_detected": "workable"},
+        ]
+        for mod, label, statuses, should_raise in [
+            (workable_mod, "Workable", [403, 500], True),
+            (workable_mod, "Workable", [403, 200], False),
+            (keka_mod, "Keka", [403, 500], True),
+            (keka_mod, "Keka", [403, 200], False),
+        ]:
+            mod_rows = [dict(r, ats_detected=label.lower()) for r in rows]
+            page = MagicMock()
+            page.goto.side_effect = [MagicMock(status=s) for s in statuses]
+            page.wait_for_selector.side_effect = RuntimeError("empty")
+            browser = MagicMock()
+            browser.new_context.return_value.new_page.return_value = page
+            with (
+                patch.object(mod, "create_supabase_from_env"),
+                patch.object(mod, "fetch_all_rows", return_value=mod_rows),
+                patch.object(mod, "load_existing_urls", return_value=set()),
+                patch.object(mod, "sync_playwright") as pw,
+                patch.object(mod, "inspect_page_issue", return_value=("empty", "")),
+                patch.object(mod, "record_sustain_scrapes"),
+                redirect_stdout(io.StringIO()),
+            ):
+                pw.return_value.__enter__.return_value.chromium.launch.return_value = browser
+                if should_raise:
+                    with self.assertRaisesRegex(RuntimeError, f"All 2 {label} boards failed"):
+                        mod.run()
+                else:
+                    mod.run()
+
+    def test_smart_preserves_industry_in_api(self):
+        _, _, _, _, _, smart = _load_sustain_modules()
+        target = {"company_sustain_id": 1, "url": "https://jobs.smartrecruiters.com/SRCo"}
+        page0 = {
+            "totalFound": 1,
+            "content": [{"id": "1", "name": "ESG Lead", "location": {"country": "in"}, "industry": {"label": "Energy"}}],
+        }
+        with patch.object(smart, "_get_json", return_value=page0):
+            found = smart._discover_api(target, set(), set(), set())
+        self.assertEqual(found[0]["industry"], "Energy")
+        detail = {
+            "location": {"country": "in"},
+            "jobAd": {"sections": {"jobDescription": {"text": "<p>Lead ESG reporting across sites.</p>"}}},
+            "industry": {"label": "Clean Energy"},
+        }
+        with patch.object(smart, "_get_json", return_value=detail):
+            rec = smart._fetch_detail_api(found[0])
+        self.assertEqual(rec["industry"], "Clean Energy")

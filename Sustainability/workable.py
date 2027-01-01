@@ -257,6 +257,11 @@ def run():
     print(f"Workable done (saved={saved}, failed={failed}).")
     if failed:
         raise RuntimeError(f"{failed} Workable upserts failed")
+    boards_failed = sum(1 for obs in observations if obs["status"] == "failed")
+    if observations and boards_failed == len(observations):
+        raise RuntimeError(f"All {boards_failed} Workable boards failed")
+    if boards_failed:
+        print(f"::warning::{boards_failed} of {len(observations)} Workable boards failed")
 
 
 if __name__ == "__main__":

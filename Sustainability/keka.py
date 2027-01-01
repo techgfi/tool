@@ -240,6 +240,11 @@ def run():
     print(f"Keka done (saved={saved}, failed={failed}).")
     if failed:
         raise RuntimeError(f"{failed} Keka upserts failed")
+    boards_failed = sum(1 for obs in observations if obs["status"] == "failed")
+    if observations and boards_failed == len(observations):
+        raise RuntimeError(f"All {boards_failed} Keka boards failed")
+    if boards_failed:
+        print(f"::warning::{boards_failed} of {len(observations)} Keka boards failed")
 
 
 if __name__ == "__main__":

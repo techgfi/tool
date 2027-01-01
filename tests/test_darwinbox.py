@@ -458,7 +458,7 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
             for i in range(2)
         ]
         for statuses, should_raise in [
-            (["blocked", "blocked"], False),
+            (["blocked", "blocked"], True),
             (["blocked", "empty"], False),
             (["blocked", "failed"], True),
         ]:
@@ -479,7 +479,7 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
             ):
                 pw.return_value.__enter__.return_value.chromium.launch.return_value = browser
                 if should_raise:
-                    with self.assertRaisesRegex(RuntimeError, "All 1 job board visits failed"):
+                    with self.assertRaisesRegex(RuntimeError, "All 2 Darwinbox boards failed or blocked access"):
                         darwinbox_git.run_discovery(MagicMock())
                 else:
                     self.assertEqual(darwinbox_git.run_discovery(MagicMock()), 0)
@@ -488,7 +488,6 @@ class DarwinboxTests(unittest.IsolatedAsyncioTestCase):
                 ["failed" if s == "blocked" else s for s in statuses],
             )
             if statuses == ["blocked", "blocked"]:
-                self.assertIn("::warning::All Darwinbox boards blocked", buf.getvalue())
                 self.assertIn("blocked=2, failed=0", buf.getvalue())
 
     async def test_darwinbox_enrichment_warns_on_all_blocked_but_fails_on_unexpected_error(self):

@@ -108,7 +108,6 @@ def test_nonvalid_and_unusable_finds_are_recorded_once(monkeypatch):
     cases = [
         ("accept_all", "alice@northgrid.io", {}),
         ("invalid", "alice@northgrid.io", {}),
-        ("valid", "alice@eng.northgrid.io", {}),
         ("valid", "alice@unrelated.com", {}),
         ("valid", "alice@northgrid.io", {"discovery": {"blocked_emails": ["alice@northgrid.io"]}}),
         ("valid", "alice@northgrid.io", {"discovery": {"checks": {"alice@northgrid.io": "invalid"}}}),
@@ -201,3 +200,65 @@ def test_minelead_skips_single_word_name_without_poisoning_provider():
     assert "minelead" not in client.stopped
     usage.reserve.assert_not_called()
     session.get.assert_not_called()
+
+
+def test_datagma_skipped_without_verifier_and_transient_error_keeps_quota():
+    usage = Mock()
+    usage.reserve.return_value = True
+    session = Mock()
+    session.post.side_effect = [Mock(status_code=503), Mock(status_code=200, json=lambda: {
+        "success": True, "data": {"status": "valid", "email": "alice@northgrid.io"}})]
+    client = GetProspect("test", session, usage=usage, env={"DATAGMA_API_KEY": "d"})
+    client.remaining["find"] = 0
+    client.remaining["verify"] = 0
+    assert client.lookup("find", {"full_name": "Alice Martin", "domain": "northgrid.io"}, None) is None
+    assert client.stats["datagma_skipped_no_verifier"] == 1
+    usage.reserve.assert_not_called()
+
+    client.remaining["verify"] = 2
+    assert client._primary("verify", {"email": "alice@northgrid.io"}, None) is None
+    assert client.remaining["verify"] == 1
+    assert client._primary("verify", {"email": "alice@northgrid.io"}, None) == ("alice@northgrid.io", "valid")
+
+
+def test_rolling_miss_ttl_and_legacy_month_compat():
+    from datetime import datetime, timezone
+    from getprospect import _is_recent_miss
+
+    now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    assert _is_recent_miss("2026-12", now) is True
+    assert _is_recent_miss("2026-09", now) is False
+    assert _is_recent_miss("2026-12-20T00:00:00+00:00", now) is True
+    assert _is_recent_miss("2026-10-01T00:00:00+00:00", now) is False
+
+
+def test_find_accepts_subdomain_and_prioritizes_by_jobs_30d():
+    domain_lo, domain_hi = "small.io", "big.io"
+    job = {"title": "Software Engineer", "department": "Engineering"}
+    companies = {
+        domain_lo: {"domain": domain_lo, "employee_count": 100, "mx_valid": True},
+        domain_hi: {"domain": domain_hi, "employee_count": 100, "mx_valid": True},
+    }
+    groups = {
+        domain_lo: {"jobs_30d": 1, "openings": [(job, {
+            "source_table": "t", "job_id": 1, "updated_at": "2027-01-01", "domain": domain_lo,
+            "manager_names": ["Bob Low"], "candidates": []})]},
+        domain_hi: {"jobs_30d": 12, "openings": [(job, {
+            "source_table": "t", "job_id": 2, "updated_at": "2027-01-01", "domain": domain_hi,
+            "manager_names": ["Alice High"], "candidates": []})]},
+    }
+    seen_names = []
+    session = Mock()
+
+    def post(url, **kw):
+        name = kw["json"]["data"]["full_name"]
+        seen_names.append(name)
+        email = "alice@eu.big.io" if "Alice" in name else "bob@small.io"
+        return Mock(status_code=200, json=lambda: {"success": True, "data": {"status": "valid", "email": email}})
+
+    session.post.side_effect = post
+    client = GetProspect("test", session)
+    client.remaining["find"] = 1
+    backfill(client, groups, companies, set(), lambda patch, old: {**old, **patch}, None)
+    assert seen_names == ["Alice High"]
+    assert companies[domain_hi]["alt_contacts"][0]["email"] == "alice@eu.big.io"

@@ -10,26 +10,60 @@ from contact_matching import (
 from outreach_exports import safe_http_url, _is_truthy
 
 _NORDIC = {"sweden", "norway", "denmark", "finland", "iceland"}
+_BENELUX = {"belgium", "netherlands", "luxembourg"}
+_BALTICS = {"estonia", "latvia", "lithuania"}
 _DACH = {"germany", "austria", "switzerland"}
-_EUROPE = _NORDIC | _DACH | {
-    "france", "netherlands", "poland", "spain", "italy", "belgium", "ireland",
-    "united kingdom", "portugal", "czechia", "estonia", "latvia", "lithuania",
-    "hungary", "romania", "greece", "luxembourg",
+_UKI = {"united kingdom", "ireland"}
+_EUROPE = _NORDIC | _BENELUX | _BALTICS | _DACH | _UKI | {
+    "france", "poland", "spain", "italy", "portugal", "czechia",
+    "hungary", "romania", "greece",
 }
 _EMEA = _EUROPE | {
     "united arab emirates", "saudi arabia", "south africa", "israel", "egypt",
     "qatar", "nigeria", "kenya", "turkey",
 }
-_COUNTRIES = _EMEA | {
-    "united states", "canada", "india", "australia", "new zealand", "singapore",
-    "japan", "china", "south korea", "brazil", "mexico", "argentina", "chile",
-    "colombia", "malaysia", "indonesia", "philippines", "vietnam", "thailand", "taiwan",
+_APAC = {
+    "india", "australia", "new zealand", "singapore", "japan", "china",
+    "south korea", "malaysia", "indonesia", "philippines", "vietnam",
+    "thailand", "taiwan",
 }
+_NORTH_AMERICA = {"united states", "canada", "mexico"}
+_LATAM = {"brazil", "mexico", "argentina", "chile", "colombia"}
+_COUNTRIES = _EMEA | _APAC | _NORTH_AMERICA | _LATAM
 _MACRO_REGIONS = {
-    "nordic": _NORDIC, "nordics": _NORDIC,
-    "dach": _DACH,
+    "nordic": _NORDIC, "nordics": _NORDIC, "scandinavia": _NORDIC, "scandinavian": _NORDIC,
+    "benelux": _BENELUX, "baltics": _BALTICS, "baltic": _BALTICS,
+    "dach": _DACH, "d a ch": _DACH,
+    "uki": _UKI, "uk i": _UKI,
     "europe": _EUROPE, "eu": _EUROPE,
     "emea": _EMEA,
+    "apac": _APAC, "asia pacific": _APAC, "anz": {"australia", "new zealand"},
+    "sea": {"singapore", "malaysia", "indonesia", "philippines", "vietnam", "thailand"},
+    "north america": _NORTH_AMERICA,
+    "latam": _LATAM, "latin america": _LATAM,
+}
+_GLOBAL_SCOPE_WORDS = {"global", "worldwide", "international"}
+_CITY_COUNTRY_ALIASES = {
+    "stockholm": "sweden", "gothenburg": "sweden", "malmo": "sweden", "malmö": "sweden",
+    "oslo": "norway", "bergen": "norway", "trondheim": "norway",
+    "copenhagen": "denmark", "aarhus": "denmark",
+    "helsinki": "finland", "espoo": "finland", "tampere": "finland",
+    "berlin": "germany", "munich": "germany", "münchen": "germany", "hamburg": "germany",
+    "frankfurt": "germany", "stuttgart": "germany", "cologne": "germany", "düsseldorf": "germany",
+    "vienna": "austria", "zurich": "switzerland", "zürich": "switzerland", "geneva": "switzerland",
+    "paris": "france", "lyon": "france", "amsterdam": "netherlands", "rotterdam": "netherlands",
+    "brussels": "belgium", "dublin": "ireland", "london": "united kingdom",
+    "manchester": "united kingdom", "edinburgh": "united kingdom", "madrid": "spain",
+    "barcelona": "spain", "milan": "italy", "rome": "italy", "lisbon": "portugal",
+    "warsaw": "poland", "prague": "czechia", "dubai": "united arab emirates",
+    "bengaluru": "india", "bangalore": "india", "mumbai": "india", "delhi": "india",
+    "new delhi": "india", "gurugram": "india", "gurgaon": "india", "noida": "india",
+    "hyderabad": "india", "chennai": "india", "pune": "india", "kolkata": "india",
+    "jaipur": "india", "ahmedabad": "india",
+    "new york": "united states", "san francisco": "united states", "austin": "united states",
+    "boston": "united states", "seattle": "united states", "chicago": "united states",
+    "los angeles": "united states", "toronto": "canada", "vancouver": "canada",
+    "sydney": "australia", "melbourne": "australia", "singapore": "singapore",
 }
 _SAFE_TITLE_ALIASES = {
     "uk": "united kingdom", "gb": "united kingdom", "great britain": "united kingdom",
@@ -51,10 +85,18 @@ _LOCATION_ISO_ALIASES = {
     "br": "brazil", "mx": "mexico", "ae": "united arab emirates", "za": "south africa",
     "il": "israel", "sa": "saudi arabia",
 }
+# Exclude ambiguous 2-letter codes that collide with common titles/US states (IT, SE=Sales/Systems Eng, CA, IN, DE).
+_AMBIGUOUS_TITLE_ISO = frozenset({"it", "se", "ca", "in", "de"})
 _TITLE_ISO_CODES = {
     code.upper(): country for code, country in _LOCATION_ISO_ALIASES.items()
-    if len(code) == 2 and code.isalpha() and code != "it"
+    if len(code) == 2 and code.isalpha() and code not in _AMBIGUOUS_TITLE_ISO
 }
+_US_STATE_CODES = frozenset({
+    "al", "ak", "az", "ar", "ca", "co", "ct", "de", "fl", "ga", "hi", "id", "il", "in",
+    "ia", "ks", "ky", "la", "me", "md", "ma", "mi", "mn", "ms", "mo", "mt", "ne", "nv",
+    "nh", "nj", "nm", "ny", "nc", "nd", "oh", "ok", "or", "pa", "ri", "sc", "sd", "tn",
+    "tx", "ut", "vt", "va", "wa", "wv", "wi", "wy", "dc",
+})
 _WORK_MODE_SUFFIX_RE = re.compile(
     r"\s*(?:[-–—]\s*(?:hybrid|remote|onsite|on[- ]site)|\((?:hybrid|remote|onsite|on[- ]site)\))\s*$",
     re.I,
@@ -77,34 +119,51 @@ def _extract_title_regions(raw_title, text):
     for label, members in _MACRO_REGIONS.items():
         if _contains(text, label):
             regions |= members
+    for city, country in _CITY_COUNTRY_ALIASES.items():
+        if _contains(text, city):
+            regions.add(country)
     for seg in re.split(r"[,;/|()]", str(raw_title or "")):
         token = seg.strip()
         if token in _TITLE_ISO_CODES:
             regions.add(_TITLE_ISO_CODES[token])
+        elif token == "SE" and not re.search(
+            r"\b(?:of\s+SE|SE\s+(?:manager|director|lead|head|team)|sales\s+eng|systems\s+eng|software\s+eng)\b",
+            str(raw_title or ""), re.I,
+        ):
+            regions.add("sweden")
     return regions
 
 
 def scope_match(title, location):
     """Return None on explicit country conflict. Never infer location from a query."""
     text = _words(title)
+    if any(_contains(text, g) for g in _GLOBAL_SCOPE_WORDS):
+        return True
     places = set()
     place_regions = set()
-    for raw_part in re.split(r"[,;/|]", str(location or "")):
+    loc_parts = [p for p in re.split(r"[,;/|()]", str(location or "")) if p.strip()]
+    has_us = any(_words(_WORK_MODE_SUFFIX_RE.sub("", p)) in {"us", "u s", "usa", "u s a", "united states", "united states of america"} for p in loc_parts)
+    for raw_part in loc_parts:
         cleaned = _WORK_MODE_SUFFIX_RE.sub("", raw_part)
         w = _words(cleaned)
-        if not w or w in {"remote", "hybrid", "onsite", "on site", "global", "worldwide"}:
+        if not w or w in {"remote", "hybrid", "onsite", "on site", "global", "worldwide", "multiple locations"}:
             continue
         if w in _MACRO_REGIONS:
             place_regions |= _MACRO_REGIONS[w]
         elif w in _COUNTRIES:
             places.add(w)
             place_regions.add(w)
+        elif has_us and w in _US_STATE_CODES:
+            places.add(w)
+            place_regions.add("united states")
         elif w in _LOCATION_ISO_ALIASES:
             canon = _LOCATION_ISO_ALIASES[w]
             places.add(canon)
             place_regions.add(canon)
         else:
             places.add(w)
+            if w in _CITY_COUNTRY_ALIASES:
+                place_regions.add(_CITY_COUNTRY_ALIASES[w])
     regions = _extract_title_regions(title, text)
     if regions and place_regions and not regions & place_regions:
         return None
@@ -112,6 +171,34 @@ def scope_match(title, location):
         (regions & place_regions)
         or any(len(p) >= 3 and _contains(text, p) for p in places)
     )
+
+
+def _canonical_name(raw_name):
+    """NFKD-fold and strip honorifics/middle initials for consistent identity comparison."""
+    cleaned = re.sub(r"^(?:dr|mr|mrs|ms|prof)\.?\s+", "", str(raw_name or "").strip(), flags=re.I)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    key = _name_key(cleaned)
+    return key
+
+
+def _names_compatible(name_keys):
+    """Allow formatting/initial variants ('Alice Martin' vs 'A. Martin' / 'Alice M. Martin') for one person."""
+    if not name_keys:
+        return False
+    if len(name_keys) == 1:
+        return True
+    parts_list = [k.split(".") for k in name_keys if k]
+    if not parts_list:
+        return False
+    # Require same surname and compatible first name (exact or single-letter initial).
+    surnames = {p[-1] for p in parts_list if len(p) >= 2}
+    if len(surnames) != 1:
+        return False
+    firsts = {p[0] for p in parts_list}
+    if len(firsts) == 1:
+        return True
+    longest = max(firsts, key=len)
+    return len(longest) >= 2 and all(f == longest or (len(f) == 1 and longest.startswith(f)) for f in firsts)
 
 
 def inferred_fit(row):
@@ -128,25 +215,33 @@ def inferred_fit(row):
             or any(_is_truthy(row.get(f)) for f in ("restricted", "outreach_restricted", "recipient_restricted"))):
         return None
     dept = row.get("mapped_department") or job_department(row)
+    dept_matched = department_match(title, [dept], company=row)
     category = role_category(title)
     founder = small_company_founder(title, row)
-    if not founder and (category != "dept_head" or not department_match(title, [dept], company=row)):
+    if not founder and (category != "dept_head" or not dept_matched):
         return None
     scope = scope_match(title, row.get("location"))
     if scope is None:
         return None
     # A unit is independent evidence only when explicitly named on both sides.
     unit = re.search(r"\b(?:business unit|division) (?:of )?([\w ]{3,45})", title, re.I)
-    unit_match = unit and _contains(_words(row.get("title")), _words(unit[0]))
+    unit_match = unit and (
+        _contains(_words(row.get("title")), _words(unit[0]))
+        or _contains(_words(dept), _words(unit[1]))
+    )
     reporting = any(_words(title) == _words(t) for t in row.get("reporting_titles", ()))
+    single_office = bool(row.get("single_office")) or row.get("office_count") == 1
     points = 45
     reasons = ["verified employer email", "founder" if founder else "management role"]
-    if department_match(title, [dept], company=row):
+    if dept_matched:
         points += 25
         reasons.append(dept)
-    if scope or unit_match:
+    elif founder:
         points += 15
-        reasons.append("location" if scope else "business unit")
+        reasons.append("small company (30-100)")
+    if scope or unit_match or single_office:
+        points += 15
+        reasons.append("location" if scope else ("business unit" if unit_match else "single office"))
     if reporting:
         points += 15
         reasons.append("reporting title")
@@ -166,15 +261,14 @@ def best_fits(rows):
         key = (email, domain)
         name = row.get("review_name") or row.get("best_contact_name")
         if name:
-            norm_name = re.sub(r"\s+", " ", name.strip())
-            names.setdefault(key, set()).add(_name_key(norm_name))
+            names.setdefault(key, set()).add(_canonical_name(name))
         if (row.get("email_status") == "invalid" or row.get("headcount_source") == "conflict"
                 or any(_is_truthy(row.get(f)) for f in ("restricted", "outreach_restricted", "recipient_restricted"))):
             veto.add(key)
         fit = inferred_fit(row)
         if fit and (key not in fits or fit[0] > fits[key][0]):
             fits[key] = (*fit, row)
-    return {k: v for k, v in fits.items() if k not in veto and len(names.get(k, ())) == 1}
+    return {k: v for k, v in fits.items() if k not in veto and _names_compatible(names.get(k, ()))}
 
 
 def search_plan(company, openings, count, offset=0, limit=6):
@@ -194,7 +288,9 @@ def search_plan(company, openings, count, offset=0, limit=6):
         if dept.lower() in {"hr", "human resources", "recruiting", "other", "unknown"}:
             continue
         place = clean(job.get("location")).split(",")[0].strip()
-        if place.lower() in {"hybrid", "remote", "onsite", "worldwide"}:
+        place = re.sub(r"^(?:hybrid|remote|onsite|on[- ]site)\s*[-–—:/]\s*", "", place, flags=re.I)
+        place = _WORK_MODE_SUFFIX_RE.sub("", place).strip()
+        if place.lower() in {"hybrid", "remote", "onsite", "on site", "worldwide", "global", "multiple locations", "various"}:
             place = ""
         pair = dept, place
         groups[pair] += 1
@@ -214,7 +310,9 @@ def search_plan(company, openings, count, offset=0, limit=6):
         count = 0
     rounds = [[], [], []]
     for dept, place in pairs:
-        if 0 < count < 30:
+        if count <= 0:
+            titles = ["Founder", f"Head of {dept}", "Co-Founder"] if dept else ["Founder", "Co-Founder"]
+        elif count < 30:
             titles = ["Founder", "Co-Founder"]
         elif not dept:
             titles = []

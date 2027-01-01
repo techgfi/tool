@@ -141,6 +141,7 @@ _HEADCOUNT_KEYS = frozenset({
 _COMPANY_TEXT_KEYS = frozenset({
     "description", "about", "summary", "mission", "overview", "intro",
     "hero", "tagline", "subheadline", "copy", "body", "excerpt",
+    "content", "text", "paragraph", "richtext", "markdown", "stats", "metrics", "facts",
 })
 _SKIP_WALK_KEYS = frozenset({
     "runtimeconfig", "publicruntimeconfig", "serverruntimeconfig",
@@ -209,13 +210,18 @@ _ROLE_PRIORITY = {
     "other": 0,
 }
 
+_EMP_NOUNS = (
+    r"(?:employees|team members|people|professionals|staff|colleagues|engineers|experts|"
+    r"mitarbeiter(?:innen|n)?|besch[aä]ftigte(?:n)?|anst[aä]llda|medarbetare|ansatte|"
+    r"salari[eé]s?|collaborateurs?|employ[eé]s?|ty[oö]ntekij[aä]{1,2}|medewerkers)"
+)
 _COUNT = r"([1-9]\d{0,2}(?:,\d{3}){1,2}|[1-9]\d{0,6})(?![\w+]|[.,]\d)"
 _HEADCOUNT_PATTERNS = (
     re.compile(
         r"\b(?:we are|we're|our team (?:has|is|includes|consists of)|team of|"
         r"company of|workforce of|staff of|approx(?:\.|imately)?|"
         r"around|roughly|about|employs?|employing|with)\s+"
-        + _COUNT + r"\s+(?:employees|team members|people|professionals|staff|colleagues|engineers|experts)\b",
+        + _COUNT + r"\s+" + _EMP_NOUNS + r"\b",
         re.I,
     ),
     re.compile(
@@ -224,7 +230,9 @@ _HEADCOUNT_PATTERNS = (
         re.I,
     ),
     re.compile(
-        r"\b" + _COUNT + r"\s+(?:employees|team members|full[\s\-]time employees|ftes)\b",
+        r"\b" + _COUNT + r"\s+(?:employees|team members|full[\s\-]time employees|ftes|"
+        r"mitarbeiter(?:innen|n)?|besch[aä]ftigte(?:n)?|anst[aä]llda|medarbetare|ansatte|"
+        r"salari[eé]s?|collaborateurs?|employ[eé]s?|ty[oö]ntekij[aä]{1,2}|medewerkers)\b",
         re.I,
     ),
 )
@@ -276,8 +284,8 @@ _DIRECT_FLOOR_RE = re.compile(
 _SITE_ROLE_PHRASE = (
     r"(?:co[\s\-]?founder(?:\s*(?:&|and|/)\s*(?:ceo|cto|coo|cfo|cpo|cmo))?|"
     r"founder(?:\s*(?:&|and|/)\s*(?:ceo|cto|coo|cfo|cpo|cmo))?|"
-    r"chief\s+(?:executive|technology|operating|financial|product|marketing)\s+officer|"
-    r"ceo|cto|coo|cfo|managing\s+director|gesch[aä]ftsf[uü]hrer(?:in)?|"
+    r"chief\s+(?:executive|technology|operating|financial|product|marketing|sustainability|climate|impact|science|engineering|revenue|commercial|ai|digital|strategy|legal)\s+officer|"
+    r"ceo|cto|coo|cfo|cso|managing\s+director|gesch[aä]ftsf[uü]hrer(?:in)?|"
     r"(?:head|director|vp|vice\s+president)\s+of\s+[A-Za-z][A-Za-z &/\-]{2,40}|"
     r"[A-Za-z][A-Za-z &/\-]{2,25}\s+manager)"
 )
@@ -2000,6 +2008,7 @@ def extract_spa_data(
         # 1. Next.js Pages Router __NEXT_DATA__
         if sid == "__NEXT_DATA__":
             ext.add_hint("nextjs_pages")
+            ext._visited_nodes = 0
             data = _loads_json_safe(raw)
             if isinstance(data, dict):
                 ext.add_payload_type("next_data")
@@ -2013,6 +2022,7 @@ def extract_spa_data(
         # 2. Nuxt 3 __NUXT_DATA__ (devalue flat array)
         if sid == "__NUXT_DATA__":
             ext.add_hint("nuxt")
+            ext._visited_nodes = 0
             data = _loads_json_safe(raw)
             if data is not None:
                 ext.add_payload_type("nuxt_data")
@@ -2022,6 +2032,7 @@ def extract_spa_data(
 
         # 3. Generic JSON script islands (Webflow/Framer/WordPress/Contentful/Gatsby/etc.)
         if "json" in stype or sid in {"__initial_data__", "__INITIAL_STATE__", "gatsby-chunk-mapping"}:
+            ext._visited_nodes = 0
             data = _loads_json_safe(raw)
             if data is not None:
                 ptype = "gatsby" if "gatsby" in sid.lower() else "json_island"
@@ -2082,6 +2093,7 @@ def extract_spa_data(
     if rsc_chunks:
         ext.add_payload_type("rsc_push")
         for rsc_obj in _parse_rsc_lines(rsc_chunks):
+            ext._visited_nodes = 0
             ext.walk(rsc_obj, provider="spa_rsc", source_url=page_url)
 
     return ext.result()
@@ -2435,7 +2447,8 @@ def probe_spa_cms(
             next_limit = 2 if ("wordpress" in hints_set and cap >= 3) else cap
             for route in _NEXT_ROUTES[:next_limit]:
                 plan.append(("next_data", f"{origin_url}/_next/data/{ext.build_id}/{route}.json"))
-        if "wordpress" in hints_set or (not ext.build_id and "nextjs_app" not in hints_set):
+        _NON_WP_HINTS = {"nextjs_app", "sveltekit", "remix", "astro", "webflow", "framer", "gatsby"}
+        if "wordpress" in hints_set or (not ext.build_id and not (hints_set & _NON_WP_HINTS)):
             plan.append(("wp_pages", f"{origin_url}/wp-json/wp/v2/pages?slug={_WP_SLUGS}&per_page=10&_fields=id,slug,link,title,content,excerpt"))
 
         for kind, target_url in plan:

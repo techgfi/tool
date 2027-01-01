@@ -1,14 +1,6 @@
 name: Running level 1 & 2
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "level1&2/level1&2.py"
-      - "level3/level3.py"
-      - "scraper_utils.py"
-      - "requirements-level12.txt"
-      - ".github/workflows/level1&2.yml"
   workflow_dispatch:
 
 permissions: {}

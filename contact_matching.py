@@ -51,7 +51,8 @@ _BOILERPLATE_LINE_RE = re.compile(
 )
 _NAME_BEFORE_EMAIL_RE = re.compile(
     r"(?:contact|reach\s+out\s+to|email|send\s+(?:it|your\s+(?:cv|resume))\s+to|attn[:\s]+)\s+"
-    r"([A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20}){1,2})\b"
+    r"([A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'’\-]{1,24}"
+    r"(?:\s+(?:van|de|von|da|di|der|den|bin|al|la|[A-Z]\.|[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'’\-]{1,24})){1,2})\b"
 )
 _INLINE_ROLE_NAME_RE = re.compile(
     r"\b(?:managing\s+director|gesch[aä]ftsf[uü]hrer(?:in)?|chief\s+executive(?:\s+officer)?|"
@@ -62,21 +63,28 @@ _INLINE_ROLE_NAME_RE = re.compile(
     re.I,
 )
 _PERSON_PART = (
-    r"[A-ZÀ-ÖØ-Þ](?:[a-zà-öø-ÿ]+|(?=['’\-]))"
-    r"(?:['’\-][A-ZÀ-ÖØ-Þa-zà-öø-ÿ][a-zà-öø-ÿ]*)*"
+    r"(?:(?:Mc|Mac|De|La|Van|Fitz)[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ]+"
+    r"|[A-ZÀ-ÖØ-Þ](?:[a-zà-öø-ÿ]+|(?=['’\-]))"
+    r"(?:['’\-][A-ZÀ-ÖØ-Þa-zà-öø-ÿ][a-zà-öø-ÿ]*)*)"
 )
 _PERSON_TOKEN_RE = re.compile(rf"^{_PERSON_PART}$")
+_INITIAL_TOKEN_RE = re.compile(r"^[A-ZÀ-ÖØ-Þ]\.?$")
 _MIDDLE_PARTICLES = {"van", "de", "von", "da", "di", "der", "den", "bin", "al", "la"}
+_NON_NAME_PHRASES = frozenset({
+    "read more", "learn more", "view more", "find out", "home page", "read our",
+    "meet our", "green energy", "green power", "power grid", "smart grid",
+    "our story", "success story", "contact page", "more info", "meet team",
+})
 _NON_NAME_WORDS = {
-    "our", "the", "and", "for", "with", "about", "team", "meet", "read", "more",
+    "our", "the", "and", "for", "with", "about", "team",
     "view", "learn", "bio", "profile", "contact", "email", "click", "join", "careers",
     "jobs", "head", "chief", "director", "manager", "founder", "co-founder", "ceo",
     "cto", "coo", "cfo", "vp", "lead", "senior", "junior", "talent", "people",
     "human", "resources", "recruiter", "recruiting", "recruitment", "hiring",
-    "company", "privacy", "policy", "terms", "cookie", "cookies", "home", "page",
+    "company", "privacy", "policy", "terms", "cookie", "cookies", "home",
     "blog", "news", "press", "india", "delhi", "mumbai", "bangalore", "bengaluru",
-    "global", "climate", "energy", "solar", "green", "impact", "sustainability",
-    "sustainable", "carbon", "water", "power", "grid", "ventures", "capital", "labs",
+    "global", "climate", "energy", "solar", "impact", "sustainability",
+    "sustainable", "carbon", "water", "grid", "ventures", "capital", "labs",
     "tech", "technologies", "solutions", "services", "partners", "group", "inc",
     "ltd", "llc", "pvt", "gmbh", "follow", "linkedin", "twitter", "get", "touch",
     "reach", "send", "apply", "open", "roles", "positions", "all", "rights",
@@ -85,7 +93,7 @@ _NON_NAME_WORDS = {
     "design", "growth", "strategy", "data", "science", "office", "hq", "berlin",
     "london", "munich", "hamburg", "zurich", "europe", "asia", "america", "world",
     "we", "you", "your", "us", "hello", "welcome", "why", "how", "what", "who",
-    "work", "life", "culture", "mission", "vision", "values", "awards", "story",
+    "work", "life", "culture", "mission", "vision", "values", "awards",
     "faq", "support", "help", "impressum", "datenschutz", "karriere", "kontakt",
     "early", "career", "process", "sensible", "federal", "corporate", "development",
     "united", "states", "middle", "osaka", "gas", "electric", "electro",
@@ -95,7 +103,7 @@ _NON_NAME_WORDS = {
     "france", "vietnam", "japan", "china", "australia", "canada", "ireland", "africa",
     "pacific", "atlantic", "international", "national", "center", "centre", "council",
     "alliance", "network", "nexus", "forum", "summit", "leadership", "trust",
-    "society", "zero", "waste", "clean", "smart", "digital", "cyber", "cloud", "quantum",
+    "society", "zero", "waste", "clean", "digital", "cyber", "cloud", "quantum",
     "enterprise", "commercial", "industrial", "consumer", "retail", "products", "systems",
     "platform", "analytics", "research", "insights", "stories", "events", "projects",
     "reports", "opportunities", "overview", "summary", "environment",
@@ -219,14 +227,29 @@ _HR_RE = re.compile(
     re.I,
 )
 _DEPT_HEAD_RE = re.compile(
-    r"\b(?:head|svp|evp|vice\s+president|v[.]?p|director|manager|team lead|cto|coo|cfo|cmo|cio|cpo|cso|ciso)\b",
+    r"\b(?:head|svp|evp|vice\s+president|v[.]?p|director|manager|team lead|chief\s+(?!executive\b)\w+\s+officer|cto|coo|cfo|cmo|cio|cpo|cso|ciso|cro|clo)\b",
     re.I,
 )
 _EXCLUDED_ROLE_RE = re.compile(
-    r"\b(?:former|ex[\-\s]|retired|late|investor|advisor|advisory|board\s+observer|"
-    r"mentor|testimonial|customer(?!\s+(?:success|support|service|experience))|client|venture\s+capitalist|vc|invests?\s+in|"
+    r"\b(?:former(?!\s+[^,.;]{1,40},\s*now\b)|ex[\-\s]|retired|late|"
+    r"investor(?!\s+relations?)|advisor|advisory|board\s+observer|"
+    r"mentor|testimonial|customer(?!\s+(?:success|support|service|experience))|"
+    r"client(?!\s+(?:solutions?|delivery|services?|success|partnerships?|relations?|experience))|"
+    r"venture\s+capitalist|vc|invests?\s+in|"
     r"portfolio\s+founder|speaker|panelist|keynote|author\s+of|featured\s+in|"
     r"recruitment\s+process)\b",
+    re.I,
+)
+_HR_LEADER_RE = re.compile(
+    r"\b(?:chief\s+people\s+officer|chro|(?:head|vp|vice\s+president|director|svp|evp)\s+(?:of\s+)?"
+    r"(?:people|hr|human\s+resources|talent(?:\s+acquisition)?)|"
+    r"(?:people|hr|human\s+resources)\s+(?:director|head|vp)|personalleiter(?:in)?)\b",
+    re.I,
+)
+_IC_MANAGER_RE = re.compile(
+    r"^(?:(?:senior|sr\.?|junior|jr\.?|key|global|regional|enterprise|strategic|associate|staff)\s+)*"
+    r"(?:account|product|project|program|customer\s+success|client|engagement|delivery|case|"
+    r"community|social\s+media|content|brand|event|office|store)\s+manager\b",
     re.I,
 )
 
@@ -261,7 +284,7 @@ def _matches_company_email_domain(email_domain, comp_domain):
     if not comp_domain or _is_same_or_subdomain(email_domain, comp_domain):
         return True
     return (
-        comp_domain.split(".", 1)[0] in {"careers", "jobs", "corporate"}
+        comp_domain.split(".", 1)[0] in {"careers", "jobs", "corporate", "hr", "talent", "people"}
         and email_domain == _parent_domain(comp_domain)
     )
 
@@ -370,7 +393,10 @@ def _clean_linkedin(url):
 
 def _looks_like_person_name(raw_name, brand_tokens=()):
     name = re.sub(r"\s+", " ", str(raw_name or "")).strip(" .,;:|—–-")
-    if not (5 <= len(name) <= 50):
+    if not (4 <= len(name) <= 50):
+        return False
+    low_name = name.casefold()
+    if low_name in _NON_NAME_PHRASES:
         return False
     tokens = name.split(" ")
     if not (2 <= len(tokens) <= 4):
@@ -378,17 +404,21 @@ def _looks_like_person_name(raw_name, brand_tokens=()):
     if role_category(name) != "other":
         return False
     brand_set = {b.lower() for b in brand_tokens if len(b) >= 4}
+    full_tokens = 0
     for idx, tok in enumerate(tokens):
         low = tok.lower().rstrip(".")
         if low in _NON_NAME_WORDS:
             return False
         if brand_set and low in brand_set:
             return False
-        if idx > 0 and idx < len(tokens) - 1 and (low in _MIDDLE_PARTICLES or re.fullmatch(r"[A-Z]\.", tok)):
+        if idx > 0 and idx < len(tokens) - 1 and (low in _MIDDLE_PARTICLES or _INITIAL_TOKEN_RE.fullmatch(tok)):
+            continue
+        if _INITIAL_TOKEN_RE.fullmatch(tok) and (idx == 0 or idx == len(tokens) - 1):
             continue
         if not (2 <= len(tok) <= 28) or not _PERSON_TOKEN_RE.match(tok):
             return False
-    return True
+        full_tokens += 1
+    return full_tokens >= 1 and (full_tokens >= 2 or len(tokens) == 2 and any(len(t.rstrip(".")) >= 3 for t in tokens))
 
 
 def _html_to_text_and_links(raw):
@@ -538,16 +568,33 @@ def _name_key(name):
     return "".join(c for c in folded if not unicodedata.combining(c)).replace(" ", ".")
 
 
+def _name_variants(name):
+    """Return conservative mailbox local-part variants for an explicitly printed full name."""
+    folded = unicodedata.normalize("NFKD", str(name or "").casefold())
+    ascii_clean = "".join(c for c in folded if not unicodedata.combining(c))
+    parts = [p for p in re.findall(r"[a-z0-9]+", ascii_clean) if p]
+    if len(parts) < 2:
+        return set()
+    first, last = parts[0], parts[-1]
+    variants = {f"{first}.{last}", f"{first}_{last}", f"{first}-{last}", f"{first}{last}"}
+    if len(last) >= 3:
+        variants.add(f"{first[0]}{last}")
+    if len(parts) > 2:
+        mid = ".".join(parts)
+        variants.add(mid)
+    return variants
+
+
 def _mailbox_name(context, email):
-    """Use a literal first.last address to select a printed name, never infer one."""
+    """Use a literal printed mailbox (first.last, first_last, first-last, firstlast, flast) to select a name."""
     local = email.partition("@")[0].lower()
-    if "." not in local:
+    if len(local) < 4:
         return None
     for match in re.finditer(r"\b[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ'’\-A-ZÀ-ÖØ-Þ]+\b", context):
         words = context[match.start():].split()[:4]
         for length in range(2, len(words) + 1):
             name = " ".join(words[:length]).strip(" ,:;()–—.")
-            if _name_key(name) == local and _looks_like_person_name(name):
+            if local in _name_variants(name) and _looks_like_person_name(name):
                 return name
     return None
 
@@ -649,10 +696,10 @@ def _contact_block(lines, index, match):
         right = ""
     else:
         right = _filter_right_context(right)
-    # Descriptions often list a name, role and email on three consecutive lines.
-    if len(left.strip()) < 65 and "@" not in line[:match.start()]:
-        for previous in reversed(lines[max(0, index - 2):index]):
-            if len(previous) > 95 or "@" in previous or _BOILERPLATE_LINE_RE.search(previous):
+    # Descriptions often list a name, role, dept and email on consecutive lines.
+    if len(left.strip()) < 85 and "@" not in line[:match.start()]:
+        for previous in reversed(lines[max(0, index - 3):index]):
+            if len(previous) > 120 or "@" in previous or _BOILERPLATE_LINE_RE.search(previous):
                 break
             if _PHONE_LINE.fullmatch(previous):
                 continue
@@ -731,7 +778,7 @@ def extract_jd_contacts(raw_description, comp_domain=""):
         if (not clue and _HIRING_CLUE_RE.search(line) and not _BOILERPLATE_LINE_RE.search(line)
                 and not _JD_RECRUITER_RE.search(line) and not _HR_RE.search(line)
                 and not _RECRUITER_RE.search(line)):
-            clue = line[:240]
+            clue = line[:400]
         group = re.match(r"^(?:our )?((?:co[- ]?)?founders|hiring managers)\s*:", line, re.I)
         for match in _EMAIL_RE.finditer(line):
             email = _clean_email(match[0])
@@ -772,11 +819,20 @@ def extract_jd_contacts(raw_description, comp_domain=""):
                 title, rank = f"{label} (job listing)", 3
             else:
                 title, rank = "Job contact", 2
-            if rank == 1 or (email not in recruiter_emails and rank > contacts.get(email, (-1,))[0]):
+            if rank == 1:
+                if contacts.get(email, (-1,))[0] == 4:
+                    recruiter_emails.discard(email)
+                    continue
+                contacts[email] = (rank, {
+                    "name": contact_name,
+                    "email": email, "title": title, "provider": "jd_direct",
+                    "source_kind": "jd", "evidence": context[:360],
+                })
+            elif email not in recruiter_emails and rank > contacts.get(email, (-1,))[0]:
                 contacts[email] = (rank, {
                     "name": contact_name if rank else None,
                     "email": email, "title": title, "provider": "jd_direct",
-                    "source_kind": "jd", "evidence": context[:200],
+                    "source_kind": "jd", "evidence": context[:360],
                 })
 
     people = [person for _, person in sorted(contacts.values(), key=lambda pair: -pair[0])]
@@ -862,23 +918,30 @@ def role_category(title):
 
 # Prefer specific functions over generic words like "engineer" or "manager".
 _JOB_FUNCTIONS = (
-    ("Marketing", r"marketing|growth marketer|communications|public relations|seo|content writer"),
-    ("Sales", r"sales|account executive|account manager|business development|partnerships"),
+    ("Marketing", r"marketing|growth marketer|communications|public relations|seo|content writer|marknadschef"),
+    ("Sales", r"sales|account executive|account manager|business development|partnerships|commercial|försäljningschef|vertrieb"),
     ("Customer Success", r"customer success|customer support|customer service"),
-    ("Finance", r"finance|financial|accounting|accountant|controller|treasury|fp&a"),
-    ("Product", r"product (?:manager|owner|lead|management)"),
+    ("Finance", r"finance|financial|accounting|accountant|controller|treasury|fp&a|ekonomichef"),
+    ("Product", r"product (?:manager|owner|lead|management)|produktchef"),
     ("EHS", r"ehs|hse|hseq|occupational safety|health (?:and|&) safety"),
-    ("Civil Engineering", r"civil|structural|geotechnical|byggnadskonstruktör"),
+    ("Construction", r"construction|site manager|byggprojekt"),
+    ("Project Management", r"project manag\w+|program manag\w+|projektledare|projektleiter"),
+    ("Civil Engineering", r"civil|structural|geotechnical|byggnadskonstruktör|konstruktör"),
     ("Electrical Engineering", r"electrical|ec&i|power systems|substation|elektrotechnik"),
     ("Mechanical Engineering", r"mechanical|piping|stress engineer|maschinenbau"),
+    ("Manufacturing", r"manufacturing|production|plant manager|maintenance|driftschef|produktion"),
+    ("Quality", r"quality (?:assurance|control|manager|engineer)|qa/qc|qualität"),
     ("Design", r"ux|ui|graphic designer|product designer|user experience"),
     ("Data", r"data (?:analyst|scien\w+|engineer\w*|architect)|analytics|machine learning"),
-    ("IT", r"cybersecurity|information security|it (?:support|systems|administrator|manager)"),
-    ("Engineering", r"software|frontend|backend|front[ -]end|back[ -]end|full[ -]stack|devops|developer|sre|platform engineer|engineering manager"),
-    ("Supply Chain", r"supply chain|procurement|logistics"),
-    ("Sustainability", r"sustainability|esg|carbon accounting"),
+    ("IT", r"cybersecurity|information security|it (?:support|systems|administrator|manager)|it-chef"),
+    ("Engineering", r"software|frontend|backend|front[ -]end|back[ -]end|full[ -]stack|devops|developer|sre|platform engineer|engineering manager|entwicklung"),
+    ("Supply Chain", r"supply chain|procurement|logistics|einkauf"),
+    ("Sustainability", r"sustainability|sustainable|esg|carbon accounting|climate|decarboniz\w*|net zero|lca|life[ -]?cycle|biodiversity|environmental|renewable|battery|hydrogen|energy transition|hållbarhet|miljö|energi|nachhaltigkeit|umwelt"),
+    ("Policy", r"policy|public affairs|regulatory|advocacy"),
+    ("Strategy", r"strategy|corporate development|chief of staff"),
+    ("R&D", r"r&d|research and development|research scientist"),
     ("Legal", r"legal|counsel|lawyer"),
-    ("Operations", r"operations"),
+    ("Operations", r"operations|operational"),
 )
 
 
@@ -893,35 +956,48 @@ def job_department(job):
 
 
 _FUNCTION_ALIASES = {
-    "structural": "civil", "geotechnical": "civil", "construction": "civil", "byggnadskonstruktör": "civil",
+    "structural": "civil", "geotechnical": "civil", "byggnadskonstruktör": "civil", "konstruktör": "civil",
+    "construction": "civil", "site manager": "construction",
+    "projektledare": "project", "projektleiter": "project",
     "piping": "mechanical", "stress engineer": "mechanical", "maschinenbau": "mechanical",
     "ec&i": "electrical", "power systems": "electrical", "substation": "electrical", "elektrotechnik": "electrical",
     "hseq": "ehs", "hse": "ehs", "occupational safety": "ehs", "health and safety": "ehs",
-    "health & safety": "ehs", "environment": "ehs", "safety": "ehs",
-    "esg": "sustainability", "carbon accounting": "sustainability",
-    "procurement": "supply", "logistics": "supply", "supply chain": "supply",
+    "health & safety": "ehs", "safety": "ehs",
+    "esg": "sustainability", "carbon accounting": "sustainability", "sustainable": "sustainability",
+    "climate": "sustainability", "decarbonization": "sustainability", "net zero": "sustainability",
+    "environmental": "sustainability", "environment": "sustainability", "biodiversity": "sustainability",
+    "lca": "sustainability", "renewable": "sustainability", "energy transition": "sustainability",
+    "hållbarhet": "sustainability", "miljö": "sustainability", "nachhaltigkeit": "sustainability", "umwelt": "sustainability",
+    "cso": "sustainability",
+    "procurement": "supply", "logistics": "supply", "supply chain": "supply", "einkauf": "supply",
     "software": "engineering", "frontend": "engineering", "backend": "engineering",
     "front-end": "engineering", "back-end": "engineering", "full-stack": "engineering",
     "devops": "engineering", "developer": "engineering", "sre": "engineering",
-    "platform engineer": "engineering", "cto": "engineering",
+    "platform engineer": "engineering", "cto": "engineering", "entwicklung": "engineering",
     "analytics": "data", "machine learning": "data",
     "accounting": "finance", "accountant": "finance", "financial": "finance",
-    "controller": "finance", "treasury": "finance", "fp&a": "finance", "cfo": "finance",
-    "coo": "operations", "cmo": "marketing",
+    "controller": "finance", "treasury": "finance", "fp&a": "finance", "cfo": "finance", "ekonomichef": "finance",
+    "coo": "operations", "operational": "operations", "driftschef": "manufacturing", "produktion": "manufacturing",
+    "qualität": "quality",
+    "cmo": "marketing", "marknadschef": "marketing",
     "communications": "marketing", "public relations": "marketing", "seo": "marketing",
     "content writer": "marketing", "growth marketer": "marketing",
     "business development": "sales", "account executive": "sales", "account manager": "sales",
-    "partnerships": "sales",
+    "partnerships": "sales", "commercial": "sales", "cro": "sales", "försäljningschef": "sales", "vertrieb": "sales",
+    "cpo": "product", "produktchef": "product",
     "ux": "design", "ui": "design", "graphic designer": "design", "product designer": "design",
     "user experience": "design",
-    "human resources": "hr",
+    "human resources": "hr", "chro": "hr",
     "information technology": "it", "cybersecurity": "it", "information security": "it",
-    "cio": "it", "ciso": "it",
-    "counsel": "legal", "lawyer": "legal",
+    "cio": "it", "ciso": "it", "it-chef": "it",
+    "counsel": "legal", "lawyer": "legal", "clo": "legal",
+    "r&d": "research", "research and development": "research",
 }
 _WEAK_TERMS = {
     "and", "for", "the", "of", "in", "to", "solutions", "services", "management",
     "technical", "support", "business", "development", "executive", "leadership", "global",
+    "head", "director", "manager", "vp", "lead", "senior", "regional", "country", "group",
+    "chief", "officer", "team",
 }
 _DISCIPLINE_TERMS = frozenset({"civil", "mechanical", "electrical"})
 
@@ -975,6 +1051,8 @@ def _is_small_company_30_100(company):
 
 def department_match(title, departments, *, company=None):
     if role_category(title) != "dept_head":
+        return False
+    if _IC_MANAGER_RE.match(str(title or "").strip()):
         return False
     clauses = re.split(r"\s+(?:&|and|/)\s+|,\s*", title or "", flags=re.I)
     if len(clauses) > 1:
@@ -1188,6 +1266,12 @@ def published_name_matches(domain, people, emails, manager_names, *, allow_found
         if role_category(person.get("title")) in {"hr", "recruiter"}:
             continue
         matches = by_local.get(_name_key(name), set())
+        if len(matches) != 1:
+            for variant in _name_variants(name):
+                cand_matches = by_local.get(variant, set())
+                if len(cand_matches) == 1:
+                    matches = cand_matches
+                    break
         if len(matches) != 1 and allow_founder_first_name and role_category(person.get("title")) == "founder":
             first_key = _name_key(name.split()[0])
             if len(first_key) >= 4 and "." not in first_key and first_name_counts.get(name.split()[0].casefold()) == 1:
@@ -1337,8 +1421,8 @@ def select_job_contact(job, jd, company):
         "match_evidence": None, "review_email": None,
         "restricted": bool(jd.get("restricted")),
     }
-    if not domain or role == "unknown":
-        outcome["match_status"] = "missing_domain" if not domain else "missing_headcount"
+    if not domain:
+        outcome["match_status"] = "missing_domain"
         return outcome
 
     domain_norm = domain.strip().lower()
@@ -1349,7 +1433,7 @@ def select_job_contact(job, jd, company):
     people = list(jd.get("candidates", ())) + company_candidates(company)
     provider_verdicts = {}
     for cand in people:
-        if cand.get("provider") not in {"apollo", "hunter", "snov"}:
+        if cand.get("provider") not in {"apollo", "hunter", "snov", "getprospect"}:
             continue
         em = work_email(cand.get("email"), domain_norm)
         if not em:
@@ -1359,13 +1443,43 @@ def select_job_contact(job, jd, company):
             provider_verdicts[em] = "invalid"
         elif s in {"verified", "valid"} and provider_verdicts.get(em) != "invalid":
             provider_verdicts[em] = "verified"
+    if role == "unknown":
+        outcome["match_status"] = "missing_headcount"
+        # Preserve an explicit JD-named hiring manager/founder for review without fabricating headcount.
+        for person in jd.get("candidates", ()):
+            title = person.get("title") or ""
+            source = person.get("provider")
+            if source not in {"jd_direct", "llm_jd"} or role_category(title) not in {"hiring_manager", "founder"}:
+                continue
+            email = work_email(person.get("email"), domain_norm)
+            if not email or email in jd.get("blocked_emails", ()) or jd.get("restricted"):
+                continue
+            verdict = checks.get(email) or provider_verdicts.get(email)
+            own_status = (person.get("email_status") or "").strip().lower()
+            p_eff = {**person, "email_status": verdict} if verdict and (verdict == "invalid" or own_status not in {"invalid", "bounced", "undeliverable"}) else person
+            status = _status_for_host(p_eff, email, domain_norm, company.get("mx_valid"), mx_hosts)
+            if status == "invalid":
+                continue
+            outcome.update(
+                primary_name=person.get("name"), primary_title=title,
+                review_email=email, primary_linkedin_url=_clean_linkedin(person.get("linkedin_url")) or None,
+                primary_email_verified=status, source_provider=source,
+                match_evidence=person.get("evidence") or title,
+                confidence="low",
+            )
+            break
+        return outcome
     manager_names = {name.casefold() for name in jd.get("manager_names", ())}
+    department = job_department(job)
+    hr_opening = (
+        str(department or "").casefold() in {"hr", "human resources", "recruiting", "talent acquisition", "people"}
+        or bool(_HR_RE.search(job.get("title") or "") or _RECRUITER_RE.search(job.get("title") or ""))
+    )
     blocked = {
         _clean_email(c.get("email")) for c in people
-        if role_category(c.get("title")) in {"hr", "recruiter"}
+        if (role_category(c.get("title")) in {"hr", "recruiter"} and not (hr_opening and _HR_LEADER_RE.search(c.get("title") or "")))
         or _EXCLUDED_ROLE_RE.search(c.get("title") or "")
     }
-    department = job_department(job)
     choices = []
     for person in people:
         title = person.get("title") or ""
@@ -1379,7 +1493,7 @@ def select_job_contact(job, jd, company):
         elif source in {"jd_direct", "llm_jd"} and role_category(title) == "hiring_manager":
             kind = "matched"
         elif ((person.get("name") or "").casefold() in manager_names
-              and role_category(title) not in {"hr", "recruiter"}):
+              and (role_category(title) not in {"hr", "recruiter"} or (hr_opening and _HR_LEADER_RE.search(title)))):
             kind = "matched"
             evidence = f"Hiring manager named in listing: {person['name']}"
             if source == "jd_named_manager":
@@ -1387,7 +1501,9 @@ def select_job_contact(job, jd, company):
             person = {**person, "evidence": evidence}
         elif source == "jd_direct" and title.endswith(" (job listing)"):
             kind = "job_lead"
-        elif department_match(title, [department], company=company) or small_company_founder(title, company):
+        elif (department_match(title, [department], company=company)
+              or small_company_founder(title, company)
+              or (hr_opening and _HR_LEADER_RE.search(title))):
             kind = "department_lead"
         else:
             continue

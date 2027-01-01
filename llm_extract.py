@@ -39,10 +39,12 @@ from contact_matching import (
 
 PROMPT_VERSION = "v1"
 DEFAULT_MODELS = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b")
+GOOGLE_PRIMARY_MODEL = "gemma-4-26b-a4b-it"
+GOOGLE_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_MAX_CALLS = 50
-DEFAULT_MAX_CHARS = 4000
+DEFAULT_MAX_CHARS = 7500
 DEFAULT_TIMEOUT = 30
-DEFAULT_MAX_TOKENS = 1024
+DEFAULT_MAX_TOKENS = 1536
 DEFAULT_COOLDOWN_SECONDS = 60
 MAX_EMPLOYEES = 5_000_000
 
@@ -235,6 +237,11 @@ _TIGHT_FLOOR_PREFIX_RE = re.compile(
     r">=|≥|>)\s*$",
     re.I,
 )
+_TIGHT_STRICT_CEILING_PREFIX_RE = re.compile(
+    r"(?:\b(?:under|fewer\s+than|less\s+than|below|unter|weniger\s+als|"
+    r"mindre\s+[aä]n|moins\s+de)|(?<![=<>≤≥])<)\s*$",
+    re.I,
+)
 _TIGHT_CEILING_PREFIX_RE = re.compile(
     r"(?:\b(?:under|fewer\s+than|less\s+than|up\s+to|below|no\s+more\s+than|at\s+most|"
     r"unter|weniger\s+als|bis\s+zu|mindre\s+[aä]n|moins\s+de|maximum\s+of|max\.?)|"
@@ -295,6 +302,12 @@ class LLMBudget:
                 return False
             self._calls_made += count
             return True
+
+    def refund(self, count: int = 1) -> None:
+        if count <= 0:
+            return
+        with self._lock:
+            self._calls_made = max(0, self._calls_made - count)
 
 
 def _empty_result(status: str, *, calls_made: int = 0, reason: str | None = None) -> dict[str, Any]:
@@ -719,7 +732,14 @@ def _verify_quote(raw_quote: Any, haystack_folded: str) -> tuple[str | None, boo
     quote = _strip_outer_quotes(raw_quote)
     if not quote:
         return None, False
-    if len(quote) < 4 or not _contains_phrase(haystack_folded, quote):
+    if len(quote) < 4:
+        return None, True
+    if "[...]" in quote:
+        parts = [p.strip() for p in quote.split("[...]") if p.strip()]
+        if not parts or any(len(p) < 4 or not _contains_phrase(haystack_folded, p) for p in parts):
+            return None, True
+        return quote[:400], False
+    if not _contains_phrase(haystack_folded, quote):
         return None, True
     return quote[:400], False
 
@@ -930,8 +950,8 @@ def _span_bound_flags(
     spans: list[tuple[int, int, int]],
     raw_text: str,
     quote: str | None,
-) -> tuple[bool, bool]:
-    """Check floor/ceiling modifiers tightly adjacent to the matched number span."""
+) -> tuple[bool, bool, bool]:
+    """Check floor/ceiling/strict-ceiling modifiers tightly adjacent to the number span."""
     raw_start = -1
     if quote:
         m_raw = re.search(re.escape(_norm_ws(raw_text)), _norm_ws(quote), re.I)
@@ -951,10 +971,10 @@ def _span_bound_flags(
             q_end = raw_start + e
             after = norm_quote[q_end : q_end + 12]
         if _TIGHT_FLOOR_PREFIX_RE.search(before) or re.match(r"^\s*[km]?\s*\+", after, re.I):
-            return True, False
+            return True, False, False
         if _TIGHT_CEILING_PREFIX_RE.search(before):
-            return False, True
-    return False, False
+            return False, True, bool(_TIGHT_STRICT_CEILING_PREFIX_RE.search(before))
+    return False, False, False
 
 
 def _verify_headcount_claims(
@@ -1010,21 +1030,25 @@ def _verify_headcount_claims(
         target_for_flags = lo if lo is not None else hi
         assert target_for_flags is not None
         quote_ctx = quote if (quote and _contains_phrase(_fold(quote), raw_text)) else None
-        has_floor, has_ceiling = _span_bound_flags(target_for_flags, spans, raw_text, quote_ctx)
+        has_floor, has_ceiling, strict_ceiling = _span_bound_flags(target_for_flags, spans, raw_text, quote_ctx)
         if hi is not None and hi != target_for_flags and not has_floor and not has_ceiling:
-            hi_floor, hi_ceiling = _span_bound_flags(hi, spans, raw_text, quote_ctx)
+            hi_floor, hi_ceiling, hi_strict = _span_bound_flags(hi, spans, raw_text, quote_ctx)
             has_floor = has_floor or hi_floor
             has_ceiling = has_ceiling or hi_ceiling
+            strict_ceiling = strict_ceiling or hi_strict
 
         count: int | None = None
         out_min: int
         out_max: int
 
+        def _ceil(val: int) -> int:
+            return val - 1 if (strict_ceiling and val >= 2) else val
+
         if lo is not None and hi is not None and lo < hi:
             if hi == MAX_EMPLOYEES and has_floor and lo in grounded_nums:
                 out_min, out_max = lo, MAX_EMPLOYEES
             elif lo == 1 and has_ceiling and hi in grounded_nums:
-                out_min, out_max = 1, hi
+                out_min, out_max = 1, _ceil(hi)
             elif lo in grounded_nums and hi in grounded_nums:
                 out_min, out_max = lo, hi
             else:
@@ -1039,7 +1063,7 @@ def _verify_headcount_claims(
             if hi not in grounded_nums or not has_ceiling:
                 dropped["headcount"] += 1
                 continue
-            out_min, out_max = 1, hi
+            out_min, out_max = 1, _ceil(hi)
         else:
             assert lo is not None
             if lo not in grounded_nums:
@@ -1048,7 +1072,7 @@ def _verify_headcount_claims(
             if has_floor and not has_ceiling:
                 out_min, out_max = lo, MAX_EMPLOYEES
             elif has_ceiling and not has_floor:
-                out_min, out_max = 1, lo
+                out_min, out_max = 1, _ceil(lo)
             else:
                 count = lo
                 out_min, out_max = lo, lo
@@ -1183,14 +1207,30 @@ def verify_extraction(
             if dept_bad:
                 dropped["department"] += 1
 
-            # Require founder cue in a verified quote tied to this person (never window_folded).
+            # Require founder cue in a verified quote tied to this person (allowing
+            # card-style quotes like "Co-Founder & CEO" immediately adjacent to the name).
             if role_kind == "founder" or title_cat == "founder":
                 quote_folded = _fold(quote) if quote else ""
-                has_founder_cue = bool(
+                cue_in_quote = bool(
                     quote_folded
-                    and _contains_phrase(quote_folded, name)
                     and (_FOUNDER_RE.search(quote_folded) or re.search(r"\bfounded\s+by\b", quote_folded))
                 )
+                tied_to_name = bool(quote_folded and _contains_phrase(quote_folded, name))
+                if cue_in_quote and not tied_to_name:
+                    q_idx = window_folded.find(quote_folded)
+                    n_folded = _fold(name)
+                    if q_idx >= 0:
+                        nearby = window_folded[max(0, q_idx - 80) : q_idx + len(quote_folded) + 40]
+                        if _contains_phrase(nearby, n_folded):
+                            # Reject if quote mentions a different person's name.
+                            raw_q_slice = quote or ""
+                            other_in_quote = any(
+                                _strip_honorific(m.group(0)).casefold() != _strip_honorific(name).casefold()
+                                and _looks_like_person_name(m.group(0), brand_tokens=brands)
+                                for m in _NAME_SEQUENCE_RE.finditer(raw_q_slice)
+                            )
+                            tied_to_name = not other_in_quote
+                has_founder_cue = cue_in_quote and tied_to_name
                 if not has_founder_cue:
                     if title_cat == "founder":
                         title = ""
@@ -1295,17 +1335,28 @@ class _GoogleClient:
 class _RequestPacer:
     """Space request starts across models and shared extractor views."""
 
-    def __init__(self, interval: float):
+    def __init__(self, interval: float, tpm: int = 8000):
         self.interval = interval
+        self.tpm = max(1000, int(tpm))
         self.next_start = 0.0
+        self._last_start = 0.0
         self.lock = threading.Lock()
 
     def wait(self, estimated_tokens=0):
         with self.lock:
-            delay = self.next_start - time.monotonic()
+            now = time.monotonic()
+            delay = self.next_start - now
             if delay > 0:
                 time.sleep(delay)
-            self.next_start = time.monotonic() + max(self.interval, 60 * estimated_tokens / 8000)
+                now = time.monotonic()
+            self._last_start = now
+            self.next_start = now + max(self.interval, 60 * estimated_tokens / self.tpm)
+
+    def record_usage(self, actual_tokens: int) -> None:
+        if not actual_tokens or actual_tokens <= 0:
+            return
+        with self.lock:
+            self.next_start = self._last_start + max(self.interval, 60 * actual_tokens / self.tpm)
 
 
 def _resolve_models(models: Any, env: Mapping[str, str]) -> tuple[str, ...]:
@@ -1383,6 +1434,8 @@ class GroqExtractor:
         saw_rate_limit = False
         saw_error = False
         last_reason: str | None = None
+        google_fallback_allowed = False
+        has_gemma = any(m.startswith("gemma-") for m in self.models)
 
         with self._lock:
             has_clients = bool(self.clients)
@@ -1391,17 +1444,28 @@ class GroqExtractor:
             return None, 0, "disabled", "no_api_keys"
 
         for model in self.models:
+            is_google_model = model.startswith(("gemini-", "gemma-"))
             with self._lock:
                 snapshot = list(self.clients)
             for client in snapshot:
-                if isinstance(client, _GoogleClient) != model.startswith("gemini-"):
+                if isinstance(client, _GoogleClient) != is_google_model:
+                    continue
+                if (
+                    isinstance(client, _GoogleClient)
+                    and model == GOOGLE_FALLBACK_MODEL
+                    and has_gemma
+                    and not google_fallback_allowed
+                ):
                     continue
                 pair = (id(client), model)
                 with self._lock:
                     if client not in self.clients:
                         continue
-                    if time.monotonic() < self.cooldown.get(pair, 0):
+                    cd = self.cooldown.get(pair, 0)
+                    if time.monotonic() < cd:
                         saw_rate_limit = True
+                        if model.startswith("gemma-") and cd != float("inf"):
+                            google_fallback_allowed = True
                         continue
                 if not self.budget.consume(1):
                     self._record_status(_kind, model, "budget_exhausted")
@@ -1418,16 +1482,20 @@ class GroqExtractor:
                         "max_tokens": self.max_tokens,
                         "response_format": {"type": "json_object"},
                     }
-                    if model.startswith("qwen/"):
+                    if model.startswith("qwen/") or model.startswith("gemma-"):
                         kwargs["reasoning_effort"] = "none"
                     elif model.startswith("openai/gpt-oss-"):
                         kwargs["reasoning_effort"] = "low"
                     pacer = self._google_pacer if isinstance(client, _GoogleClient) else self._pacer
                     if pacer:
-                        # Approximate input tokens by UTF-8 size and reserve the output cap.
-                        estimate = len((_SYSTEM_PROMPT + prompt).encode()) // 3 + self.max_tokens
+                        # Conservative pre-call estimate without full max_tokens output reservation.
+                        estimate = len((_SYSTEM_PROMPT + prompt).encode()) // 4 + 250
                         pacer.wait(estimate)
                     response = client.chat.completions.create(**kwargs)
+                    usage = getattr(response, "usage", None)
+                    total_tokens = getattr(usage, "total_tokens", None) if usage is not None else None
+                    if pacer and isinstance(total_tokens, int) and total_tokens > 0:
+                        pacer.record_usage(total_tokens)
                     choices = getattr(response, "choices", None) or ()
                     if not choices:
                         saw_error = True
@@ -1468,6 +1536,7 @@ class GroqExtractor:
                     elif status == 404:
                         with self._lock:
                             self.cooldown[pair] = float("inf")
+                        self.budget.refund(1)
                         saw_error = True
                         last_reason = "model_not_found"
                         self._record_status(_kind, model, "http_404")
@@ -1475,12 +1544,21 @@ class GroqExtractor:
                         wait = _retry_after_seconds(exc, self.cooldown_seconds)
                         with self._lock:
                             self.cooldown[pair] = time.monotonic() + wait
+                        if model.startswith("gemma-"):
+                            google_fallback_allowed = True
+                        self.budget.refund(1)
                         saw_rate_limit = True
                         last_reason = "rate_limited"
                         self._record_status(_kind, model, "rate_limited")
                     else:
-                        with self._lock:
-                            self.cooldown[pair] = time.monotonic() + self.cooldown_seconds
+                        if model.startswith("gemma-") and (
+                            status == 503 or isinstance(exc, (requests.Timeout, TimeoutError))
+                        ):
+                            google_fallback_allowed = True
+                        # Only cool down non-Gemma or transient errors so non-transient 500s stay explicit.
+                        if not model.startswith("gemma-") or status == 503 or isinstance(exc, (requests.Timeout, TimeoutError)):
+                            with self._lock:
+                                self.cooldown[pair] = time.monotonic() + self.cooldown_seconds
                         saw_error = True
                         last_reason = type(exc).__name__
                         self._record_status(_kind, model, "error")
@@ -1609,13 +1687,16 @@ def build_extractor(
             from groq import Groq
 
             resolved_clients = [Groq(api_key=key, timeout=timeout, max_retries=0)]
-            pacer = _RequestPacer(interval=7.0)
+            pacer = _RequestPacer(interval=7.0, tpm=8000)
         google_key = (effective_env.get("GEMINI_API_KEY") or "").strip()
         if google_key:
             resolved_clients.append(_GoogleClient(google_key, timeout))
-            model = effective_env.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
-            resolved_models = tuple(resolved_models) + (model,)
-            google_pacer = _RequestPacer(interval=7.0)
+            primary = (effective_env.get("GEMINI_MODEL") or GOOGLE_PRIMARY_MODEL).strip()
+            google_models = [primary]
+            if primary.startswith("gemma-") and primary != GOOGLE_FALLBACK_MODEL:
+                google_models.append(GOOGLE_FALLBACK_MODEL)
+            resolved_models = tuple(dict.fromkeys((*resolved_models, *google_models)))
+            google_pacer = _RequestPacer(interval=7.0, tpm=250_000)
 
     return GroqExtractor(
         clients=resolved_clients,

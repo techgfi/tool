@@ -171,6 +171,7 @@ def _discover_api(
                     "location": smart_location(item.get("location")),
                     "job_type": normalize_job_type(raw_jt) or (raw_jt or None),
                     "department": _label(item.get("department")) or None,
+                    "industry": _label(item.get("industry")) or None,
                     "published_date": parse_posted_date(item.get("releasedDate")),
                 }
             )
@@ -208,6 +209,7 @@ def _fetch_detail_api(job: dict) -> dict | None:
         "location": smart_location(data.get("location"), job["location"]),
         "job_type": normalize_job_type(raw_jt) or (raw_jt or job["job_type"]),
         "department": _label(data.get("department")) or job["department"],
+        "industry": _label(data.get("industry")) or job.get("industry"),
         "published_date": parse_posted_date(data.get("releasedDate")) or job["published_date"] or datetime.now(timezone.utc).date().isoformat(),
         "original_description": description,
         "is_active": True,
@@ -334,6 +336,8 @@ def _scrape_pw_fallback(
                     type_el = page.locator('[itemprop="employmentType"]').first
                     raw_jt = clean_text(type_el.inner_text()) if type_el.count() > 0 else ""
                     date_meta = page.locator('meta[itemprop="datePosted"]').first
+                    ind_meta = page.locator('meta[itemprop="industry"]').first
+                    industry = clean_text(ind_meta.get_attribute("content")) if ind_meta.count() > 0 else ""
                     published = parse_posted_date(posting.get("datePosted")) if posting else None
                     if not published and date_meta.count() > 0:
                         published = parse_posted_date(date_meta.get_attribute("content"))
@@ -345,6 +349,7 @@ def _scrape_pw_fallback(
                             "location": smart_browser_location(job.get("location"), location),
                             "job_type": normalize_job_type(raw_jt) or raw_jt or job.get("job_type"),
                             "department": job.get("department"),
+                            "industry": industry or job.get("industry"),
                             "published_date": published or job.get("published_date") or datetime.now(timezone.utc).date().isoformat(),
                             "original_description": description,
                             "is_active": True,

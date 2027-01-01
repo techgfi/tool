@@ -73,6 +73,19 @@ def annotate_queue(rows):
             row.get("primary_email") or row.get("best_email") or row.get("review_email") or ""
         ).strip().lower()
 
+    def is_opt_out(row):
+        if _is_truthy(row.get("opt_out")):
+            return True
+        if _is_truthy(row.get("company_hold")) or (
+            str(row.get("restriction_type") or row.get("hold_reason") or "").strip().lower() == "cooldown"
+        ):
+            return False
+        return (
+            _is_truthy(row.get("restricted"))
+            or _is_truthy(row.get("outreach_restricted"))
+            or _is_truthy(row.get("recipient_restricted"))
+        )
+
     def is_restricted(row):
         return (
             _is_truthy(row.get("restricted"))
@@ -80,7 +93,7 @@ def annotate_queue(rows):
             or _is_truthy(row.get("recipient_restricted"))
         )
 
-    restricted = {address(r) for r in rows if is_restricted(r)}
+    restricted = {address(r) for r in rows if is_opt_out(r)}
     restricted.discard("")
     for row in rows:
         email = address(row)
@@ -156,23 +169,43 @@ def job_export(job, jd, company):
         row[key] = (company.get("discovery") or {}).get(key)
     row.update(contact_index=1, source_table=jd["source_table"], job_id=jd["job_id"], domain=jd["domain"],
                job_title=job.get("title"), updated_at=jd["updated_at"], **jd["outreach"])
-    provider = re.search(r"\bmx:(Microsoft 365|Google Workspace|\w+)", str(company.get("notes") or ""))
-    row["notes"] = provider[0] if provider else None
+    raw_notes = str(company.get("notes") or "")
+    kept_notes = [
+        m[0]
+        for pat in (
+            r"\bmx:(Microsoft 365|Google Workspace|\w+)",
+            r"\bwikidata:Q\d+",
+            r"\bsite_spa\b",
+            r"\bheadcount_unknown\b",
+            r"\blinkedin_only\b",
+            r"Fuzzy headcount \(20-45\)\.",
+        )
+        for m in [re.search(pat, raw_notes)]
+        if m
+    ]
+    row["notes"] = " ".join(kept_notes) or None
     return row
 
 
 def recipient_rows(job_rows):
-    """One entry per work address. Keep all source keys and the newest job link."""
+    """One entry per work address. Keep all source keys and prefer verified openings."""
     groups = defaultdict(list)
     for row in job_rows:
         if row["primary_email"] and row["match_status"] == "matched" and row["queue"] != "research":
             groups[row["primary_email"].lower()].append(row)
     for email, rows in sorted(groups.items()):
-        newest = max(rows, key=lambda r: r.get("published_at") or "")
+        best = max(
+            rows,
+            key=lambda r: (
+                r.get("queue") == "verified",
+                str(r.get("primary_email_verified") or "").strip().lower() == "verified",
+                r.get("published_at") or "",
+            ),
+        )
         yield {
-            **newest,
+            **best,
             "primary_email": email,
             "job_count": len(rows),
-            "restricted": newest["recipient_restricted"],
+            "restricted": best["recipient_restricted"],
             "job_refs": ", ".join(f"{r['source_table']}/{r['job_id']}" for r in rows),
         }

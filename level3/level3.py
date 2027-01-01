@@ -351,20 +351,34 @@ async def run() -> None:
         return
 
     ats_rows = fetch_all_rows(
-        lambda: supabase.table("ats_website").select("company_id").order("company_id")
+        lambda: supabase.table("ats_website").select("company_id, ats_url").order("company_id")
     )
     existing_ids = {str(r["company_id"]) for r in ats_rows if r.get("company_id") is not None}
-    def _norm_homepage(url):
+
+    def _norm_url(url):
         cleaned = str(url or "").strip().lower()
         cleaned = re.sub(r"^https?://(?:www\.)?", "", cleaned)
         return cleaned.rstrip("/")
 
+    existing_ats_urls = {_norm_url(r["ats_url"]) for r in ats_rows if r.get("ats_url")}
     existing_homepages = {
-        _norm_homepage(c["homepage_url"])
+        _norm_url(c["homepage_url"])
         for c in companies
         if str(c["id"]) in existing_ids and c.get("homepage_url")
     }
 
+    def mark_not_found(company_id: str, url: str, status: str):
+        result = retry_call(
+            lambda: supabase.table("companies")
+            .update({"status": status})
+            .eq("id", company_id)
+            .eq("careers_url", url)
+            .execute()
+        )
+        if not result.data:
+            raise RuntimeError("No matching company updated")
+
+    stats = Counter()
     pending = []
     for c in companies:
         if not is_valid_url(c.get("careers_url")):
@@ -373,17 +387,25 @@ async def run() -> None:
             continue
         if str(c["id"]) in existing_ids:
             continue
-        homepage = _norm_homepage(c.get("homepage_url"))
+        homepage = _norm_url(c.get("homepage_url"))
         if homepage and homepage in existing_homepages:
+            try:
+                mark_not_found(str(c["id"]), c["careers_url"], "duplicate company")
+                stats["duplicate_company"] += 1
+            except Exception as exc:
+                logger.error("Failed marking duplicate company %s: %s", c.get("name"), exc)
+                stats["save_failed"] += 1
             continue
         pending.append(c)
 
     logger.info("Pending companies to detect ATS: %d", len(pending))
     if not pending:
+        if stats["save_failed"]:
+            raise RuntimeError(f"{stats['save_failed']} database writes failed")
         return
 
-    stats = Counter()
     sem = asyncio.Semaphore(MAX_PAGES)
+    ats_url_lock = asyncio.Lock()
 
     def save_match(company_id: str, ats_name: str, ats_url: str, code_name: str):
         retry_call(
@@ -405,17 +427,6 @@ async def run() -> None:
             .execute()
         )
 
-    def mark_not_found(company_id: str, url: str, status: str):
-        result = retry_call(
-            lambda: supabase.table("companies")
-            .update({"status": status})
-            .eq("id", company_id)
-            .eq("careers_url", url)
-            .execute()
-        )
-        if not result.data:
-            raise RuntimeError("No matching company updated")
-
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(ignore_https_errors=True)
@@ -436,12 +447,30 @@ async def run() -> None:
                     stats["errors"] += 1
                     return
                 if ats != "Unknown" and clean:
+                    norm_ats = _norm_url(clean)
+                    async with ats_url_lock:
+                        if norm_ats in existing_ats_urls:
+                            is_dup_ats = True
+                        else:
+                            is_dup_ats = False
+                            existing_ats_urls.add(norm_ats)
+                    if is_dup_ats:
+                        try:
+                            await asyncio.to_thread(mark_not_found, company_id, row["careers_url"], "duplicate ats")
+                            stats["duplicate_ats"] += 1
+                            logger.info("SKIP duplicate ATS %s -> %s (%s)", company_name, ats, clean)
+                        except Exception as exc:
+                            logger.error("Failed marking duplicate ATS for %s: %s", company_name, exc)
+                            stats["save_failed"] += 1
+                        return
                     code_name = f"{to_snake_case(company_name)}_{to_snake_case(ats)}"
                     try:
                         await asyncio.to_thread(save_match, company_id, ats, clean, code_name)
                         stats["matched"] += 1
                         logger.info("MATCH %s -> %s (%s)", company_name, ats, clean)
                     except Exception as exc:
+                        async with ats_url_lock:
+                            existing_ats_urls.discard(norm_ats)
                         logger.error("Failed saving match for %s: %s", company_name, exc)
                         stats["save_failed"] += 1
                 else:

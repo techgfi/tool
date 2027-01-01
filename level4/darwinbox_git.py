@@ -277,10 +277,9 @@ def run_discovery(supabase) -> int:
         f"(discovered={len(all_jobs)}, success={counts['success']}, empty={counts['empty']}, "
         f"blocked={blocked}, failed={counts['failed'] - blocked}, insert_failed={failed})"
     )
-    if all_scrapes and blocked == len(all_scrapes):
-        print("::warning::All Darwinbox boards blocked access. No listings could be checked.")
-    else:
-        check_discovery(unblocked_scrapes)
+    if all_scrapes and counts["failed"] == len(all_scrapes):
+        raise RuntimeError(f"All {len(all_scrapes)} Darwinbox boards failed or blocked access")
+    check_discovery(unblocked_scrapes)
     return failed
 
 

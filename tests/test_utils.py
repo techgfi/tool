@@ -23,6 +23,7 @@ from publishing import (
 )
 from scraper_utils import (
     extract_jsonld_jobposting,
+    extract_jsonld_metadata,
     fetch_all_rows,
     html_to_text,
     is_sustainability_title,
@@ -126,22 +127,21 @@ class LocationFixTests(unittest.TestCase):
             "Delhi, ON",
             "Delhi, NY",
             "Salt Lake, UT",
+            "Remote",
+            "Remote (Hybrid)",
+            "Remote (IST)",
+            "Bengaluru, UK",
+            "Bengaluru, US.",
+            "Mumbai, Singapore",
+            "Pune | Berlin",
         ):
             self.assertFalse(is_india_location(loc), msg=f"Should reject {loc}")
 
     def test_india_and_bare_remote_accepted(self):
         for loc in (
-            "Remote",
-            "Remote (Hybrid)",
-            "Remote (IST)",
             "Remote, India",
             "Bengaluru",
             "Bengaluru (APAC)",
-            "Bengaluru, UK",
-            "Bengaluru (US)",
-            "Bengaluru, US.",
-            "Mumbai, Singapore",
-            "Pune | Berlin",
             "Mumbai, EMEA",
             "Global Hub, Pune",
             "Hyderabad, US Shift",
@@ -325,6 +325,28 @@ class ScraperUtilsTests(unittest.TestCase):
         posting = extract_jsonld_jobposting(html)
         self.assertIsNotNone(posting)
         self.assertEqual(posting["datePosted"], "2026-12-01")
+
+    def test_extract_jsonld_metadata(self):
+        meta = extract_jsonld_metadata(
+            {
+                "validThrough": "2027-02-15T23:59:59Z",
+                "hiringOrganization": {
+                    "name": "SolarCo GmbH",
+                    "sameAs": ["not-a-url", "https://solarco.example/about"],
+                },
+                "baseSalary": {
+                    "currency": "EUR",
+                    "value": {"minValue": 60000, "maxValue": 80000, "unitText": "YEAR"},
+                },
+                "industry": ["Renewable Energy", "Utilities"],
+            }
+        )
+        self.assertEqual(meta["valid_through"], "2027-02-15")
+        self.assertEqual(meta["hiring_organization"], "SolarCo GmbH")
+        self.assertEqual(meta["company_website"], "https://solarco.example/about")
+        self.assertEqual(meta["salary"], "EUR 60000-80000 YEAR")
+        self.assertEqual(meta["industry"], "Renewable Energy")
+        self.assertEqual(extract_jsonld_metadata(None)["valid_through"], None)
 
     def test_sustainability_title_precision(self):
         for title in (
@@ -596,6 +618,90 @@ class DiscoveryAndAtsTests(unittest.TestCase):
             with patch.dict("os.environ", {"SUPABASE_URL": "https://x.supabase.co", "SUPABASE_KEY": "k"}):
                 mod = _load_module("l5s_mod", "Sustainability/level5_sustain.py")
         self.assertTrue(any(pattern and __import__("re").search(pattern, "hsse manager") for pattern, _ in mod.KEYWORD_RULES))
+
+    def test_level3_dedupes_ats_url_and_marks_duplicate_company(self):
+        import asyncio
+
+        fake_pw = MagicMock()
+        with patch.dict(sys.modules, {"playwright": fake_pw, "playwright.async_api": fake_pw}):
+            mod = _load_module("level3_dedup_mod", "level3/level3.py")
+
+        companies = [
+            {"id": "1", "name": "Existing", "homepage_url": "https://acme.example", "careers_url": "https://acme.example/jobs", "status": "scanned"},
+            {"id": "2", "name": "DupHome", "homepage_url": "https://www.acme.example/", "careers_url": "https://acme.example/careers", "status": None},
+            {"id": "3", "name": "DupATS", "homepage_url": "https://brand.example", "careers_url": "https://brand.example/careers", "status": None},
+        ]
+        ats_rows = [{"company_id": "1", "ats_url": "https://boards.greenhouse.io/acme"}]
+        updates = []
+        inserts = []
+
+        class FakeTable:
+            def __init__(self, name):
+                self.name = name
+                self.filters = {}
+                self.payload = None
+                self.is_insert = False
+
+            def update(self, payload):
+                self.payload = payload
+                return self
+
+            def insert(self, payload):
+                self.is_insert = True
+                self.payload = payload
+                return self
+
+            def eq(self, col, val):
+                self.filters[col] = val
+                return self
+
+            def execute(self):
+                if self.is_insert:
+                    inserts.append((self.name, self.payload))
+                    return MagicMock(data=[self.payload])
+                if self.payload is not None:
+                    updates.append((self.filters["id"], self.payload["status"]))
+                    return MagicMock(data=[self.payload])
+                return MagicMock(data=[])
+
+        fake_db = MagicMock()
+        fake_db.table.side_effect = FakeTable
+        fake_pw_cm = MagicMock()
+        fake_ctx = MagicMock()
+        fake_ctx.route = MagicMock(return_value=asyncio.sleep(0))
+        fake_ctx.new_page = MagicMock(return_value=asyncio.sleep(0))
+        fake_ctx.close = MagicMock(return_value=asyncio.sleep(0))
+        fake_browser = MagicMock()
+        fake_browser.new_context = MagicMock(return_value=asyncio.sleep(0))
+        fake_browser.close = MagicMock(return_value=asyncio.sleep(0))
+
+        async def _fake_async_ctx():
+            return fake_ctx
+
+        async def _fake_page():
+            pg = MagicMock()
+            pg.close = MagicMock(return_value=asyncio.sleep(0))
+            return pg
+
+        fake_browser.new_context = lambda **_: _fake_async_ctx()
+        fake_ctx.new_page = lambda: _fake_page()
+
+        async def _fake_launch(**_):
+            return fake_browser
+
+        fake_pw_cm.__aenter__ = lambda self: asyncio.sleep(0, result=MagicMock(chromium=MagicMock(launch=_fake_launch)))
+        fake_pw_cm.__aexit__ = lambda self, *a: asyncio.sleep(0, result=False)
+
+        with (
+            patch.object(mod, "create_supabase_from_env", return_value=fake_db),
+            patch.object(mod, "fetch_all_rows", side_effect=[companies, ats_rows]),
+            patch.object(mod, "scrape_page", return_value=("Greenhouse", "https://boards.greenhouse.io/acme/")),
+            patch.dict(sys.modules, {"playwright.async_api": MagicMock(async_playwright=lambda: fake_pw_cm)}),
+        ):
+            asyncio.run(mod.run())
+
+        self.assertEqual(inserts, [])
+        self.assertEqual(sorted(updates), [("2", "duplicate company"), ("3", "duplicate ats")])
 
 
 if __name__ == "__main__":

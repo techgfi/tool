@@ -356,8 +356,8 @@ class OutreachPriorityTests(unittest.TestCase):
             emails_or_names,
             [
                 "ada@tiny.ai",
-                "linus@seed.ai",
                 "chief@mega.com",
+                "linus@seed.ai",
                 "nina@dept.com",
                 "Omar Ali",
             ],
@@ -367,8 +367,8 @@ class OutreachPriorityTests(unittest.TestCase):
             tiers,
             [
                 "P1_startup_verified_founder",
-                "P3_startup_review_founder",
                 "P4_hiring_manager_verified",
+                "P3_startup_review_founder",
                 "P7_dept_lead_review",
                 "P8_linkedin_lead",
             ],
@@ -942,6 +942,60 @@ class OutreachPriorityTests(unittest.TestCase):
             ),
         ]
         self.assertEqual(len(op.rollup_people(ambig)), 3)
+
+    def test_linkedin_dept_gate_freshness_tiebreak_and_nfkd_merge(self):
+        # LinkedIn-only Head of Legal must NOT clear an Engineering gap.
+        rows = [
+            _job_row(
+                job_id=1, domain="grid.io", company_name="Grid", title="Electrical Engineer",
+                mapped_department="Engineering", employee_count=400, size_bucket="enterprise_gt300",
+                target_role="hiring_manager", match_status="missing_contact",
+            ),
+            _job_row(
+                job_id=2, domain="grid.io", company_name="Grid", title="Electrical Engineer",
+                mapped_department="Engineering", employee_count=400, size_bucket="enterprise_gt300",
+                target_role="hiring_manager", match_status="missing_contact",
+                best_contact_name="Pat Legal", best_contact_title="Head of Legal",
+                best_linkedin_url="https://www.linkedin.com/in/pat-legal",
+            ),
+        ]
+        gaps = op.build_company_dept_gaps(rows)
+        self.assertTrue(any(g["is_gap"] and g["domain"] == "grid.io" for g in gaps))
+        # Freshness breaks ties cleanly inside the same tier.
+        fresh_rows = [
+            _job_row(
+                job_id=10, domain="old.io", company_name="OldCo", title="Engineer",
+                employee_count=10, target_role="founder", best_email="a@old.io",
+                best_contact_name="Ada Old", best_contact_title="Founder",
+                email_status="verified", match_status="matched", published_at="2026-08-01",
+            ),
+            _job_row(
+                job_id=11, domain="new.io", company_name="NewCo", title="Engineer",
+                employee_count=10, target_role="founder", best_email="a@new.io",
+                best_contact_name="Ada New", best_contact_title="Founder",
+                email_status="verified", match_status="matched", published_at="2026-12-30",
+            ),
+        ]
+        q = op.build_priority_queue(fresh_rows)
+        self.assertEqual([r["domain"] for r in q], ["new.io", "old.io"])
+        # NFKD diacritic folding merges LinkedIn-only row with email row.
+        merged_rows = [
+            _job_row(
+                job_id=20, domain="nord.se", company_name="Nord", title="Engineer",
+                employee_count=10, target_role="founder", best_email="asa@nord.se",
+                best_contact_name="Asa Lind", best_contact_title="Founder",
+                email_status="verified", match_status="matched",
+            ),
+            _job_row(
+                job_id=21, domain="nord.se", company_name="Nord", title="Engineer",
+                employee_count=10, target_role="founder",
+                best_contact_name="Åsa Lind", best_contact_title="Founder",
+                best_linkedin_url="https://www.linkedin.com/in/asa-lind",
+            ),
+        ]
+        mq = op.build_priority_queue(merged_rows)
+        self.assertEqual(len(mq), 1)
+        self.assertEqual(mq[0]["linkedin_url"], "https://www.linkedin.com/in/asa-lind")
 
 
 if __name__ == "__main__":

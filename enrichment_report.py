@@ -34,7 +34,7 @@ SIZE_ORDER = ("startup_lt30", "mid_30_300", "enterprise_gt300", "unknown")
 
 SOURCE_ORDER = (
     "jd_consensus", "site_crawl", "spa_extract", "web_discovery", "llm_extract",
-    "apollo", "hunter", "snov", "wikidata", "none",
+    "apollo", "hunter", "snov", "getprospect", "enrow", "datagma", "minelead", "wikidata", "none",
 )
 SOURCE_LABELS = {
     "jd_consensus": "Job listing",
@@ -45,6 +45,10 @@ SOURCE_LABELS = {
     "apollo": "Apollo",
     "hunter": "Hunter",
     "snov": "Snov",
+    "getprospect": "GetProspect",
+    "enrow": "Enrow",
+    "datagma": "Datagma",
+    "minelead": "Minelead",
     "wikidata": "Wikidata",
     "none": "None",
     "other": "Other",
@@ -78,12 +82,19 @@ _SOURCE_ALIASES = {
     "github_public": "web_discovery",
     "web_search": "web_discovery",
     "web_press_release": "web_discovery",
+    "web_linkedin": "web_discovery",
     "llm_jd": "llm_extract",
     "llm_site": "llm_extract",
     "apollo": "apollo",
     "hunter": "hunter",
     "snov": "snov",
     "snov_io": "snov",
+    "getprospect": "getprospect",
+    "getprospect_find": "getprospect",
+    "getprospect_verify": "getprospect",
+    "enrow": "enrow",
+    "datagma": "datagma",
+    "minelead": "minelead",
     "wikidata": "wikidata",
     "": "none",
     "none": "none",
@@ -307,6 +318,35 @@ def _classify_priority(
     return "p3"
 
 
+def _parse_source_urls(raw: Any) -> list[str]:
+    items: Any = raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                items = json.loads(text)
+            except (ValueError, TypeError):
+                return []
+        else:
+            items = [part.strip() for part in text.split(",") if part.strip()]
+    if not isinstance(items, list):
+        return []
+    return [url for u in items if (url := _safe_http_url(u))]
+
+
+def _review_email_status(row: dict[str, Any]) -> str:
+    explicit = _str(row.get("review_email_verified") or row.get("review_email_status")).lower()
+    if explicit:
+        return explicit
+    primary = _str(row.get("primary_email")).lower()
+    review = _str(row.get("review_email")).lower()
+    if primary and review and primary != review:
+        return "unknown"
+    return _str(row.get("email_status") or row.get("primary_email_verified")).lower() or "unknown"
+
+
 def _normalize_row(raw: dict[str, Any]) -> dict[str, Any]:
     emp_count = _parse_int(raw.get("employee_count"), None)
     jobs_30d = _parse_int(raw.get("jobs_30d"), 0)
@@ -368,14 +408,23 @@ def _normalize_row(raw: dict[str, Any]) -> dict[str, Any]:
     if "job_id" in raw:
         job_fields = {k: _str(raw.get(k)) for k in (
             "source_table", "job_id", "contact_index", "job_title", "department", "location", "published_at",
-            "expiry_date", "match_status", "match_evidence", "review_email",
+            "expiry_date", "match_status", "match_evidence", "review_email", "review_name", "review_title",
+            "mapped_department",
         )}
+        job_fields["review_email_verified"] = _review_email_status(raw)
         job_fields["job_url"] = _safe_http_url(raw.get("job_url"))
         job_fields["restricted"] = _parse_bool(raw.get("restricted")) is True
         job_fields["recipient_restricted"] = _parse_bool(raw.get("recipient_restricted")) is True
     return {
         **job_fields,
         "updated_at": _str(raw.get("updated_at")),
+        "review_name": _str(raw.get("review_name")),
+        "review_title": _str(raw.get("review_title")),
+        "review_email_verified": _review_email_status(raw),
+        "mapped_department": _str(raw.get("mapped_department")),
+        "source_urls": _parse_source_urls(raw.get("source_urls")),
+        "priority_tier": _str(raw.get("priority_tier")),
+        "priority_score": _parse_int(raw.get("priority_score"), None),
         "domain": domain,
         "company_name": company_name,
         "company_website": company_website,
@@ -479,7 +528,7 @@ def _compute_metrics(rows: list[dict[str, Any]], summary: dict[str, Any] | None)
     else:
         verified_review_emails = len({
             r["review_email"].lower() for r in rows
-            if r.get("review_email") and r["primary_email_verified"] == "verified"
+            if r.get("review_email") and r.get("review_email_verified") == "verified"
             and r.get("match_status") in {"job_lead", "department_lead"}
         })
     priority_dict = summary_dict.get("priority") if isinstance(summary_dict.get("priority"), dict) else {}
@@ -644,11 +693,15 @@ def _render_charts(metrics: dict[str, Any]) -> str:
         "apollo": "fill-slate",
         "hunter": "fill-moss",
         "snov": "fill-ochre",
+        "getprospect": "fill-emerald",
+        "enrow": "fill-teal",
+        "datagma": "fill-slate-soft",
+        "minelead": "fill-ochre",
         "wikidata": "fill-plum",
         "none": "fill-muted",
         "other": "fill-slate-soft",
     }
-    optional_sources = {"wikidata", "spa_extract", "web_discovery", "llm_extract"}
+    optional_sources = {"wikidata", "spa_extract", "web_discovery", "llm_extract", "getprospect", "enrow", "datagma", "minelead"}
     src_keys = [
         k for k in SOURCE_ORDER
         if k not in optional_sources or metrics["source_counts"].get(k, 0) > 0
@@ -854,11 +907,12 @@ def _render_diagnostics(metrics: dict[str, Any], summary: dict[str, Any] | None)
     )
 
 
-def _render_kpis(metrics: dict[str, Any]) -> str:
+def _render_kpis(metrics: dict[str, Any], *, job_rows_count: int | None = None) -> str:
     total = metrics["total_domains"]
-    jobs_sub = "covered by report rows"
+    jobs_shown = job_rows_count if job_rows_count is not None else metrics["jobs_covered"]
+    jobs_sub = "live job rows in report" if job_rows_count is not None else "covered by report rows"
     if metrics["live_jobs_summary"] is not None:
-        if metrics["live_jobs_summary"] != metrics["jobs_covered"] or metrics["skipped_no_domain"]:
+        if metrics["live_jobs_summary"] != jobs_shown or metrics["skipped_no_domain"]:
             parts = [f"{metrics['live_jobs_summary']} live total"]
             if metrics["skipped_no_domain"]:
                 parts.append(f"{metrics['skipped_no_domain']} no domain")
@@ -881,7 +935,7 @@ def _render_kpis(metrics: dict[str, Any]) -> str:
     li_only_sub = "email still needed"
 
     cards = [
-        ("Live jobs covered", f"{metrics['jobs_covered']:,}", jobs_sub, False),
+        ("Live jobs covered", f"{jobs_shown:,}", jobs_sub, False),
         ("Unique domains", f"{total:,}", domains_sub, False),
         ("Actionable contacts", f"{metrics['actionable']:,}", actionable_sub, True),
         ("Direct named emails", f"{metrics['direct_emails']:,}", direct_sub, False),
@@ -991,7 +1045,7 @@ def build_report_html(
             r["review_email"].lower() for r in normalized
             if r.get("queue") == "review_role"
             and r.get("review_email")
-            and r["primary_email_verified"] == "verified"
+            and r.get("review_email_verified") == "verified"
         }
         conflict_jobs = sum(1 for r in normalized if r["headcount_source"].lower() == "conflict")
         intro = (f'{len(normalized):,} live jobs across {len(domains):,} domains. '
@@ -1008,9 +1062,9 @@ def build_report_html(
         "INTRO": intro,
         "GENERATED_AT": _esc(generated_label),
         "MODE": mode,
-        "KPI_HTML": "" if job_mode else _render_kpis(metrics),
+        "KPI_HTML": _render_kpis(metrics, job_rows_count=len(normalized) if job_mode else None),
         "DIAG_HTML": _render_diagnostics(metrics, summary),
-        "CHARTS_HTML": "" if job_mode else _render_charts(metrics),
+        "CHARTS_HTML": _render_charts(metrics),
         "FOOTER_META": _render_footer_meta(summary),
         "DATA_JSON": _safe_json_for_script(normalized),
         "REPORT_META_JSON": _safe_json_for_script(meta),

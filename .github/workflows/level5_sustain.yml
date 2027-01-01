@@ -1,16 +1,6 @@
 name: Running level 5 Sustainability
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "Sustainability/level5_sustain.py"
-      - "publishing.py"
-      - "job_quality.py"
-      - "location_utils.py"
-      - "scraper_utils.py"
-      - "requirements-level5.txt"
-      - ".github/workflows/level5_sustain.yml"
   workflow_dispatch:
 
 permissions: {}
@@ -63,6 +53,7 @@ jobs:
       - name: Run script
         env:
           API_KEY1: ${{ secrets.API_KEY1 }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: .venv/bin/python "Sustainability/level5_sustain.py"

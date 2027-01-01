@@ -64,7 +64,7 @@ class LiveTests(unittest.TestCase):
         usage = Usage(db)
         self.assertFalse(usage.reserve("tavily"))
         self.assertFalse(usage.reserve("tavily"))
-        table.update.assert_called_once()
+        self.assertEqual(table.update.call_count, 2)
 
     @patch("llm_extract.requests.post")
     @patch("groq.Groq")
@@ -181,3 +181,49 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(client.list_worksheets.call_count, 1)
         self.assertEqual(added_jobs[0]["Review Title"], "Head of Electrical Engineering")
         self.assertEqual(summary["outreach"]["tiers"], {"B · Inferred decision-maker": 1})
+
+    def test_verified_leads_preserved_holds_expanded_mx_surfaced_and_rank_not_diffed(self):
+        # Verified Leads rows leaving the live set keep Email/Name/Company and only zero Open Jobs.
+        fc_ver = Mock(worksheet_name=zs.VERIFIED)
+        fc_ver.fetch_existing_records.return_value = {}
+        old_ver = {"old@northgrid.io": {
+            "row_index": 2, "Email": "old@northgrid.io", "Contact Name": "Old Lead",
+            "Company": "Northgrid", "Open Jobs": "2",
+        }}
+        zs._write_view(fc_ver, [zs.VERIFIED], zs.VERIFIED, zs.VERIFIED_FIELDS, old_ver, {}, 50, archive=True)
+        fc_ver.update_records.assert_called_once_with([{"row_index": 2, "Open Jobs": 0}])
+
+        # Expanded _holds statuses block re-contact; LinkedIn-only Priority Keys stay present; "No response" stays eligible for follow-up.
+        for status in ("Replied", "Meeting booked", "Not interested", "Wrong person", "Left company", "Bad email"):
+            b, _ = zs._holds({"k": {"Status": status, "Email": "x@co.io", "Priority Key": "email:x@co.io|co.io"}}, date(2026, 12, 31))
+            self.assertIn("x@co.io", b, status)
+        b_nr, _ = zs._holds({"k": {"Status": "No response", "Email": "nr@co.io", "Priority Key": "email:nr@co.io|co.io"}}, date(2026, 12, 31))
+        self.assertNotIn("nr@co.io", b_nr)
+
+        # mx_valid matched lead surfaces as B · Verify mailbox (Score 50), not Research (0).
+        mx_row = {"Email Status": "mx_valid", "Match Status": "matched", "Restricted": "No",
+                  "Domain": "northgrid.io", "Contact Name": "Alice Martin", "Tier": "", "Score": 0, "Reason": ""}
+        zs._rank_person(mx_row, None, None)
+        self.assertEqual(mx_row["Tier"], "B · Verify mailbox")
+        self.assertEqual(mx_row["Score"], 50)
+
+        # Diacritic mismatch passes _rank_person cleanly via _canonical_name.
+        fit_row = {**self.row, "review_name": "Åsa Lind", "match_status": "job_lead",
+                   "review_title": "Head of Electrical Engineering"}
+        prio = {"Email Status": "verified", "Restricted": "No", "Domain": "northgrid.io",
+                "Contact Name": "Asa Lind", "Tier": "", "Score": 0, "Reason": ""}
+        zs._rank_person(prio, None, (85, "Inferred", fit_row))
+        self.assertEqual(prio["Score"], 85)
+
+        # Rank-only shift in Priority People does NOT trigger a rewrite churn update.
+        pc = Mock(worksheet_name="Priority People")
+        pc.fetch_headers.return_value = [label for label, _ in zs.PRIORITY_ZOHO_COLUMNS]
+        rec = {label: "" for label, _ in zs.PRIORITY_ZOHO_COLUMNS}
+        rec.update({"Priority Key": "email:a@b.io|b.io", "Rank": "1", "Score": 900.0, "Open Jobs": "1", "row_index": 2})
+        pc.fetch_existing_records.return_value = {"email:a@b.io|b.io": rec}
+        mapped = {k: v for k, v in rec.items() if k != "row_index"}
+        mapped["Rank"] = 5
+        stats = zs._sync_priority_tab(pc, ["Priority People"], "Priority People", [("email:a@b.io|b.io", mapped)], 50)
+        self.assertEqual(stats["priority_rows_updated"], 0)
+        self.assertEqual(stats["priority_rows_unchanged"], 1)
+        pc.update_records.assert_not_called()

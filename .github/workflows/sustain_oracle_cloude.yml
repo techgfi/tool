@@ -1,14 +1,6 @@
 name: Running sustain-oracle_cloud URLs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "Sustainability/oracle_cloud.py"
-      - "Sustainability/oracle_common.py"
-      - "scraper_utils.py"
-      - "requirements-scraper.txt"
-      - ".github/workflows/sustain_oracle_cloude.yml"
   workflow_dispatch:
 
 permissions: {}

@@ -968,3 +968,53 @@ def extract_jsonld_jobposting(html: str) -> dict | None:
             if isinstance(graph, list):
                 stack.extend(graph)
     return None
+
+
+def extract_jsonld_metadata(posting: dict | None) -> dict:
+    """Extract optional lead-gen metadata from a schema.org JobPosting dict."""
+    out = {
+        "valid_through": None,
+        "hiring_organization": None,
+        "company_website": None,
+        "salary": None,
+        "industry": None,
+    }
+    if not isinstance(posting, dict):
+        return out
+    raw_valid = posting.get("validThrough")
+    if raw_valid:
+        iso = _ISO_DATE_RE.search(str(raw_valid))
+        if iso:
+            try:
+                out["valid_through"] = datetime(
+                    int(iso.group(1)), int(iso.group(2)), int(iso.group(3))
+                ).date().isoformat()
+            except ValueError:
+                pass
+    org = posting.get("hiringOrganization")
+    if isinstance(org, dict):
+        org_name = clean_text(org.get("name"))
+        if org_name:
+            out["hiring_organization"] = org_name
+        same_as = org.get("sameAs")
+        if isinstance(same_as, list):
+            same_as = next((x for x in same_as if isinstance(x, str) and x.startswith(("http://", "https://"))), None)
+        if isinstance(same_as, str) and same_as.startswith(("http://", "https://")):
+            out["company_website"] = same_as.strip()
+    salary = posting.get("baseSalary")
+    if isinstance(salary, dict):
+        val = salary.get("value")
+        cur = clean_text(salary.get("currency"))
+        if isinstance(val, dict):
+            mn, mx, unit = val.get("minValue"), val.get("maxValue"), clean_text(val.get("unitText"))
+            if mn is not None or mx is not None:
+                rng = f"{mn}-{mx}" if mn is not None and mx is not None else str(mn if mn is not None else mx)
+                out["salary"] = " ".join(p for p in (cur, rng, unit) if p)
+        elif val is not None and str(val).strip():
+            out["salary"] = " ".join(p for p in (cur, str(val).strip()) if p)
+    ind = posting.get("industry")
+    if isinstance(ind, list):
+        ind = ind[0] if ind else None
+    if ind and clean_text(ind):
+        out["industry"] = clean_text(ind)
+    return out

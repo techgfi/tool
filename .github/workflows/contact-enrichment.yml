@@ -103,15 +103,15 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
-          TINYFISH_API_KEY: ${{ secrets.TINYFISH_API_KEY }}
+          TINYFISH_API_KEY: ${{ (inputs.smoke_test || (!inputs.skip_paid && !inputs.dry_run)) && secrets.TINYFISH_API_KEY || '' }}
           STAGE: ${{ inputs.stage }}
           REDISCOVER: ${{ inputs.rediscover || 'false' }}
-          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
-          BRIGHT_DATA_API_KEY: ${{ secrets.BRIGHT_DATA_API_KEY }}
-          BRIGHT_DATA_ZONE: ${{ secrets.BRIGHT_DATA_ZONE }}
-          FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          EXA_API_KEY: ${{ (inputs.smoke_test || (!inputs.skip_paid && !inputs.dry_run)) && secrets.EXA_API_KEY || '' }}
+          BRIGHT_DATA_API_KEY: ${{ (inputs.smoke_test || (!inputs.skip_paid && !inputs.dry_run)) && secrets.BRIGHT_DATA_API_KEY || '' }}
+          BRIGHT_DATA_ZONE: ${{ (inputs.smoke_test || (!inputs.skip_paid && !inputs.dry_run)) && secrets.BRIGHT_DATA_ZONE || '' }}
+          FIRECRAWL_API_KEY: ${{ (inputs.smoke_test || (!inputs.skip_paid && !inputs.dry_run)) && secrets.FIRECRAWL_API_KEY || '' }}
+          GEMINI_API_KEY: ${{ (inputs.smoke_test || (!inputs.skip_llm && !inputs.dry_run)) && secrets.GEMINI_API_KEY || '' }}
+          TAVILY_API_KEY: ${{ (inputs.smoke_test || (!inputs.skip_paid && !inputs.dry_run)) && secrets.TAVILY_API_KEY || '' }}
           GITHUB_TOKEN: ${{ github.token }}
           API_KEY1: ${{ secrets.API_KEY1 }}
           GETPROSPECT_API_KEY: ${{ (inputs.smoke_test || (inputs.getprospect_backfill && !inputs.skip_paid && !inputs.dry_run)) && secrets.GETPROSPECT_API_KEY || '' }}
@@ -195,7 +195,7 @@ jobs:
 
       - name: Resume pending mailbox checks after full discovery
         if: >-
-          success() && inputs.stage == 'normal' && !inputs.skip_paid && !inputs.dry_run &&
+          !cancelled() && inputs.stage == 'normal' && !inputs.skip_paid && !inputs.dry_run &&
           !inputs.smoke_test && !inputs.zoho_verify && !inputs.getprospect_backfill &&
           !inputs.rediscover && !inputs.only_missing_contacts && !inputs.only_missing_headcount &&
           inputs.days == '0' && inputs.limit == '0'
@@ -207,28 +207,38 @@ jobs:
           DATAGMA_API_KEY: ${{ secrets.DATAGMA_API_KEY }}
           MINELEAD_API_KEY: ${{ secrets.MINELEAD_API_KEY }}
         run: |
-          if [ -n "$GETPROSPECT_API_KEY" ]; then
+          if [ -n "$GETPROSPECT_API_KEY" ] && [ -f artifacts/summary.json ]; then
             python contact_enrichment.py --use-paid --getprospect-backfill --summary-out artifacts/backfill.json
             python - <<'PYMERGE'
           import json
           from pathlib import Path
           summary = Path("artifacts/summary.json")
-          current = json.loads(summary.read_text())
-          backfill = json.loads(Path("artifacts/backfill.json").read_text())
+          backfill_path = Path("artifacts/backfill.json")
+          if not backfill_path.exists():
+              raise SystemExit(0)
+          current = json.loads(summary.read_text(encoding="utf-8"))
+          backfill = json.loads(backfill_path.read_text(encoding="utf-8"))
           for field in ("priority", "getprospect", "verified_unrestricted_emails", "review_email_checks",
                         "job_queues", "job_queues_expanded", "target_email_checks", "distinct_target_emails",
                         "jobs_with_target_email", "jobs_needing_research", "distinct_review_emails",
-                        "matched_by_role", "email_verified"):
-              if field in backfill:
+                        "matched_by_role", "email_verified", "job_statuses", "review_leads",
+                        "jobs_with_multiple_contacts", "restricted_jobs", "restricted_emails",
+                        "restricted_review_emails"):
+              if field in backfill and backfill[field] not in (None, {}, []):
                   current[field] = backfill[field]
           for field in ("job_rows_changed", "upsert_errors", "company_write_failures", "job_batch_failures"):
               current[field] = current.get(field, 0) + backfill.get(field, 0)
-          res = dict(current.get("reserved_api_attempts") or {})
-          for k, v in (backfill.get("reserved_api_attempts") or {}).items():
-              res[k] = res.get(k, 0) + v
-          current["reserved_api_attempts"] = res
-          current["usage_errors"] = [*(current.get("usage_errors") or ()), *(backfill.get("usage_errors") or ())]
-          summary.write_text(json.dumps(current))
+          for mapping in ("reserved_api_attempts", "credits_spent_this_run", "credits_by_endpoint"):
+              if mapping in current or mapping in backfill:
+                  merged = dict(current.get(mapping) or {})
+                  for k, v in (backfill.get(mapping) or {}).items():
+                      merged[k] = merged.get(k, 0) + v
+                  current[mapping] = merged
+          current["usage_errors"] = list(dict.fromkeys([
+              *(current.get("usage_errors") or ()),
+              *(backfill.get("usage_errors") or ()),
+          ]))
+          summary.write_text(json.dumps(current), encoding="utf-8")
           PYMERGE
           fi
 

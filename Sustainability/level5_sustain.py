@@ -15,7 +15,7 @@ from location_utils import (
     is_india_location,
     standardize_location,
 )
-from publishing import Enrichment, publish
+from publishing import Enrichment, clean_company_website, publish
 from scraper_utils import is_sustainability_title, normalize_job_type, vehicle_finance_title
 
 load_dotenv()
@@ -29,6 +29,7 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 LOCATION_CACHE = {}
 INDIA_LOCATION_CACHE = {}
+_STD_LOC_MEMO = {}
 _embedder = None
 _category_embeddings = None
 
@@ -184,22 +185,33 @@ def standardize_dedup_meta(row):
     ):
         return None
     meta = extract_dedup_meta(row)
-    meta["location"] = standardize_location(
+    std_loc = standardize_location(
         raw_location, llm_complete=enrichment.complete, cache=LOCATION_CACHE
     )
+    if row.get("id") is not None:
+        _STD_LOC_MEMO[row["id"]] = (raw_location, std_loc)
+    meta["location"] = std_loc
     return meta
 
 
 def build_row(row):
+    comp_data = extract_company_data(row)
+    company_name = comp_data["name"]
+    if str(company_name or "").strip().casefold() in {"", "unknown"}:
+        _STD_LOC_MEMO.pop(row.get("id"), None)
+        return {"skip_reason": "missing_company"}
     raw_location = row.get("location")
-    # Filter on raw location before standardization so non-India rows never spend Groq calls
-    # or bypass the filter via a collapsed "Remote" string.
-    if not is_india_location(raw_location, llm_complete=enrichment.complete, cache=INDIA_LOCATION_CACHE):
-        return None
-
-    standardized_location = standardize_location(
-        raw_location, llm_complete=enrichment.complete, cache=LOCATION_CACHE
-    )
+    memo = _STD_LOC_MEMO.pop(row.get("id"), None)
+    if memo is not None and memo[0] == raw_location:
+        standardized_location = memo[1]
+    else:
+        # Filter on raw location before standardization so non-India rows never spend Groq calls
+        # or bypass the filter via a collapsed "Remote" string.
+        if not is_india_location(raw_location, llm_complete=enrichment.complete, cache=INDIA_LOCATION_CACHE):
+            return None
+        standardized_location = standardize_location(
+            raw_location, llm_complete=enrichment.complete, cache=LOCATION_CACHE
+        )
     generated_description = enrichment.description(row["original_description"])
     if not generated_description:
         return {"generated_description": ""}
@@ -209,8 +221,6 @@ def build_row(row):
         "dept_source": dept_source,
         "dept_score": dept_score,
     }
-    comp_data = extract_company_data(row)
-    company_name = comp_data["name"]
     min_e = _to_int_or_none(row.get("min_exp"))
     max_e = _to_int_or_none(row.get("max_exp"))
 
@@ -218,7 +228,7 @@ def build_row(row):
         "job_id": int(row["id"]),
         "source_table": SOURCE_TABLE,
         "company_name": company_name,
-        "company_website": clean_utm_url(comp_data["homepage_url"]),
+        "company_website": clean_company_website(comp_data["homepage_url"]),
         "job_url": clean_utm_url(row.get("job_url")),
         "title": _clean_val(row.get("title")),
         "published_at": row["published_date"],
@@ -238,6 +248,7 @@ def build_row(row):
 
 
 def run_pipeline():
+    _STD_LOC_MEMO.clear()
     return publish(
         supabase,
         SOURCE_TABLE,

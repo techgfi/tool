@@ -1501,7 +1501,8 @@ class MatchingFixesTests(unittest.TestCase):
         self.assertEqual(manual["primary_email_type"], "direct_named")
         self.assertEqual(manual["primary_email"], f"maya@{DOMAIN}")
 
-        # Unknown role still suppresses both primary_email and review_email even with jd_direct HM.
+        # Unknown headcount preserves match_status=missing_headcount and primary_email=None,
+        # while surfacing an explicit JD hiring manager in review_email (no fabricated headcount).
         unknown_role = select_job_contact(
             listing(),
             {"domain": DOMAIN, "candidates": [{
@@ -1512,7 +1513,8 @@ class MatchingFixesTests(unittest.TestCase):
         )
         self.assertEqual(unknown_role["match_status"], "missing_headcount")
         self.assertIsNone(unknown_role["primary_email"])
-        self.assertIsNone(unknown_role["review_email"])
+        self.assertEqual(unknown_role["review_email"], f"maya@{DOMAIN}")
+        self.assertEqual(unknown_role["primary_title"], "Hiring Manager")
 
         # Non-dict discovery.checks / email_sources and mixed-case domain do not break matching.
         robust = select_job_contact(
@@ -1528,6 +1530,46 @@ class MatchingFixesTests(unittest.TestCase):
         )
         self.assertEqual(robust["match_status"], "matched")
         self.assertEqual(robust["primary_email_verified"], "mx_valid")
+
+    def test_matching_precision_names_hr_openings_and_getprospect_verdict(self):
+        from contact_matching import (
+            _looks_like_person_name, department_match, select_job_contact,
+            published_name_matches,
+        )
+        for real_name in ("Rachel Green", "Meet Shah", "A. Kumar", "Liam McDonald", "Claire DeLuca"):
+            self.assertTrue(_looks_like_person_name(real_name), real_name)
+        for junk in ("Read More", "Home Page", "Green Energy", "Power Grid"):
+            self.assertFalse(_looks_like_person_name(junk), junk)
+        # Weak terms and peer IC managers do not trigger false department_match hits.
+        self.assertFalse(department_match("Head of Legal", ["Regional"]))
+        self.assertFalse(department_match("Account Manager", ["Sales"]))
+        self.assertFalse(department_match("Senior Product Manager", ["Product"]))
+        # Environment maps to Sustainability, not EHS.
+        self.assertTrue(department_match("Head of Environmental Strategy", ["Sustainability"]))
+        self.assertFalse(department_match("Head of Environment", ["EHS"]))
+        self.assertTrue(department_match("Chief Sustainability Officer", ["Sustainability"]))
+        self.assertTrue(department_match("Head of R&D", ["R&D"]))
+        # HR openings allow VP People / CHRO while still blocking IC recruiters.
+        hr_co = cached(120, primary_name="Nora Berg", primary_title="VP of People",
+                       primary_email=f"nora@{DOMAIN}", primary_email_verified="verified",
+                       source_provider="apollo")
+        hr_dec = select_job_contact(listing(title="Talent Acquisition Manager", department="HR"), {"domain": DOMAIN}, hr_co)
+        self.assertEqual(hr_dec["match_status"], "department_lead")
+        self.assertEqual(hr_dec["review_email"], f"nora@{DOMAIN}")
+        # GetProspect verdict promotes JD candidate without company-level checks dict.
+        gp_dec = select_job_contact(
+            listing(),
+            {"domain": DOMAIN, "candidates": [
+                {"name": "Maya Sen", "title": "Hiring Manager", "email": f"maya@{DOMAIN}", "provider": "jd_direct"},
+                {"name": "Maya Sen", "title": "Hiring Manager", "email": f"maya@{DOMAIN}", "email_status": "verified", "provider": "getprospect"},
+            ]},
+            cached(80),
+        )
+        self.assertEqual(gp_dec["match_status"], "matched")
+        self.assertEqual(gp_dec["primary_email_verified"], "verified")
+        # published_name_matches handles first_last and flast.
+        found = list(published_name_matches(DOMAIN, [{"name": "Alice Martin", "title": "Founder"}], [f"amartin@{DOMAIN}"], []))
+        self.assertEqual([p["email"] for p in found], [f"amartin@{DOMAIN}"])
 
     def test_select_company_contact_uses_subdomain_mx_hosts(self):
         from contact_matching import select_company_contact
@@ -1638,7 +1680,8 @@ class MatchingFixesTests(unittest.TestCase):
             ("Head of DevOps", ["Engineering"]),
             ("Head of Machine Learning", ["Data"]),
             ("Head of Construction", ["Civil Engineering"]),
-            ("Head of Environment", ["EHS"]),
+            ("Head of Health & Safety", ["EHS"]),
+            ("Head of Environment", ["Sustainability"]),
             ("SVP Engineering", ["Engineering"]),
             ("EVP Sales", ["Sales"]),
             ("CIO", ["IT"]),

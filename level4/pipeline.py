@@ -15,9 +15,11 @@ def normalize_scrape_rows(scrapes):
     for row in scrapes:
         status = row.get("status")
         if status not in VALID_SCRAPE_STATUSES:
+            label = "truncated/partial board" if status == "partial" else f"scrape status {status!r}"
             print(
-                f"::warning::Mapping scrape status {status!r} to 'failed' "
-                f"for ats_website_id={row.get('ats_website_id')}"
+                f"::warning::Mapping {label} to 'failed' "
+                f"for ats_website_id={row.get('ats_website_id')} "
+                "(public.scrapes allows success/empty/failed)"
             )
             row = {**row, "status": "failed"}
         out.append(row)

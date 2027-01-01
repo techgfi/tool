@@ -74,17 +74,34 @@ def repair(row, raw):
     return patch
 
 
-def pages(db, table, key, size=100, action=None):
+def pages(db, table, key, size=100, action=None, tie_breaker=None):
     cursor = 0
+    tb_cursor = None
     while True:
-        query = db.table(table).select("*").gt(key, cursor)
+        query = db.table(table).select("*")
         if action:
             query = query.eq("action", action)
-        rows = execute(query.order(key).limit(size))
+        if tie_breaker and tb_cursor is not None:
+            if isinstance(cursor, int) and re.fullmatch(r"[a-z_]+", str(tb_cursor)):
+                query = query.or_(
+                    f"{key}.gt.{cursor},and({key}.eq.{cursor},{tie_breaker}.gt.{tb_cursor})"
+                )
+            else:
+                query = query.gt(key, cursor)
+        else:
+            query = query.gt(key, cursor)
+        query = query.order(key)
+        if tie_breaker:
+            query = query.order(tie_breaker)
+        rows = execute(query.limit(size))
         if not rows:
             break
         yield rows
+        if len(rows) < size:
+            break
         cursor = rows[-1][key]
+        if tie_breaker:
+            tb_cursor = rows[-1].get(tie_breaker)
 
 
 def run(db, apply=False, repairs=False, check_links=True):
@@ -92,13 +109,16 @@ def run(db, apply=False, repairs=False, check_links=True):
     stats = Counter()
     prior = {}
     repaired = set()
-    if apply:
-        for page in pages(db, REVIEWS, "publication_id", action="suspect"):
-            for event in page:
-                prior[event["publication_id"]] = event
-        if repairs:
-            for page in pages(db, REVIEWS, "publication_id", action="repair"):
-                repaired.update(event["publication_id"] for event in page)
+    recorded_actions = set()
+    for page in pages(db, REVIEWS, "publication_id", action="suspect"):
+        for event in page:
+            prior[event["publication_id"]] = event
+    if repairs:
+        for page in pages(db, REVIEWS, "publication_id", action="repair"):
+            repaired.update(event["publication_id"] for event in page)
+    for act in ("closed", "duplicate", "irrelevant"):
+        for page in pages(db, REVIEWS, "publication_id", action=act):
+            recorded_actions.update((act, event["publication_id"]) for event in page)
     originals = set()
     for page in pages(db, TARGET, "id"):
         raw = {}
@@ -134,23 +154,49 @@ def run(db, apply=False, repairs=False, check_links=True):
             }
             prev = prior.get(row["id"])
             if check_links and key and key[0] == "zoho":
+                if ("closed", row["id"]) in recorded_actions:
+                    stats["closure_signals"] += 1
+                    continue
                 status = listing_status(url)
                 time.sleep(0.8)
                 stats["checked"] += 1
                 stats["zoho_" + status] += 1
                 action = closure_action(row, prev, status, now)
-                if action in ("reset", "suspect") and prev and apply:
+                if action == "reset" and prev and apply:
                     execute(
                         db.table(REVIEWS)
                         .delete()
                         .eq("publication_id", row["id"])
                         .eq("action", "suspect")
                     )
+                if action == "closed" and ("closed", row["id"]) in recorded_actions:
+                    stats["closure_signals"] += 1
+                    continue
                 if action in ("suspect", "closed"):
                     print(f"{action} publication {row['id']}")
                     stats[action] += 1
                     if apply:
-                        execute(db.table(REVIEWS).insert(dict(event, action=action)))
+                        if action == "suspect" and prev:
+                            # Atomic in-place refresh so a failed write never drops the prior suspect window.
+                            updated = execute(
+                                db.table(REVIEWS)
+                                .update(
+                                    {
+                                        "source_table": row["source_table"],
+                                        "job_id": row["job_id"],
+                                        "job_url": url,
+                                        "checked_at": now.isoformat(),
+                                    }
+                                )
+                                .eq("publication_id", row["id"])
+                                .eq("action", "suspect")
+                            )
+                            if not updated:
+                                execute(db.table(REVIEWS).insert(dict(event, action=action)))
+                        else:
+                            execute(db.table(REVIEWS).insert(dict(event, action=action)))
+                        if action == "closed":
+                            recorded_actions.add(("closed", row["id"]))
                 if status == "closed":
                     stats["closure_signals"] += 1
                     continue
@@ -179,12 +225,16 @@ def run(db, apply=False, repairs=False, check_links=True):
                 action = "repair"
             if not repairs:
                 continue
+            if action in ("duplicate", "irrelevant") and (action, row["id"]) in recorded_actions:
+                continue
             stats[action] += 1
             print(
                 f"{action} publication {row['id']} {sorted(event.get('changes', {}))}"
             )
             if apply and repairs:
                 execute(db.table(REVIEWS).insert(dict(event, action=action)))
+                if action in ("duplicate", "irrelevant"):
+                    recorded_actions.add((action, row["id"]))
     print("Applied" if apply else "Preview", dict(stats))
     return stats
 

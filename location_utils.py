@@ -492,16 +492,16 @@ def offline_india_check(raw_location: str) -> bool | None:
     # Explicit foreign country codes on city/state pairs override homonyms.
     if norm_frags and norm_frags[-1] in {"pk", "jp"}:
         return False
+    has_ambiguous_india = any(f in _AMBIGUOUS_INDIAN_CITIES for f in norm_frags)
+    if any(_is_hard_foreign_fragment(f, allow_region_abbr=has_ambiguous_india) for f in norm_frags):
+        return False
+
     has_unambiguous_india = any(
         (f in INDIAN_STATES or f in CITY_STATE_MAP) and f not in _AMBIGUOUS_INDIAN_CITIES
         for f in norm_frags
     )
     if has_unambiguous_india:
         return True
-
-    has_ambiguous_india = any(f in _AMBIGUOUS_INDIAN_CITIES for f in norm_frags)
-    if any(_is_hard_foreign_fragment(f, allow_region_abbr=has_ambiguous_india) for f in norm_frags):
-        return False
 
     if has_ambiguous_india:
         return True
@@ -513,7 +513,7 @@ def offline_india_check(raw_location: str) -> bool | None:
         if lookup_city(frag, score_cutoff=95):
             return True
     if _is_bare_remote(low):
-        return True
+        return False
     return None
 
 
@@ -536,7 +536,7 @@ def is_india_location(raw_location, llm_complete=None, cache=None) -> bool:
 
     prompt = (
         "Is this job location physically inside India? "
-        "Remote with no country = True; Remote outside India = False; unclear = False.\n"
+        "Remote with no country = False; Remote outside India = False; unclear = False.\n"
         f'Location: "{raw_location}"\n'
         "Answer ONLY True or False."
     )

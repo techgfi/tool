@@ -182,7 +182,12 @@ def test_small_company_founder_ranges_and_cto_discipline_round_trip():
         employee_count=None, employee_min=40, employee_max=80,
         headcount_source="reported_range", review_title="Founder, Nordics",
     ))
-    assert fit and fit[0] == 60
+    assert fit and fit[0] == 75
+    plain_founder_fit = inferred_fit(review(
+        employee_count=None, employee_min=40, employee_max=80,
+        headcount_source="reported_range", review_title="Founder",
+    ))
+    assert plain_founder_fit and plain_founder_fit[0] == 60
 
     co_60 = {"employee_count": 60}
     co_500 = {"employee_count": 500}
@@ -210,6 +215,11 @@ def test_scope_match_aliases_suffixes_regions_and_conflicts():
         ("Head of Engineering, India", "Berlin, Germany", None),
         ("Head of Engineering, DACH", "Stockholm, Sweden", None),
         ("Head of Engineering, United States", "London, UK", None),
+        ("Head of Engineering, APAC", "Singapore", True),
+        ("Global Head of Sustainability", "Stockholm, Sweden", True),
+        ("Head of SE", "Berlin, Germany", False),
+        ("Head of India Operations", "Bengaluru", True),
+        ("Head of Engineering, CA", "San Francisco, US", False),
         ("Head of IT", "Berlin, Germany", False),
         ("Head of Engineering in Sweden", "Berlin, Germany", None),
     ]
@@ -231,4 +241,10 @@ def test_best_fits_keyed_by_email_and_domain_and_prefers_mapped_department():
     assert ("alice@alpha.io", "alpha.io") in fits
     assert ("alice@alpha.io", "beta.io") not in fits
     assert "alice@alpha.io" not in fits
+    # Initial / honorific variants for the same person do not veto each other.
+    compat = best_fits([
+        review(review_name="Alice Martin", review_title="Head of Electrical Engineering, Nordics"),
+        review(job_id=43, review_name="Dr. A. Martin", review_title="Head of Electrical Engineering, Nordics"),
+    ])
+    assert ("alice@northgrid.io", "northgrid.io") in compat
 

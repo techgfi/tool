@@ -51,7 +51,7 @@ CONNECT_TIMEOUT = 5
 READ_TIMEOUT = 8
 MAX_REDIRECTS = 3
 MAX_HTML_BYTES = 512 * 1024
-MAX_JSON_BYTES = 256 * 1024
+MAX_JSON_BYTES = 1024 * 1024
 MAX_README_BYTES = 128 * 1024
 MAX_EVIDENCE_CHARS = 240
 MAX_LINE_CHARS = 1200
@@ -149,7 +149,7 @@ _ROLE_CLAUSE_RE = re.compile(
     r"co[\s\-]?founders?(?:\s*(?:&|and|/|,)\s*(?:ceo|cto|coo|cfo|cmo|president|chief\s+[a-z]+\s+officer))?|"
     r"founders?(?:\s*(?:&|and|/|,)\s*(?:ceo|cto|coo|cfo|cmo|president|chief\s+[a-z]+\s+officer))?|"
     r"founding\s+(?:partner|engineer|cto|ceo)|"
-    r"chief\s+(?:executive|technology|technical|operating|financial|marketing|product|revenue|commercial|people|human\s+resources)(?:\s+officer)?|"
+    r"chief\s+(?:executive|technology|technical|operating|financial|marketing|product|revenue|commercial|people|human\s+resources|sustainability|climate|impact|science|engineering|ai|digital|strategy|legal)(?:\s+officer)?|"
     r"(?:ceo|cto|coo|cfo|cmo|cro|cpo|vp|v\.p\.|svp|evp)(?:\s+(?:of|for)\s+[A-Za-z][A-Za-z0-9 /&,\-]{1,40}|\s+[A-Za-z][A-Za-z0-9 &\-]{1,35})?|"
     r"vice\s+president(?:\s+(?:of|for)\s+[A-Za-z][A-Za-z0-9 /&,\-]{1,45})?|"
     r"managing\s+director(?:\s+[A-Za-z][A-Za-z0-9 /&\-]{1,30})?|"
@@ -569,15 +569,19 @@ def _slugify_company(value: str) -> str:
     return slug[:39]
 
 
-def _clean_strict_email(raw: str, domain: str) -> str | None:
+def _clean_strict_email(raw: str, domain: str, *, allow_founders: bool = False) -> str | None:
     """Accept ONLY non-generic, non-OSS-generic, non-boilerplate, non-freemail company-domain emails."""
     norm_domain = _host_without_www(domain)
     if not norm_domain:
         return None
-    email = work_email(raw, norm_domain, allow_inbox=False)
-    if not email or is_boilerplate_email(email) or is_generic_email(email):
+    email = work_email(raw, norm_domain, allow_inbox=allow_founders)
+    if not email or is_boilerplate_email(email):
         return None
     local = email.partition("@")[0].lower()
+    if allow_founders and local in {"founder", "founders"}:
+        return email
+    if is_generic_email(email):
+        return None
     if local in _OSS_GENERIC_LOCALS:
         return None
     parts = [p for p in re.split(r"[._+\-]", local) if p]
@@ -884,6 +888,7 @@ def _extract_people_from_text_block(
     page_linkedin_url: str | None = None,
     allow_email_only_named: bool = True,
     skip_pr_boilerplate: bool = True,
+    allow_founders: bool = False,
 ) -> tuple[list[dict], list[dict], list[str]]:
     """Extract (people, excluded_people, emails) from a snippet, README, or press release."""
     people: list[dict] = []
@@ -909,7 +914,7 @@ def _extract_people_from_text_block(
     seen_keys: set[tuple] = set()
 
     def _add_record(name, title, email, seg, linkedin_url=None, force_excluded=False):
-        clean_e = _clean_strict_email(email, domain) if email else None
+        clean_e = _clean_strict_email(email, domain, allow_founders=allow_founders) if email else None
         is_target, is_rec = _is_actionable_or_recruiter_role(title)
         if force_excluded or is_rec:
             rec = _make_person(
@@ -955,7 +960,7 @@ def _extract_people_from_text_block(
 
         seg_emails = []
         for em in _EMAIL_RE.finditer(seg):
-            cleaned = _clean_strict_email(em.group(0), domain)
+            cleaned = _clean_strict_email(em.group(0), domain, allow_founders=allow_founders)
             if cleaned and cleaned not in seg_emails:
                 seg_emails.append(cleaned)
 
@@ -1302,6 +1307,7 @@ def discover_github(
     if "github" in blocked_providers:
         result["status"] = "rate_limited"
         return result
+    search_blocked = "github_search" in blocked_providers
 
     env_map = os.environ if env is None else env
     token = github_token if github_token is not None else (env_map.get("GITHUB_TOKEN") or "").strip() or None
@@ -1330,7 +1336,10 @@ def discover_github(
         )
         hdrs_low = {str(k).lower(): str(v) for k, v in (hdrs or {}).items()}
         if status in {"rate_limited", "captcha"} or hdrs_low.get("x-ratelimit-remaining") == "0":
-            blocked_providers.add("github")
+            if "/search/" in url:
+                blocked_providers.add("github_search")
+            else:
+                blocked_providers.add("github")
             last_block_status = "rate_limited" if status != "captcha" else "captcha"
         elif status == "blocked":
             last_block_status = "blocked"
@@ -1339,7 +1348,7 @@ def discover_github(
             req_cache[cache_key] = out
         return out
 
-    # Step 1: Direct org slug probe first (1 request when org matches brand/company slug).
+    # Step 1: Direct org slug probes first (brand label, then normalized company name).
     candidate_slugs = []
     for raw_slug in (_brand_label(norm_domain), _normalize_company_name(company_name)):
         slug = _slugify_company(raw_slug)
@@ -1348,8 +1357,10 @@ def discover_github(
 
     verified_org = None
     match_reason = ""
-    if candidate_slugs:
-        slug_url = f"{GITHUB_API_BASE}/orgs/{quote(candidate_slugs[0], safe='')}"
+    for probe_slug in candidate_slugs[:2]:
+        if requests_made >= max_requests or "github" in blocked_providers:
+            break
+        slug_url = f"{GITHUB_API_BASE}/orgs/{quote(probe_slug, safe='')}"
         st, _code, _hdrs, body, _final = _gh_get(slug_url)
         if st == "ok" and body:
             try:
@@ -1361,9 +1372,10 @@ def discover_github(
                 if ok:
                     verified_org = org_data
                     match_reason = reason
+                    break
 
-    # Step 2: Org search if direct slug missed or didn't verify.
-    if verified_org is None and requests_made < max_requests and "github" not in blocked_providers:
+    # Step 2: Org search if direct slugs missed or didn't verify (separate rate-limit bucket).
+    if verified_org is None and not search_blocked and "github_search" not in blocked_providers and requests_made < max_requests and "github" not in blocked_providers:
         query_term = _normalize_company_name(company_name) or _brand_label(norm_domain)
         if query_term:
             search_url = f"{GITHUB_API_BASE}/search/users?q={quote_plus(f'{query_term} type:org')}&per_page=5"
@@ -1378,7 +1390,7 @@ def discover_github(
                     if checked >= 2 or requests_made >= max_requests or "github" in blocked_providers:
                         break
                     login = str((item or {}).get("login") or "").strip()
-                    if not login or _slugify_company(login) in candidate_slugs[:1]:
+                    if not login or _slugify_company(login) in candidate_slugs[:2]:
                         continue
                     checked += 1
                     st2, _c2, _h2, body2, _f2 = _gh_get(f"{GITHUB_API_BASE}/orgs/{quote(login, safe='')}")
@@ -1853,7 +1865,10 @@ class SearchBudget:
                           "tinyfetch": 60, "firecrawl": 10}
         self.locks = {name: threading.Lock() for name in self.remaining}
         self.stopped = {}
+        self.failures = {}
         self.next_start = {}
+        self.ddg_lock = threading.Lock()
+        self.ddg_next_start = 0.0
 
     def search(self, provider, key, query, *, deadline, sleep_fn, **http):
         # Serialize per provider so a 429 also stops already queued workers.
@@ -1919,8 +1934,12 @@ class SearchBudget:
                             page = data["data"]
                             final = page["metadata"]["url"]
                             content = page.get("markdown")
-                        if _url_origin(final) != _url_origin(query) or not isinstance(content, str):
+                        final_origin = _url_origin(final)
+                        query_origin = _url_origin(query)
+                        same_site = _host_without_www(final_origin[1]) == _host_without_www(query_origin[1])
+                        if not same_site or not isinstance(content, str):
                             return "no_results", None
+                        self.failures[provider] = 0
                         return "ok", content[:60000]
                     items = data["organic" if provider == "brightdata" else "results"]
                     if provider == "brightdata":
@@ -1928,11 +1947,17 @@ class SearchBudget:
                     if provider == "exa":
                         items = [dict(i, snippet=" ".join(i.get("highlights") or [])) for i in items]
                     if isinstance(items, list):
+                        self.failures[provider] = 0
                         return "ok", _parse_search_items(items, "content" if provider == "tavily" else "snippet")
                 except (ValueError, KeyError, TypeError, IndexError, AttributeError):
                     if provider in {"tinyfetch", "firecrawl"}:
                         return "no_results", None
                 status = "invalid_response"
+            # Tolerate a single transient timeout/5xx error before tripping the run-wide breaker.
+            if status in {"timeout", "error"} and code not in (301, 302, 303, 307, 308, 401, 402, 403, 429, 432, 433):
+                self.failures[provider] = self.failures.get(provider, 0) + 1
+                if self.failures[provider] < 2:
+                    return status, None
             self.stopped[provider] = status
             return status, None
 
@@ -1981,10 +2006,15 @@ def discover_web_search(
     )
     if apis and target_role == "unknown" and max_q >= 3:
         queries = [*queries[:2], f'site:{norm_domain} ("we employ" OR "employees" OR "team members")']
-    if apis and not planned_queries and len(queries) >= 2:
+    if apis and not planned_queries and target_role in {"founder", "hiring_manager"} and max_q >= 3:
         dept = next((_clean_department_phrase(d) for d in departments if d and d not in {"HR", "Recruiting"}), "")
         title = "founder" if target_role == "founder" else (dept or "hiring manager")
-        queries[1] = f'site:linkedin.com/in/ "{_sanitize_query_term(company_name) or norm_domain}" "{_sanitize_query_term(title)}"'
+        li_query = f'site:linkedin.com/in/ "{_sanitize_query_term(company_name) or norm_domain}" "{_sanitize_query_term(title)}"'
+        if li_query not in queries:
+            if len(queries) < max_q:
+                queries.append(li_query)
+            elif len(queries) >= 3:
+                queries[2] = li_query
     out = {
         "provider": provider,
         "people": [],
@@ -2049,10 +2079,24 @@ def discover_web_search(
                 break
         if parsed is None:
             provider = legacy
+            if provider == "ddg" and str(env_map.get("SKIP_DDG") or "").strip().lower() in {"1", "true", "yes"}:
+                last_status = "skipped"
+                break
             if provider in blocked_providers:
                 last_status = "blocked"
                 break
-            if idx > 0 and min_delay_sec > 0 and sleep_fn is not None:
+            if provider == "ddg" and state is not None:
+                cache_check_key = (provider, ddg_endpoint, query)
+                if cache_check_key not in req_cache and min_delay_sec > 0 and sleep_fn is not None:
+                    with budget.ddg_lock:
+                        now = time.monotonic()
+                        wait = budget.ddg_next_start - now
+                        if wait > 0:
+                            sleep_fn(wait)
+                        elif idx > 0:
+                            sleep_fn(min_delay_sec)
+                        budget.ddg_next_start = time.monotonic() + min_delay_sec
+            elif idx > 0 and min_delay_sec > 0 and sleep_fn is not None:
                 cache_check_key = (provider, ddg_endpoint, query)
                 if cache_check_key not in req_cache:
                     sleep_fn(min_delay_sec)
@@ -2141,6 +2185,7 @@ def discover_web_search(
                 source_url=res_url,
                 departments=departments,
                 page_linkedin_url=page_li,
+                allow_founders=(_normalize_target_role(target_role) == "founder"),
             )
             # Only attach a LinkedIn /in/ profile URL when slug matches the person's name.
             if page_li:
@@ -2156,7 +2201,8 @@ def discover_web_search(
                 emails.add(em)
                 email_sources.setdefault(em, res_url)
 
-    out["provider"] = provider
+    winning_provider = next((p for p, st in api_statuses.items() if st == "ok"), provider)
+    out["provider"] = winning_provider
     out["api_statuses"] = api_statuses
     out["people"] = _rank_people(_dedupe_people(people), target_role, departments)
     out["excluded_people"] = _dedupe_people(excluded)
@@ -2396,11 +2442,18 @@ def discover_press_release_hints(
             continue
         is_company_page = (
             _is_same_or_subdomain(_host_without_www(urlparse(final_url).hostname or ""), norm_domain)
-            and bool(re.search(r"^/(?:about(?:-us)?|company|who-we-are)/?$", urlparse(final_url).path, re.I))
+            and bool(re.search(
+                r"^/(?:[a-z]{2}(?:-[a-z]{2})?/)?(?:about(?:-us|/company)?|company|who-we-are|om-oss|ueber-uns|uber-uns|a-propos)/?$",
+                urlparse(final_url).path,
+                re.I,
+            ))
         )
+        raw_soup = BeautifulSoup(body, "html.parser")
+        for noisy in raw_soup(["script", "style", "noscript", "template"]):
+            noisy.decompose()
+        visible_text = raw_soup.get_text(" ", strip=True)
         if is_company_page:
-            text = BeautifulSoup(body, "html.parser").get_text(" ", strip=True)
-            out.setdefault("company_pages", []).append((final_url, text[:16000]))
+            out.setdefault("company_pages", []).append((final_url, visible_text[:16000]))
         parsed = extract_press_release_contacts(
             body, final_url, company_name=company_name, domain=norm_domain, departments=departments
         )
@@ -2409,7 +2462,7 @@ def discover_press_release_hints(
                 and _url_matches_company_domain(final_url, norm_domain)
                 and _SITEMAP_CONTACT_HINT_RE.search(urlparse(final_url).path)
                 and not urlparse(final_url).query and final_url.startswith("https://")
-                and len(BeautifulSoup(body, "html.parser").get_text(strip=True)) < 600
+                and len(visible_text) < 600
                 and state is not None and "search_budget" in state):
             config = os.environ if env is None else env
             for name, secret in (("tinyfetch", "TINYFISH_API_KEY"), ("firecrawl", "FIRECRAWL_API_KEY")):
@@ -2422,9 +2475,18 @@ def discover_press_release_hints(
                 if label != "ok" or not content:
                     break
                 if is_company_page:
-                    out.setdefault("company_pages", []).append((final_url, content[:16000]))
+                    pages = out.setdefault("company_pages", [])
+                    pages[:] = [(u, t) for u, t in pages if u != final_url]
+                    pages.append((final_url, content[:16000]))
+                # Expand markdown links like [Name](mailto:a@b) or [Profile](https://linkedin.com/in/x).
+                expanded = re.sub(
+                    r"\[([^\]]{0,80})\]\(((?:mailto:|https?://(?:[a-z]{2,3}\.)?linkedin\.com/in/)[^)\s]+)\)",
+                    lambda m: f"{m.group(1)} ({m.group(2)})",
+                    content,
+                    flags=re.I,
+                )
                 parsed = extract_press_release_contacts(
-                    content, final_url, company_name=company_name, domain=norm_domain, departments=departments)
+                    expanded, final_url, company_name=company_name, domain=norm_domain, departments=departments)
                 if parsed["people"] or parsed["emails"] or parsed["excluded_people"]:
                     break
         if parsed["people"] or parsed["emails"] or parsed["excluded_people"]:

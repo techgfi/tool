@@ -21,6 +21,7 @@ from contact_matching import (
     _host_without_www,
     classify_size,
     company_size,
+    department_match,
     is_boilerplate_email,
     is_generic_email,
     job_department,
@@ -28,14 +29,14 @@ from contact_matching import (
     work_email,
 )
 from outreach_exports import _is_truthy, safe_http_url, spreadsheet_value
-from responsibility import scope_match
+from responsibility import _canonical_name, scope_match
 
 TIER_ORDER = (
     "P1_startup_verified_founder",
-    "P2_startup_mx_founder",
-    "P3_startup_review_founder",
     "P4_hiring_manager_verified",
+    "P2_startup_mx_founder",
     "P5_hiring_manager_mx",
+    "P3_startup_review_founder",
     "P6_hiring_manager_review",
     "P7_dept_lead_review",
     "P8_linkedin_lead",
@@ -68,10 +69,10 @@ TIER_LABELS = {
 
 _TIER_BASE_SCORES = {
     "P1_startup_verified_founder": 1000.0,
-    "P2_startup_mx_founder": 900.0,
-    "P3_startup_review_founder": 800.0,
-    "P4_hiring_manager_verified": 700.0,
-    "P5_hiring_manager_mx": 600.0,
+    "P4_hiring_manager_verified": 900.0,
+    "P2_startup_mx_founder": 800.0,
+    "P5_hiring_manager_mx": 700.0,
+    "P3_startup_review_founder": 600.0,
     "P6_hiring_manager_review": 500.0,
     "P7_dept_lead_review": 400.0,
     "P8_linkedin_lead": 300.0,
@@ -351,16 +352,17 @@ def _extract_job_title(row: dict[str, Any]) -> str:
 
 def _extract_department(row: dict[str, Any]) -> str:
     mapped = _text(row.get("mapped_department"))
+    job_title = _extract_job_title(row)
+    inferred = _text(job_department({"title": job_title, "department": ""})) if job_title else ""
+    if mapped and mapped.lower() not in {"other", "unspecified", "general", "technical", "engineering"}:
+        return mapped
+    if inferred:
+        return inferred
     if mapped:
         return mapped
     dept = _text(row.get("department"))
     if dept:
         return dept
-    job_title = _extract_job_title(row)
-    if job_title:
-        inferred = _text(job_department({"title": job_title, "department": ""}))
-        if inferred:
-            return inferred
     return "Unspecified"
 
 
@@ -540,14 +542,19 @@ def _row_email_status(row: dict[str, Any]) -> str:
     )
 
 
-def _is_target_linkedin_role(contact_title: str, size_bucket: str) -> bool:
+def _is_target_linkedin_role(contact_title: str, size_bucket: str, department: str = "") -> bool:
     if not contact_title:
         return False
     cat = role_category(contact_title)
     if size_bucket == "<30":
         return cat == "founder"
     if size_bucket == "30+":
-        return cat in {"hiring_manager", "dept_head", "exec"}
+        if cat == "hiring_manager":
+            return True
+        dept = _text(department)
+        if dept and dept.lower() not in {"unspecified", "other", "unknown"}:
+            return department_match(contact_title, [dept])
+        return cat in {"dept_head", "exec"}
     return False
 
 
@@ -762,7 +769,11 @@ def _score_person(entry: dict[str, Any]) -> tuple[str, float, bool, str, str]:
         and domain
         and linkedin_url
         and entry["contact_name"]
-        and _is_target_linkedin_role(title, size_bucket)
+        and (
+            _is_target_linkedin_role(title, size_bucket, departments[0] if len(departments) == 1 else "")
+            if len(departments) == 1
+            else any(_is_target_linkedin_role(title, size_bucket, d) for d in (departments or [""]))
+        )
     ):
         tier, actionable = "P8_linkedin_lead", True
         startup_li_boost = 20.0 if size_bucket == "<30" else 0.0
@@ -940,18 +951,18 @@ def rollup_people(rows: Iterable[dict[str, Any]], *, max_samples: int = _MAX_SAM
         for src_url in _extract_source_urls(row):
             state["source_urls"].add(src_url)
 
-    # Merge LinkedIn-only name+domain entries into a unique matching email+domain entry.
+    # Merge LinkedIn-only name+domain entries into a unique matching email+domain entry (NFKD-folded).
     email_keys_by_name_domain: dict[tuple[str, str], list[str]] = defaultdict(list)
     for key, state in groups.items():
         if key.startswith("email:") and state["contact_name"] and state["domain"]:
-            email_keys_by_name_domain[(state["contact_name"].lower(), state["domain"])].append(key)
+            email_keys_by_name_domain[(_canonical_name(state["contact_name"]), state["domain"])].append(key)
     for key in list(groups):
         if not key.startswith("name:"):
             continue
         state = groups[key]
         if not state["contact_name"] or not state["domain"]:
             continue
-        matches = email_keys_by_name_domain.get((state["contact_name"].lower(), state["domain"]), [])
+        matches = email_keys_by_name_domain.get((_canonical_name(state["contact_name"]), state["domain"]), [])
         if len(matches) != 1:
             continue
         target = groups[matches[0]]
@@ -1072,6 +1083,8 @@ def rollup_people(rows: Iterable[dict[str, Any]], *, max_samples: int = _MAX_SAM
         key=lambda r: (
             not r["actionable"],
             -r["priority_score"],
+            "" if not r["newest_published_at"] else "0",
+            -int(re.sub(r"\D", "", r["newest_published_at"])[:8] or "0"),
             -r["open_jobs_count"],
             r["domain"],
             r["contact_name"].lower(),
@@ -1227,7 +1240,7 @@ def build_company_dept_gaps(
         review_cnt = len(state["review_emails"])
         linkedin_leads = {
             url for url, title in state["linkedin_candidates"]
-            if _is_target_linkedin_role(title, state["size_bucket"])
+            if _is_target_linkedin_role(title, state["size_bucket"], state["department"])
         }
         linkedin_cnt = len(linkedin_leads)
         has_conflict = state["headcount_conflict"]
@@ -1315,6 +1328,7 @@ def build_company_dept_gaps(
         key=lambda r: (
             not r["is_gap"],
             -r["gap_score"],
+            -int(re.sub(r"\D", "", r["newest_published_at"])[:8] or "0"),
             -r["open_jobs_count"],
             r["domain"],
             r["company_name"].lower(),

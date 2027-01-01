@@ -15,7 +15,7 @@ from location_utils import (
     standardize_location,
 )
 from job_quality import security_role
-from publishing import Enrichment, publish
+from publishing import Enrichment, clean_company_website, publish
 from scraper_utils import normalize_job_type
 
 load_dotenv()
@@ -28,6 +28,7 @@ enrichment = Enrichment()
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 LOCATION_CACHE = {}
+_STD_LOC_MEMO = {}
 _embedder = None
 _category_embeddings = None
 
@@ -43,7 +44,7 @@ KEYWORD_RULES = [
     (r"\b(software\s+(?:engineer|developer|integration)|backend|frontend|full\s+stack|devops|sde|python|node\.js|\.net|java|android|ios|flutter|react|angular|golang|sql|postgre|cloud\s+(?:engineer|architect|devops|infrastructure)|mobile\s+(?:app|developer|engineer)|ui\s+engineer|etl)\b", "Software Engineering"),
     (r"\b(hardware|electronics|pcb|embedded|firmware|power\s+electronics)\b", "Hardware & Electronics Engineering"),
     (r"\b(o&m|operations\s+and\s+maintenance|maintenance|field\s+service)\b", "Energy Operations & Maintenance"),
-    (r"\b(environmental|sustainability|esg|climate|waste|ehs|csr|corporate\s+responsibility)\b", "Environmental, ESG & Sustainability"),
+    (r"\b(environmental|sustainability|esg|climate|carbon|net[\s-]?zero|decarboni[sz]\w*|ghg|greenhouse\s+gas|emissions?|csrd|brsr|tcfd|tnfd|issb|sbti|gri|cdp|sasb|cbam|lca|life[\s-]?cycle\s+assessment|waste|ehs|csr|corporate\s+responsibility)\b", "Environmental, ESG & Sustainability"),
     (r"\b(power\s+system|substation|grid|electrical\s+system)\b", "Power Systems & Grid"),
     (r"\b(agri|agriculture|crop|agriculturist)\b", "Agriculture & AgriTech"),
     (r"\b(bim|cad|draftsman|structural\s+design|civil|mep)\b", "Green Building & Engineering"),
@@ -198,15 +199,24 @@ def extract_dedup_meta(row):
 
 def standardize_dedup_meta(row):
     meta = extract_dedup_meta(row)
-    meta["location"] = standardize_location(
+    std_loc = standardize_location(
         row.get("location"), llm_complete=enrichment.complete, cache=LOCATION_CACHE
     )
+    if row.get("id") is not None:
+        _STD_LOC_MEMO[row["id"]] = (row.get("location"), std_loc)
+    meta["location"] = std_loc
     return meta
 
 
 def build_row(row):
+    comp_data = extract_company_data(row)
+    company_name = comp_data["name"]
+    if str(company_name or "").strip().casefold() in {"", "unknown"}:
+        _STD_LOC_MEMO.pop(row.get("id"), None)
+        return {"skip_reason": "missing_company"}
     generated_description = enrichment.description(row["original_description"])
     if not generated_description:
+        _STD_LOC_MEMO.pop(row.get("id"), None)
         return {"generated_description": ""}
     mapped_department, dept_method, dept_source, dept_score = classify_job_department(row)
     enrichment.department_meta = {
@@ -214,25 +224,28 @@ def build_row(row):
         "dept_source": dept_source,
         "dept_score": dept_score,
     }
-    comp_data = extract_company_data(row)
-    company_name = comp_data["name"]
     min_e = _to_int_or_none(row.get("min_exp"))
     max_e = _to_int_or_none(row.get("max_exp"))
+    memo = _STD_LOC_MEMO.pop(row.get("id"), None)
+    if memo is not None and memo[0] == row.get("location"):
+        std_loc = memo[1]
+    else:
+        std_loc = standardize_location(
+            row.get("location"), llm_complete=enrichment.complete, cache=LOCATION_CACHE
+        )
 
     return {
         "job_id": int(row["id"]),
         "source_table": SOURCE_TABLE,
         "company_name": company_name,
-        "company_website": clean_utm_url(comp_data["homepage_url"]),
+        "company_website": clean_company_website(comp_data["homepage_url"]),
         "job_url": clean_utm_url(row.get("job_url")),
         "title": _clean_val(row.get("title")),
         "published_at": row["published_date"],
         "min_ex": min_e,
         "max_ex": max_e,
         "experience_range": calculate_experience_string(min_e, max_e),
-        "location": standardize_location(
-            row.get("location"), llm_complete=enrichment.complete, cache=LOCATION_CACHE
-        ),
+        "location": std_loc,
         "job_type": normalize_job_type(row.get("job_type"), default="Full Time"),
         "logo_file": _clean_val(comp_data["logo_file_name"]),
         "internal_slug": generate_slug(row.get("title"), company_name),
@@ -245,6 +258,7 @@ def build_row(row):
 
 
 def run_pipeline():
+    _STD_LOC_MEMO.clear()
     return publish(
         supabase,
         SOURCE_TABLE,

@@ -1,13 +1,6 @@
 name: Running sustain-eightfold URLs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "Sustainability/Eightfold_full.py"
-      - "scraper_utils.py"
-      - "requirements-scraper.txt"
-      - ".github/workflows/sustain-eightfold.yml"
   workflow_dispatch:
 
 permissions: {}

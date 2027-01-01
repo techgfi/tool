@@ -1,14 +1,6 @@
 name: Running Keka ATS URLs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "level4/keka_git.py"
-      - "level4/pipeline.py"
-      - "scraper_utils.py"
-      - "requirements-scraper.txt"
-      - ".github/workflows/keka.yml"
   workflow_dispatch:
 
 permissions: {}

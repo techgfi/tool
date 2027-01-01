@@ -1,14 +1,6 @@
 name: Running Workable ATS URLs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "level4/workable_git.py"
-      - "level4/pipeline.py"
-      - "scraper_utils.py"
-      - "requirements-scraper.txt"
-      - ".github/workflows/workable.yml"
   workflow_dispatch:
 
 permissions: {}

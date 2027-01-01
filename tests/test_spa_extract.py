@@ -715,6 +715,31 @@ class CmsProbingTests(unittest.TestCase):
         )
         self.assertTrue(any("/wp-json/wp/v2/pages" in u for u in unhinted_calls))
 
+        for hint in ("sveltekit", "webflow", "framer", "remix", "astro", "gatsby"):
+            non_wp_calls: list[str] = []
+            se.probe_spa_cms(
+                "https://acme.io",
+                domain="acme.io",
+                cms_hints=[hint],
+                fetch_json=lambda u, _c=non_wp_calls: _c.append(u) or None,
+            )
+            self.assertEqual(non_wp_calls, [], hint)
+
+    def test_multilingual_headcount_and_per_payload_node_cap(self):
+        counts, _ = se._extract_headcount_text("Wir haben 48 Mitarbeiter und 48 salariés.")
+        self.assertEqual(counts, {48})
+        counts_sv, _ = se._extract_headcount_text("Vi är 35 anställda.")
+        self.assertEqual(counts_sv, {35})
+
+        big_island = {"items": [{"x": i} for i in range(6000)]}
+        next_payload = {"props": {"pageProps": {"founders": [{"name": "Maya West", "role": "Co-Founder"}]}}}
+        doc = (
+            f'<script type="application/json">{json.dumps(big_island)}</script>'
+            f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(next_payload)}</script>'
+        )
+        res = se.extract_spa_data(doc, "https://acme.io", domain="acme.io", company_name="Acme")
+        self.assertEqual([p["name"] for p in res["people"]], ["Maya West"])
+
 
 if __name__ == "__main__":
     unittest.main()

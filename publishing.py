@@ -13,6 +13,7 @@ from groq import Groq
 from langdetect import DetectorFactory, LangDetectException, detect
 from httpx import TransportError
 from postgrest.exceptions import APIError
+import requests
 
 from job_quality import experience_patch, interleave, requisition, listing_status
 from scraper_utils import vehicle_finance_title
@@ -21,21 +22,63 @@ from location_utils import CITY_STATE_MAP, clean_location, standardize_location_
 DetectorFactory.seed = 0
 TARGET = "jobs_uploadable_wp"
 MODELS = ("openai/gpt-oss-120b", "qwen/qwen3.8-27b")
+DEFAULT_GEMINI_MODEL = "gemma-4-26b-a4b-it"
+FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+
+class _GeminiClient:
+    """Optional stdlib/requests Gemini OpenAI-compat fallback (zero new deps)."""
+
+    def __init__(self, key, timeout=30):
+        self.key = key
+        self.timeout = timeout
+
+    def create(self, **kwargs):
+        resp = requests.post(
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            json=kwargs,
+            headers={"Authorization": f"Bearer {self.key}"},
+            allow_redirects=False,
+            timeout=self.timeout,
+        )
+        if resp.status_code != 200:
+            err = requests.HTTPError(response=resp)
+            err.status_code = resp.status_code
+            err.response = resp
+            raise err
+        data = resp.json()
+        choice = data["choices"][0]
+        return choice.get("finish_reason"), (choice.get("message") or {}).get("content")
 
 
 class Enrichment:
     def __init__(self):
         key = os.getenv("API_KEY1", "").strip()
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
         self.clients = [Groq(api_key=key, timeout=30, max_retries=0)] if key else []
+        self.gemini_client = _GeminiClient(gemini_key, timeout=30) if gemini_key else None
+        self.gemini_model = os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+        self.gemini_models = (
+            (self.gemini_model, FALLBACK_GEMINI_MODEL)
+            if self.gemini_model != FALLBACK_GEMINI_MODEL
+            else (self.gemini_model,)
+        )
         self.cooldown = {}
         self.rate_limited = set()
+        self.gemini_retryable = set()
         self.wait_budget = 600.0
         self.fallbacks = 0
         self.department_meta = {}
-        if not self.clients:
+        if not self.clients and not self.gemini_client:
             print(
-                "::warning::No Groq credentials configured. Holding jobs until credentials are available."
+                "::warning::No Groq or Gemini credentials configured. Holding jobs until credentials are available."
             )
+
+    def _active_pairs(self):
+        pairs = [(c, m) for c in self.clients for m in MODELS]
+        if self.gemini_client is not None:
+            pairs.extend((self.gemini_client, m) for m in self.gemini_models)
+        return pairs
 
     def complete(self, prompt, system=None, max_tokens=300, temperature=0, track_description=False):
         # Location lookups share this client. Keep description telemetry separate.
@@ -48,7 +91,7 @@ class Enrichment:
         if result or not track_description:
             return result
         now = time.monotonic()
-        pairs = [(c, m) for c in self.clients for m in MODELS]
+        pairs = self._active_pairs()
         if any(self.cooldown.get(pair, 0) <= now for pair in pairs):
             return None
         retry_at = min((self.cooldown[p] for p in pairs if p in self.rate_limited),
@@ -60,6 +103,40 @@ class Enrichment:
         print(f"Rate limited. Retrying description in {delay:.1f}s.")
         time.sleep(delay)
         return self._try_models(messages, max_tokens, temperature, track_description)
+
+    def _record_provider_error(self, pair, model, exc, *, is_gemini=False):
+        status = getattr(exc, "status_code", None)
+        provider = "Gemini" if is_gemini else "Groq"
+        # Never log the provider's message or any part of a credential.
+        print(
+            f"::warning::{provider} {model} failed ({status or type(exc).__name__})"
+        )
+        if status == 401 or (is_gemini and status == 403):
+            if is_gemini:
+                self.gemini_client = None
+                print("::warning::Check GEMINI_API_KEY (unauthorized)")
+            elif pair[0] in self.clients:
+                self.clients.remove(pair[0])
+                print("::warning::Check API_KEY1 (unauthorized)")
+            return "auth"
+        if status == 429:
+            headers = getattr(getattr(exc, "response", None), "headers", {})
+            try:
+                seconds = max(1.0, float(headers.get("retry-after", 60)))
+            except (TypeError, ValueError):
+                seconds = 60
+            self.cooldown[pair] = time.monotonic() + seconds
+            self.rate_limited.add(pair)
+            return "retry"
+        if status in (413, 422):
+            return "abort"
+        if status == 400:
+            return "next_model"
+        if status == 404:
+            self.cooldown[pair] = float("inf")
+            return "next_model"
+        self.cooldown[pair] = time.monotonic() + 60
+        return "retry"
 
     def _try_models(self, messages, max_tokens, temperature, track_description):
         for model in MODELS:
@@ -90,32 +167,45 @@ class Enrichment:
                     if content and content.strip():
                         return content.strip()
                 except Exception as exc:
-                    status = getattr(exc, "status_code", None)
-                    # Never log the provider's message or any part of a credential.
-                    print(
-                        f"::warning::Groq {model} failed ({status or type(exc).__name__})"
-                    )
-                    if status == 401:
-                        self.clients.remove(client)
-                        print("::warning::Check API_KEY1 (unauthorized)")
-                    elif status == 429:
-                        headers = getattr(getattr(exc, "response", None), "headers", {})
-                        try:
-                            seconds = max(1.0, float(headers.get("retry-after", 60)))
-                        except (TypeError, ValueError):
-                            seconds = 60
-                        self.cooldown[pair] = time.monotonic() + seconds
-                        self.rate_limited.add(pair)
-                    elif status in (413, 422):
+                    action = self._record_provider_error(pair, model, exc)
+                    if action == "abort":
                         return None
-                    elif status == 400:
-                        # Parameter or format rejection may be model-specific; try the next model.
+                    if action == "next_model":
                         break
-                    elif status == 404:
-                        # Retired/missing model: skip it for the rest of the run.
-                        self.cooldown[pair] = float("inf")
-                    else:
-                        self.cooldown[pair] = time.monotonic() + 60
+        if self.gemini_client is not None:
+            for model in self.gemini_models:
+                if self.gemini_client is None:
+                    break
+                pair = (self.gemini_client, model)
+                if time.monotonic() < self.cooldown.get(pair, 0):
+                    if pair in self.gemini_retryable:
+                        continue
+                    break
+                self.rate_limited.discard(pair)
+                self.gemini_retryable.discard(pair)
+                try:
+                    kwargs = {
+                        "model": model,
+                        "messages": messages,
+                        "temperature": temperature,
+                        "max_tokens": max_tokens,
+                    }
+                    if model.startswith("gemma-"):
+                        kwargs["reasoning_effort"] = "none"
+                    finish, content = self.gemini_client.create(**kwargs)
+                    if track_description:
+                        self.model = model
+                        self.finish = finish
+                    if finish == "stop" and content and content.strip():
+                        return content.strip()
+                    break
+                except Exception as exc:
+                    self._record_provider_error(pair, model, exc, is_gemini=True)
+                    status = getattr(exc, "status_code", None)
+                    if status in (429, 503) or isinstance(exc, (requests.Timeout, TimeoutError)):
+                        self.gemini_retryable.add(pair)
+                        continue
+                    break
         return None
 
     def description(self, text):
@@ -227,14 +317,21 @@ _NON_COMPANY_HOST_SUFFIXES = (
     "ycombinator.com", "crunchbase.com", "glassdoor.com", "indeed.com",
     "naukri.com", "greenhouse.io", "lever.co", "myworkdayjobs.com",
     "myworkdaysite.com", "darwinbox.in", "darwinbox.com", "keka.com",
-    "smartrecruiters.com", "zohorecruit.com", "zohorecruit.in", "freshteam.com",
-    "workable.com", "bamboohr.com", "ashbyhq.com", "breezy.hr", "oraclecloud.com",
-    "taleo.net", "eightfold.ai", "workday.com", "rippling.com", "pinpointhq.com",
-    "comeet.com", "pyjamahr.com", "klimb.io", "peoplehr.net", "adp.com",
-    "successfactors.com", "successfactors.eu",
+    "smartrecruiters.com", "zohorecruit.com", "zohorecruit.in", "zohorecruit.eu",
+    "freshteam.com", "workable.com", "bamboohr.com", "ashbyhq.com", "breezy.hr",
+    "oraclecloud.com", "taleo.net", "eightfold.ai", "workday.com", "rippling.com",
+    "pinpointhq.com", "comeet.com", "pyjamahr.com", "klimb.io", "peoplehr.net",
+    "adp.com", "successfactors.com", "successfactors.eu", "sapsf.com",
+    "icims.com", "applytojob.com", "recruiterbox.com", "recruitcrm.io",
+    "jobvite.com", "teamtailor.com", "factohr.com", "ziprecruiter.com",
 )
 _LEGAL_SUFFIX_RE = re.compile(
-    r"(?:\b(?:private\s+limited|pvt\.?\s*ltd\.?|pvt\.?|limited|ltd\.?|incorporated|inc\.?|llc|llp|corporation|corp\.?))+\s*$",
+    r"(?:(?:\s+|,\s*)(?:"
+    r"private\s+limited|pvt\.?\s*ltd\.?|pty\.?\s*ltd\.?|pvt\.?|limited|ltd\.?|"
+    r"incorporated|inc\.?|llc|llp|corporation|corp\.?|plc|"
+    r"gmbh|ag|ab|as|aps|oy|sarl|sas|"
+    r"b\.v\.?|n\.v\.?|s\.a\.?|s\.l\.?|s\.r\.l\.?"
+    r"))+\s*$",
     re.I,
 )
 _GENERIC_COMPANY_NAMES = frozenset({"", "unknown", "na", "n/a", "none", "null"})
@@ -298,6 +395,11 @@ def company_domain(url):
     if any(host == s or host.endswith("." + s) for s in _NON_COMPANY_HOST_SUFFIXES):
         return ""
     return host
+
+
+def clean_company_website(url):
+    dom = company_domain(url)
+    return f"https://{dom}" if dom else None
 
 
 def _norm_words(text):
@@ -381,11 +483,18 @@ def dedup_keys(row):
     title = normalize_title(row.get("title"))
     if title:
         loc = normalize_dedup_location(row.get("location"))
-        for alias in company_aliases(row.get("company_name")):
-            keys.add(("ctl", alias, title, loc))
+        locs = {loc}
+        if loc:
+            base_tokens = [tok for tok in loc.split("|") if tok not in ("remote", "hybrid")]
+            if base_tokens:
+                locs.add("|".join(base_tokens))
+        aliases = company_aliases(row.get("company_name"))
         dom = company_domain(row.get("company_website"))
-        if dom:
-            keys.add(("dtl", dom, title, loc))
+        for loc_key in locs:
+            for alias in aliases:
+                keys.add(("ctl", alias, title, loc_key))
+            if dom:
+                keys.add(("dtl", dom, title, loc_key))
     return keys
 
 
@@ -541,6 +650,9 @@ def publish(
                 continue
             if extract_meta is not None:
                 meta = extract_meta(row)
+                if "company_name" in meta and str(meta.get("company_name") or "").strip().casefold() in _GENERIC_COMPANY_NAMES:
+                    stats["missing_company"] += 1
+                    continue
                 if dedup_keys(meta) & (dedup_seen | batch_dedup):
                     stats["duplicate"] += 1
                     print(json.dumps(dict(source=source, job=row["id"], outcome="duplicate", match="meta")))
@@ -554,29 +666,37 @@ def publish(
             if status == "closed":
                 stats["closed"] += 1
                 continue
-            if standardize_meta is not None:
-                std_meta = standardize_meta(row)
-                if std_meta is None:
-                    stats["location_filtered"] += 1
-                    continue
-                if dedup_keys(std_meta) & (dedup_seen | batch_dedup):
-                    stats["duplicate"] += 1
-                    print(
-                        json.dumps(
-                            dict(
-                                source=source,
-                                job=row["id"],
-                                outcome="duplicate",
-                                match="meta_std",
+            try:
+                if standardize_meta is not None:
+                    std_meta = standardize_meta(row)
+                    if std_meta is None:
+                        stats["location_filtered"] += 1
+                        continue
+                    if dedup_keys(std_meta) & (dedup_seen | batch_dedup):
+                        stats["duplicate"] += 1
+                        print(
+                            json.dumps(
+                                dict(
+                                    source=source,
+                                    job=row["id"],
+                                    outcome="duplicate",
+                                    match="meta_std",
+                                )
                             )
                         )
-                    )
-                    continue
-            if hasattr(enrichment, "department_meta"):
-                enrichment.department_meta = {}
-            obj = build_row(row)
+                        continue
+                if hasattr(enrichment, "department_meta"):
+                    enrichment.department_meta = {}
+                obj = build_row(row)
+            except Exception as exc:
+                stats["row_error"] += 1
+                print(f"::warning::Skipping {source} job {row['id']} after row error ({type(exc).__name__})")
+                continue
             if obj is None:
                 stats["location_filtered"] += 1
+                continue
+            if obj.get("skip_reason"):
+                stats[obj["skip_reason"]] += 1
                 continue
             issue = description_issue(obj["generated_description"], source_words)
             if not obj["generated_description"]:

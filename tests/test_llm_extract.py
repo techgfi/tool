@@ -712,7 +712,7 @@ class HardGroundingVerifierTests(unittest.TestCase):
         }
         res = verify_extraction(parsed, source, kind="jd")
         self.assertEqual(res["headcount_claims"], [42])
-        self.assertEqual(res["size_bands"], [(1, 25), (20, 40), (1200, 5_000_000)])
+        self.assertEqual(res["size_bands"], [(1, 24), (20, 40), (1200, 5_000_000)])
         self.assertEqual(res["dropped"]["headcount"], 6)
         exact = [c for c in res["claims"] if c["count"] == 42]
         self.assertEqual(len(exact), 1)
@@ -879,6 +879,70 @@ class WindowingCacheBudgetTests(unittest.TestCase):
         self.assertEqual(res["status"], "rate_limited")
         self.assertEqual(sum(v for k, v in ext.status_counts.items() if k.endswith(":rate_limited")), 1)
         self.assertEqual(ext.status_counts["jd:none:rate_limited"], 1)
+
+    def test_strict_ceiling_30_quote_splice_card_founder_and_budget_refund(self):
+        # 1. "fewer than 30" -> (1, 29), "up to 30" -> (1, 30)
+        res = verify_extraction({
+            "people": [{"name": "Maya West", "title": "Co-Founder & CEO", "role_kind": "founder",
+                        "quote": "Co-Founder & CEO"}],
+            "headcount_claims": [
+                {"raw_text": "fewer than 30 employees", "min": None, "max": 30, "quote": "We have fewer than 30 employees."},
+                {"raw_text": "up to 30 employees", "min": None, "max": 30, "quote": "Team of up to 30 employees."},
+            ],
+        }, "Maya West\nCo-Founder & CEO\nWe have fewer than 30 employees. Team of up to 30 employees.")
+        self.assertEqual(res["people"][0]["role_kind"], "founder")
+        self.assertEqual(res["size_bands"], [(1, 29), (1, 30)])
+
+        # 2. Window splice "[...]" quote verifies when both halves exist in text.
+        q, bad = llm_extract._verify_quote("Header line [...] Footer line", llm_extract._fold("Header line middle Footer line"))
+        self.assertFalse(bad)
+        self.assertEqual(q, "Header line [...] Footer line")
+
+        # 3. 429 and 404 refund extraction budget while counting attempts.
+        c429 = _make_client([_status_error(429), _status_error(404)])
+        budget = LLMBudget(max_calls=2)
+        ext = GroqExtractor(clients=[c429], models=("m1", "m2"), budget=budget)
+        out = ext.extract("Some JD text.")
+        self.assertEqual(out["calls_made"], 2)
+        self.assertEqual(budget.remaining, 2)
+
+    @patch("llm_extract.time.sleep")
+    @patch("llm_extract._GoogleClient.create")
+    def test_google_gemma_primary_and_selective_gemini_fallback(self, google_create, _sleep):
+        # 1. Default model order puts gemma-4-26b-a4b-it first and gemini-3.5-flash-lite second;
+        #    gemma gets reasoning_effort="none", gemini gets no reasoning_effort.
+        ext = build_extractor(env={"GEMINI_API_KEY": "gm1"}, max_calls=4)
+        self.assertEqual(ext.models[-2:], ("gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"))
+        self.assertNotIn("gemma-4-31b-it", ext.models)
+
+        google_create.return_value = _mock_reply("{}")
+        raw, calls, status, _ = ext._complete("hello")
+        self.assertEqual((status, calls, raw), ("ok", 1, "{}"))
+        self.assertEqual(google_create.call_args.kwargs["model"], "gemma-4-26b-a4b-it")
+        self.assertEqual(google_create.call_args.kwargs["reasoning_effort"], "none")
+
+        # 2. Fallback triggers on 429, 503, and timeout.
+        for err in (_status_error(429), _status_error(503), TimeoutError("slow")):
+            google_create.reset_mock()
+            google_create.side_effect = [err, _mock_reply("{}")]
+            ext_t = build_extractor(env={"GEMINI_API_KEY": "gm1"}, max_calls=4)
+            raw, calls, status, _ = ext_t._complete("hello")
+            self.assertEqual((status, calls, raw), ("ok", 2, "{}"))
+            self.assertEqual(
+                [c.kwargs["model"] for c in google_create.call_args_list],
+                ["gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"],
+            )
+            self.assertNotIn("reasoning_effort", google_create.call_args_list[1].kwargs)
+
+        # 3. Fallback does NOT trigger on 400 / 401 / 403 / 404.
+        for code in (400, 401, 403, 404):
+            google_create.reset_mock()
+            google_create.side_effect = _status_error(code)
+            ext_nt = build_extractor(env={"GEMINI_API_KEY": "gm1"}, max_calls=4)
+            raw, calls, status, _ = ext_nt._complete("hello")
+            self.assertIsNone(raw)
+            self.assertEqual(calls, 1)
+            self.assertEqual(google_create.call_args.kwargs["model"], "gemma-4-26b-a4b-it")
 
 
 if __name__ == "__main__":

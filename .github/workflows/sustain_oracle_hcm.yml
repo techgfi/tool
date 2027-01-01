@@ -1,14 +1,6 @@
 name: Running sustain-oracle_hcm URLs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "Sustainability/oracle_hcm.py"
-      - "Sustainability/oracle_common.py"
-      - "scraper_utils.py"
-      - "requirements-scraper.txt"
-      - ".github/workflows/sustain_oracle_hcm.yml"
   workflow_dispatch:
 
 permissions: {}

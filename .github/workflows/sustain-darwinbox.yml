@@ -1,13 +1,6 @@
 name: Running sustain-darwinbox URLs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "Sustainability/darwinbox.py"
-      - "scraper_utils.py"
-      - "requirements-scraper.txt"
-      - ".github/workflows/sustain-darwinbox.yml"
   workflow_dispatch:
 
 permissions: {}

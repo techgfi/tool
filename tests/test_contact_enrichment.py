@@ -2490,7 +2490,7 @@ class TestEnrichmentProvenanceGaps(unittest.TestCase):
                     precomputed_wikidata={},
                 )
                 hunter.verify_email.assert_called_once_with(f"sam{idx}@acme.io")
-                self.assertEqual(row["discovery"]["checks"][f"sam{idx}@acme.io"], "valid")
+                self.assertEqual(row["discovery"]["checks"][f"sam{idx}@acme.io"], "verified")
                 self.assertEqual(row["primary_email_verified"], "verified")
 
         # Invalid, accept_all, verified, non-target, and already-checked emails are skipped; cap=3 holds.
@@ -2718,7 +2718,7 @@ class TestPhase2AuditFixes(unittest.TestCase):
             )
         # Verify ran on beta.io job_lead BEFORE alpha.io could spend 1.0 cr on domain-search.
         by_dom = {r["domain"]: r for r in results}
-        self.assertEqual(by_dom["beta.io"]["discovery"]["checks"], {"lead@beta.io": "valid"})
+        self.assertEqual(by_dom["beta.io"]["discovery"]["checks"], {"lead@beta.io": "verified"})
         self.assertEqual(summary["credits_by_endpoint"], {"hunter:email-verifier": 0.5})
         self.assertEqual(summary["hunter_verifications"], 1)
         self.assertIn("review_email_checks", summary)
@@ -2968,7 +2968,7 @@ class TestPhase2AuditFixes(unittest.TestCase):
             )
         self.assertTrue(sum_t["budget_stopped"])
         self.assertEqual(saved_domains, ["beta.io"])
-        self.assertEqual(res_t[0]["discovery"]["checks"], {"lead@beta.io": "valid"})
+        self.assertEqual(res_t[0]["discovery"]["checks"], {"lead@beta.io": "verified"})
         self.assertEqual(sum_t["restricted_review_emails"], 0)
 
         # Propagated recipient_restricted counts toward restricted_review_emails.
@@ -3620,6 +3620,221 @@ class TestHillclimbFixes(unittest.TestCase):
         self.assertEqual(merged["email_verified"], {"verified": 2})
         self.assertEqual(merged["usage_errors"], ["e1", "e2"])
         self.assertEqual(merged["job_rows_changed"], 8)
+
+
+class TestReliabilityFixes(unittest.TestCase):
+    def test_legacy_valid_normalized_and_unknown_check_ttl_retry(self):
+        now = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+        job = {
+            "source_table": "jobs", "job_id": 1, "company_name": "Acme",
+            "company_website": "https://acme.io", "title": "Eng Manager",
+            "department": "Engineering", "location": "Berlin, DE",
+            "published_at": "2026-12-20", "is_synced": True,
+        }
+        info = {"company_name": "Acme", "company_website": "https://acme.io", "departments": {"Engineering"}, "openings": [(job, {})]}
+        ex = {
+            "domain": "acme.io", "employee_count": 80, "headcount_source": "jsonld", "mx_valid": True,
+            "primary_name": "Alice Roe", "primary_title": "Head of Engineering",
+            "primary_email": "alice@acme.io", "primary_email_verified": "mx_valid",
+            "source_provider": "site_crawl",
+            "discovery": {"checks": {"alice@acme.io": "valid"}},
+        }
+        ce._prepare_domain(info, ex)
+        self.assertEqual(info["uncovered_dept_gaps"], [])
+        self.assertTrue(ce._has_free_target_email("acme.io", info, {}, {}, "hiring_manager"))
+        founder_ex = {**ex, "employee_count": 10, "primary_title": "Founder"}
+        self.assertTrue(ce._has_verified_founder(founder_ex, info))
+
+        stale_ts = (now - timedelta(days=8)).isoformat()
+        fresh_ts = (now - timedelta(days=2)).isoformat()
+        hunter = MagicMock(disabled=False)
+        hunter.name = "hunter"
+        hunter.tracker = None
+        hunter.verify_email.return_value = "valid"
+        ctx = {
+            "domain": "acme.io", "now": now,
+            "checks": {"old@acme.io": "unknown", "new@acme.io": "unknown", "legacy@acme.io": "unknown"},
+            "checks_at": {"old@acme.io": stale_ts, "new@acme.io": fresh_ts},
+            "email_host_mx_cache": {"acme.io": True},
+            "target_role": "founder", "all_depts": ["Engineering"],
+            "job_managers": [], "job_leads": [], "site_people": [],
+            "candidates": [
+                {"name": "Old", "title": "Founder", "email": "old@acme.io", "provider": "site_crawl"},
+                {"name": "New", "title": "Founder", "email": "new@acme.io", "provider": "site_crawl"},
+                {"name": "Leg", "title": "Founder", "email": "legacy@acme.io", "provider": "site_crawl"},
+            ],
+        }
+        ce._enrich_verify(ctx, hunter)
+        hunter.verify_email.assert_called_once_with("old@acme.io")
+        self.assertEqual(ctx["checks"]["old@acme.io"], "verified")
+        self.assertEqual(ctx["checks_at"]["old@acme.io"], now.isoformat())
+        self.assertEqual(ctx["hunter_verify_calls"], 1)
+
+    def test_countries_headcount_paths_cards_robots_and_doh_fallback(self):
+        info = {"openings": [
+            ({"location": "Bengaluru, India (Hybrid)"}, {}),
+            ({"location": "Stockholm, Sweden - Remote"}, {}),
+            ({"location": "Austin, TX"}, {}),
+            ({"location": "San Francisco, CA, USA"}, {}),
+            ({"location": "Berlin, DE"}, {}),
+            ({"location": "Toronto, CA"}, {}),
+            ({"location": "Paris, France"}, {}),
+            ({"location": "Tokyo, Japan"}, {}),
+        ]}
+        self.assertEqual(
+            ce._extract_job_countries(info),
+            ("India", "Sweden", "United States", "DE", "CA", "France", "Japan"),
+        )
+        # Weak prose count does not suppress authoritative registries.
+        self.assertFalse(ce._is_domain_headcount_resolved(
+            {"existing": {}, "job_description": {12}},
+            {"text_counts": [12], "structured_counts": []},
+            {},
+        ))
+        self.assertTrue(ce._is_domain_headcount_resolved(
+            {"existing": {}}, {"structured_counts": [80], "text_counts": []}, {},
+        ))
+        # h3 name + h4 title card is extracted.
+        html = '<div class="card"><h3>Jane Doe</h3><h4>VP Engineering</h4><a href="mailto:jane@acme.io">jane@acme.io</a></div>'
+        people = ce.extract_site_people(html, domain="acme.io", company_name="Acme")
+        self.assertEqual(len(people), 1)
+        self.assertEqual(people[0]["name"], "Jane Doe")
+        self.assertFalse(ce._SKIP_DISCOVERY_PATH_RE.search("/governance"))
+        self.assertFalse(ce._SKIP_DISCOVERY_PATH_RE.search("/sustainability-reports/2026"))
+        self.assertFalse(ce._SKIP_DISCOVERY_PATH_RE.search("/investors"))
+        self.assertFalse(ce._SKIP_DISCOVERY_PATH_RE.search("/press/announcement-1"))
+        self.assertTrue(ce._HEADCOUNT_ALLOWED_PATH_RE.match("/about/company"))
+        self.assertTrue(ce._HEADCOUNT_ALLOWED_PATH_RE.match("/en/investors/overview"))
+        self.assertTrue(ce._STRICT_LLM_JD_RE.search("Ansprechpartner: Max Mustermann"))
+        self.assertTrue(ce._STRICT_LLM_JD_RE.search("Yhteyshenkilö: Matti"))
+        self.assertTrue(ce._STRICT_LLM_JD_RE.search("Head of Operations"))
+
+        # Robots 403 is recorded instead of silently failing.
+        sess = MagicMock()
+        sess.get.return_value = _fake_resp(403, text="")
+        blocked = []
+        with patch.object(ce, "is_safe_public_url", return_value=True):
+            rp = ce._load_robots("https://waf.example", sess, blocked_out=blocked)
+        self.assertTrue(rp.disallow_all)
+        self.assertEqual(blocked, ["403"])
+
+        # Cloudflare DoH fallback kicks in when dns.google returns 503.
+        doh_sess = MagicMock()
+        doh_sess.get.side_effect = [
+            _fake_resp(503, text=""),
+            _fake_resp(503, text=""),
+            _fake_resp(200, {"Status": 0, "Answer": [{"type": 15, "data": "10 aspmx.l.google.com."}]}),
+        ]
+        with patch.object(ce.time, "sleep"):
+            ok, prov, hosts = ce._query_mx_once("acme.io", doh_sess)
+        self.assertEqual((ok, prov), (True, "Google Workspace"))
+        self.assertIn("cloudflare-dns.com", doh_sess.get.call_args_list[2].args[0])
+
+    def test_llm_cache_cap_no_updated_at_bump_conflict_cooldown_and_gap_rotation(self):
+        capped = ce._cap_llm_cache({f"k{i}": i for i in range(45)}, {"new": 99})
+        self.assertEqual(len(capped), ce.MAX_LLM_CACHE_ENTRIES)
+        self.assertNotIn("k0", capped)
+        self.assertEqual(capped["new"], 99)
+
+        now = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+        # Conflict cools off for 14 days.
+        conflicted = {
+            "domain": "conf.io", "headcount_source": "conflict", "enriched_at": now.isoformat(),
+            "discovery": {"version": 3, "conflict_checked_at": (now - timedelta(days=3)).isoformat()},
+        }
+        info = {"departments": set(), "manager_names": set(), "company_description": set(), "job_description": set(), "listing_bands": set(), "openings": []}
+        self.assertFalse(ce._should_process_domain(conflicted, 90, now, info=info, paid_enabled=True))
+        # Empty-attempt domain rotates behind unattempted domain without altering rediscovered_at.
+        g = {
+            "a.io": {"existing": {"employee_count": 80, "discovery": {"rediscover_attempted_at": "2027-01-01T10:00:00+00:00"}}, "openings": [({}, {})], "search_gaps": [({}, {})]},
+            "b.io": {"existing": {"employee_count": 80, "discovery": {}}, "openings": [({}, {})], "search_gaps": [({}, {})]},
+        }
+        self.assertEqual([d for d, _ in ce._gap_domains(g)], ["b.io", "a.io"])
+        # --only-missing-contacts respects LinkedIn URL.
+        li_only = {"enriched_at": now.isoformat(), "employee_count": 50, "primary_email": None, "primary_linkedin_url": "https://linkedin.com/in/x"}
+        self.assertFalse(ce._should_process_domain(li_only, 90, now, only_missing_contacts=True))
+
+        # Cache-only llm write omits updated_at.
+        saved_payloads = []
+        job = {"source_table": "jobs", "job_id": 1, "company_name": "CacheCo", "company_website": "https://cache.io", "title": "Head of Eng", "department": "Engineering", "published_at": "2026-12-20", "is_synced": True}
+        ex = {"cache.io": {"domain": "cache.io", "employee_count": 80, "headcount_source": "jsonld", "enriched_at": now.isoformat(), "updated_at": "2026-12-25T00:00:00+00:00", "discovery": {"version": 3, "headcount_claims": {"jsonld": [80]}, "paid_attempted_at": now.isoformat(), "paid_departments": ["Engineering"], "paid_manager_names": []}}}
+        llm_mock = MagicMock(enabled=True)
+        llm_mock.budget.can_call.return_value = True
+        llm_mock.budget.calls_made = 1
+        llm_mock.status_counts = {}
+        with patch.object(ce, "_save_company", side_effect=lambda _d, r, old: (saved_payloads.append(r), {**old, **r})[1]), \
+             patch.object(ce, "_save_jobs", return_value=(0, 0)), \
+             patch.object(ce, "extract_with_llm", return_value={"status": "ok", "people": [], "excluded_people": [], "headcount_claims": [], "size_bands": [], "claims": []}):
+            ce._run_enrichment_core(
+                [job], {("jobs", 1): "Report to Hiring Manager."}, ex,
+                dry_run=False, skip_site_crawl=True, skip_wikidata=True,
+                skip_free_headcount=True, skip_web_discovery=True, llm_extractor=llm_mock,
+                db=MagicMock(), llm_only=True, now=now,
+            )
+        self.assertEqual(len(saved_payloads), 1)
+        self.assertNotIn("updated_at", saved_payloads[0])
+
+    def test_paid_429_retries_once_and_preserves_verified_primary_on_error(self):
+        tracker = ce.CreditTracker(dry_run=True, limits={"hunter": 10})
+        sess = MagicMock()
+        sess.get.side_effect = [
+            _fake_resp(429, {}, headers={"Retry-After": "0"}),
+            _fake_resp(200, {"data": {"status": "valid"}}),
+        ]
+        hunter = ce.HunterProvider("hk", tracker, session=sess)
+        with patch.object(ce.time, "sleep"):
+            self.assertEqual(hunter.verify_email("alice@acme.io"), "valid")
+        self.assertFalse(hunter.disabled)
+        self.assertEqual(tracker.run_spend["hunter"], 0.5)
+
+        # Partial failure keeps previously verified primary email.
+        old = {
+            "domain": "acme.io", "employee_count": 12, "headcount_source": "jsonld",
+            "target_role": "founder", "mx_valid": True,
+            "primary_name": "Sam Founder", "primary_title": "Founder",
+            "primary_email": "sam@acme.io", "primary_email_type": "founder_or_exec",
+            "primary_email_verified": "verified", "source_provider": "site_crawl",
+            "confidence": "high",
+        }
+        ctx = {
+            "domain": "acme.io", "info": {"company_name": "Acme", "company_website": "https://acme.io", "source_table": "jobs", "jobs_30d": 1, "departments": {"Sales"}},
+            "old": old, "prior_discovery": {}, "errors": ["crawl:Timeout"],
+            "mx_valid": None, "mail_provider": None,
+            "site_info": {"emails": [], "people": [], "departments": ["Sales"]},
+            "free_hc_info": {}, "web_info": {}, "company_li_source": None, "merged_email_sources": {},
+            "blocked": set(), "claims": {}, "headcount_evidence": {},
+            "employee_count": 12, "headcount_source": "jsonld",
+            "listing_bands": [], "site_bands": [], "reported_bands": [], "bounds": {},
+            "size_bucket": "startup_lt30", "target_role": "founder", "is_fuzzy": False,
+            "all_depts": ["Sales"], "manager_names": (), "reporting_titles": (),
+            "now": datetime(2027, 1, 1, 12, tzinfo=timezone.utc),
+            "prior_paid_at": None, "prior_paid_depts": set(), "prior_paid_managers": set(),
+            "paid_cooldown_active": False, "is_hm": False, "departments": ["Sales"],
+            "search_depts": ["Sales"], "search_managers": [],
+            "checks": {}, "checks_at": {}, "candidates": [], "site_people": [],
+            "job_managers": [], "job_leads": [], "email_host_mx_cache": {"acme.io": None},
+            "skip_site_crawl": False,
+        }
+        with patch.object(ce, "company_candidates", return_value=[]):
+            row = ce._enrich_finalize(ctx, None, None, None)
+        self.assertEqual(row["primary_email"], "sam@acme.io")
+        self.assertEqual(row["primary_email_verified"], "verified")
+
+    def test_smoke_test_reports_configured_search_keys_and_daemon_pool_timeout(self):
+        with patch.dict(os.environ, {"EXA_API_KEY": "x", "BRIGHT_DATA_API_KEY": "b", "FIRECRAWL_API_KEY": "f"}, clear=True):
+            out = ce.run_smoke_test()
+        self.assertTrue(out["ok"])
+        for k in ("exa", "bright_data", "firecrawl"):
+            self.assertEqual(out["providers"][k]["status"], "configured_no_free_check")
+            self.assertIsNone(out["providers"][k]["ok"])
+
+        def _slow(_d, _i):
+            ce.time.sleep(0.5)
+            return (True, None, {}, {}, [])
+
+        res, stopped = ce._run_free_checks_parallel([("slow.io", {})], _slow, 1, ce.time.monotonic() + 0.05)
+        self.assertTrue(stopped)
+        self.assertEqual(res, {})
 
 
 if __name__ == "__main__":

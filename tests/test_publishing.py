@@ -10,8 +10,10 @@ import httpx
 from postgrest import SyncPostgrestClient
 
 from publishing import (
+    _NON_COMPANY_HOST_SUFFIXES,
     Enrichment,
     canonical_job_url,
+    clean_company_website,
     company_aliases,
     company_domain,
     dedup_keys,
@@ -339,6 +341,18 @@ class TransferTests(unittest.TestCase):
                                 published_date="2026-12-01",
                                 location="Mumbai, India",
                                 job_url="https://example.org",
+                                scrapes={
+                                    "ats_website": {
+                                        "companies": {
+                                            "name": "Acme Solar",
+                                            "homepage_url": "https://www.acme.example/about?utm_source=x",
+                                        }
+                                    }
+                                },
+                                companies_sustain={
+                                    "company_name": "Acme Solar",
+                                    "company_url": "https://www.acme.example/about?utm_source=x",
+                                },
                             )
                             for i in [3, 2, 1]
                         ],
@@ -364,6 +378,8 @@ class TransferTests(unittest.TestCase):
             self.assertEqual(stats["inserted"], 1)
             self.assertEqual(posted[0]["job_id"], 3)
             self.assertEqual(posted[0]["source_table"], source)
+            self.assertEqual(posted[0]["company_website"], "https://acme.example")
+            self.assertNotIn("utm_source", posted[0]["company_website"])
             self.assertFalse(posted[0]["is_synced"])
             self.assertTrue(posted[0]["generated_description"].startswith("ROLE"))
 
@@ -791,3 +807,156 @@ class TransferTests(unittest.TestCase):
                 self.assertEqual(meta_s["location"], "Bangalore, Karnataka, India")
                 self.assertEqual(obj_s["location"], "Bangalore, Karnataka, India")
                 self.assertEqual(l5s_complete.call_count, 2)
+
+    def test_gemini_fallback_on_groq_429_and_non_aiza_key(self):
+        import requests
+
+        fake_resp = MagicMock(status_code=200)
+        fake_resp.json.return_value = {
+            "choices": [{"finish_reason": "stop", "message": {"content": "google ok"}}]
+        }
+        non_aiza_key = "AQ." + "x" * 50
+        self.assertEqual(len(non_aiza_key), 53)
+        with (
+            patch.dict("os.environ", {"API_KEY1": "gsk_test", "GEMINI_API_KEY": non_aiza_key}, clear=True),
+            patch("publishing.Groq") as groq,
+            patch("publishing.requests.post", return_value=fake_resp) as post,
+        ):
+            err = Exception("rate limited")
+            err.status_code = 429
+            err.response = MagicMock(headers={"retry-after": "60"})
+            groq.return_value.chat.completions.create.side_effect = [err, err]
+            svc = Enrichment()
+            self.assertEqual(svc.complete("hello", track_description=True), "google ok")
+            self.assertEqual(svc.model, "gemma-4-26b-a4b-it")
+            self.assertEqual(post.call_args.kwargs["json"]["reasoning_effort"], "none")
+            self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], f"Bearer {non_aiza_key}")
+            self.assertFalse(post.call_args.kwargs["allow_redirects"])
+
+        for retryable in (429, 503, "timeout"):
+            first = (
+                requests.Timeout("slow")
+                if retryable == "timeout"
+                else MagicMock(status_code=retryable, headers={"retry-after": "60"})
+            )
+            with (
+                patch.dict("os.environ", {"GEMINI_API_KEY": non_aiza_key}, clear=True),
+                patch("publishing.requests.post", side_effect=[first, fake_resp]) as post,
+            ):
+                svc = Enrichment()
+                self.assertEqual(svc.complete("hello", track_description=True), "google ok")
+                self.assertEqual(svc.model, "gemini-3.5-flash-lite")
+                self.assertEqual(post.call_args_list[0].kwargs["json"]["reasoning_effort"], "none")
+                self.assertNotIn("reasoning_effort", post.call_args_list[1].kwargs["json"])
+
+        for non_retryable in (400, 401, 403, 404):
+            with (
+                patch.dict("os.environ", {"GEMINI_API_KEY": non_aiza_key}, clear=True),
+                patch("publishing.requests.post", return_value=MagicMock(status_code=non_retryable, headers={})) as post,
+            ):
+                svc = Enrichment()
+                self.assertIsNone(svc.complete("hello", track_description=True))
+                self.assertEqual(post.call_count, 1)
+                if non_retryable == 404:
+                    self.assertIsNone(svc.complete("hello", track_description=True))
+                    self.assertEqual(post.call_count, 1)
+
+    def test_domain_hygiene_legal_suffixes_remote_dedup_and_row_isolation(self):
+        from level3.level3 import ATS_CONFIG
+
+        for cfg in ATS_CONFIG.values():
+            for domain in cfg["domains"]:
+                self.assertIn(domain, _NON_COMPANY_HOST_SUFFIXES, msg=f"Missing ATS host {domain}")
+        self.assertIsNone(clean_company_website("https://acme.icims.com/jobs"))
+        self.assertIsNone(clean_company_website("https://acme.zohorecruit.eu/jobs"))
+        self.assertEqual(clean_company_website("https://www.acme.example/home?ref=x"), "https://acme.example")
+
+        for raw, expected in [
+            ("SolarCo GmbH", "solarco"),
+            ("Nordic Wind AB", "nordic wind"),
+            ("Fjord Energy AS", "fjord energy"),
+            ("GreenTech ApS", "greentech"),
+            ("Clean Oy", "clean"),
+            ("Eco B.V.", "eco"),
+            ("Eco N.V.", "eco"),
+            ("Iberia S.A.", "iberia"),
+            ("Madrid S.L.", "madrid"),
+            ("Roma S.r.l.", "roma"),
+            ("Paris SARL", "paris"),
+            ("Lyon SAS", "lyon"),
+            ("Aussie Pty. Ltd.", "aussie"),
+            ("UK Grid Plc", "uk grid"),
+            ("Atlas", "atlas"),
+        ]:
+            self.assertIn(expected, company_aliases(raw), msg=raw)
+
+        remote_job = dedup_keys({
+            "company_name": "Acme GmbH",
+            "company_website": "https://acme.example",
+            "title": "Solar Engineer",
+            "location": "Remote, Bangalore, Karnataka, India",
+            "job_url": "https://acme.example/1",
+        })
+        onsite_job = dedup_keys({
+            "company_name": "Acme",
+            "company_website": "https://acme.example",
+            "title": "Solar Engineer",
+            "location": "Bangalore, Karnataka, India",
+            "job_url": "https://acme.example/2",
+        })
+        self.assertTrue(remote_job & onsite_job)
+
+        saved = []
+        today = datetime.now(timezone.utc).date().isoformat()
+
+        def handler(request):
+            if request.method == "POST":
+                rows = json.loads(request.content)
+                saved.extend(rows)
+                return httpx.Response(201, json=rows)
+            if request.url.path.endswith("/jobs") and "id" not in request.url.params:
+                return httpx.Response(200, json=[
+                    dict(id=3, company_name="Unknown", original_description=TEXT, published_date=today),
+                    dict(id=2, company_name="BoomCo", original_description=TEXT, published_date=today),
+                    dict(id=1, company_name="GoodCo", original_description=TEXT, published_date=today),
+                ])
+            return httpx.Response(200, json=[])
+
+        def build(row):
+            if row["id"] == 2:
+                raise ValueError("malformed row")
+            return dict(job_id=row["id"], company_name=row["company_name"], published_at=today, generated_description="ROLE\n- " + TEXT)
+
+        stats = publish(
+            client(handler), "jobs", "*", Enrichment(), build,
+            extract_meta=lambda r: {"company_name": r["company_name"]},
+        )
+        self.assertEqual([r["job_id"] for r in saved], [1])
+        self.assertEqual(stats["missing_company"], 1)
+        self.assertEqual(stats["row_error"], 1)
+
+        with (
+            patch.dict(sys.modules, {"torch": MagicMock(), "sentence_transformers": MagicMock()}),
+            patch("supabase.create_client", return_value=MagicMock()),
+            patch("dotenv.load_dotenv"),
+        ):
+            l5 = importlib.import_module("level5.level5")
+            l5.LOCATION_CACHE.clear()
+            self.assertEqual(
+                l5.classify_job_department({"department": "", "title": "VP of Carbon Accounting"})[0],
+                "Environmental, ESG & Sustainability",
+            )
+            self.assertEqual(
+                l5.classify_job_department({"department": "", "title": "CSRD Reporting Lead"})[0],
+                "Environmental, ESG & Sustainability",
+            )
+            row = {"id": 99, "title": "Solar Engineer", "location": "Mystery Town", "original_description": TEXT,
+                   "published_date": today,
+                   "scrapes": {"ats_website": {"companies": {"name": "Acme", "homepage_url": "https://acme.example"}}}}
+            with (
+                patch.object(l5.enrichment, "complete", return_value=None) as comp,
+                patch.object(l5.enrichment, "description", return_value="ROLE\n- " + TEXT),
+            ):
+                l5.standardize_dedup_meta(row)
+                l5.build_row(row)
+                self.assertEqual(comp.call_count, 1)

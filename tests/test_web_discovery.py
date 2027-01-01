@@ -860,6 +860,95 @@ class PressReleaseSitemapAndContractTests(unittest.TestCase):
         )
         self.assertTrue(any("31 employees" in t for u, t in pr_fc.get("company_pages") or [] if u == "https://northgrid.io/about"))
 
+    def test_search_preserves_query1_renders_script_heavy_spa_and_localized_about(self):
+        # 1. queries[1] stays YC/Wellfound/Crunchbase on founder searches; LinkedIn goes to slot 3.
+        seen_q = []
+
+        def fetch_q(url, **kw):
+            seen_q.append(kw["params"]["query"] if kw.get("params") else kw["json"]["query"])
+            return _resp(200, '{"results":[]}')
+
+        res = wd.discover_web_search(
+            "northgrid.io", "Northgrid", target_role="founder",
+            fetch_fn=fetch_q, is_safe_url=lambda _u: True, sleep_fn=None,
+            env={"TINYFISH_API_KEY": "t"}, max_queries=3,
+        )
+        self.assertIn("site:ycombinator.com", seen_q[1])
+        self.assertIn("site:linkedin.com/in/", seen_q[2])
+        self.assertEqual(res["provider"], "tinysearch")
+
+        # 2. Inline <script> > 600 chars must NOT block sparse-SPA rendering, and /en/about is captured.
+        big_script = "<script>" + ("var x = 1;" * 200) + "</script>"
+        calls = []
+
+        def fetch_spa(url, **kw):
+            calls.append(url)
+            if url == "https://northgrid.io/en/about":
+                return _resp(200, f"<html><body>{big_script}<div id='root'></div></body></html>",
+                             headers={"content-type": "text/html"}, url=url)
+            if "firecrawl" in url:
+                return _resp(200, json.dumps({"data": {
+                    "metadata": {"url": "https://www.northgrid.io/en/about"},
+                    "markdown": "We employ 22 employees. Contact [Maya West](mailto:maya@northgrid.io).",
+                }}), headers={"content-type": "application/json"}, url=url)
+            return _resp(404, "", url=url)
+
+        pr = wd.discover_press_release_hints(
+            ["https://northgrid.io/en/about"],
+            company_name="Northgrid", domain="northgrid.io",
+            fetch_fn=fetch_spa, is_safe_url=lambda _u: True,
+            state={"search_budget": wd.SearchBudget()},
+            env={"FIRECRAWL_API_KEY": "f"}, max_pages=1,
+        )
+        self.assertTrue(any("firecrawl" in u for u in calls))
+        pages = pr.get("company_pages") or []
+        self.assertEqual(len(pages), 1)
+        self.assertIn("22 employees", pages[0][1])
+        self.assertIn("maya@northgrid.io", pr["emails"])
+
+    def test_search_budget_tolerates_single_transient_error_and_github_search_isolated(self):
+        # Single 500 does not poison provider permanently.
+        budget = wd.SearchBudget()
+        n = {"i": 0}
+
+        def fetch_flaky(url, **kw):
+            n["i"] += 1
+            if n["i"] == 1:
+                return _resp(500, "boom")
+            return _resp(200, '{"results":[{"url":"https://northgrid.io/about","title":"N","snippet":"S"}]}')
+
+        st1, p1 = budget.search("tavily", "k", "q1", deadline=None, sleep_fn=None, fetch_fn=fetch_flaky, is_safe_url=lambda _u: True)
+        st2, p2 = budget.search("tavily", "k", "q2", deadline=None, sleep_fn=None, fetch_fn=fetch_flaky, is_safe_url=lambda _u: True)
+        self.assertEqual((st1, p1), ("error", None))
+        self.assertEqual(st2, "ok")
+        self.assertEqual(len(p2), 1)
+
+        # GitHub /search/ rate-limit must NOT block direct /orgs/ probe.
+        state = {}
+
+        def fetch_gh(url, **kw):
+            if "/search/" in url:
+                return _resp(403, "secondary limit", headers={"X-RateLimit-Remaining": "0"}, url=url)
+            if url.endswith("/orgs/northgrid-energy"):
+                return _resp(200, json.dumps({"login": "northgrid-energy", "name": "Northgrid Energy",
+                                              "blog": "https://northgrid.io"}), url=url)
+            return _resp(404, "", url=url)
+
+        wd.discover_github("northgrid.io", "Northgrid", fetch_fn=fetch_gh, is_safe_url=lambda _u: True, env={}, state=state)
+        self.assertIn("github_search", state["blocked_providers"])
+        self.assertNotIn("github", state["blocked_providers"])
+        gh2 = wd.discover_github("northgrid.io", "Northgrid Energy", fetch_fn=fetch_gh, is_safe_url=lambda _u: True, env={}, state=state)
+        self.assertEqual(gh2["github_org"]["login"], "northgrid-energy")
+
+    def test_climate_csuite_and_founders_inbox_flag(self):
+        self.assertEqual(wd._clean_strict_email("founders@northgrid.io", "northgrid.io", allow_founders=True), "founders@northgrid.io")
+        self.assertIsNone(wd._clean_strict_email("founders@northgrid.io", "northgrid.io", allow_founders=False))
+        people, _, _ = wd._extract_people_from_text_block(
+            "Maya West, Chief Sustainability Officer at Northgrid (northgrid.io).",
+            company_name="Northgrid", domain="northgrid.io", provider="web_search", source_url="https://northgrid.io/about",
+        )
+        self.assertEqual(people[0]["title"], "Chief Sustainability Officer")
+
 
 if __name__ == "__main__":
     unittest.main()

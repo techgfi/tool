@@ -329,13 +329,24 @@ def _make_claim(source, status, *, source_url=None, count=None, min_val=None, ma
     }
 
 
+_UNAMBIGUOUS_US_STATE_CODES = frozenset({
+    "ak", "az", "ct", "dc", "fl", "hi", "ia", "ks", "ky", "mi", "nd", "nh",
+    "nj", "nm", "nv", "ny", "oh", "ok", "or", "ri", "tx", "ut", "vt", "wa",
+    "wi", "wv", "wy",
+})
+
+
 def _normalize_country(raw):
-    text = re.sub(r"\s+", " ", str(raw or "")).strip().lower()
+    text = re.sub(r"\s*[\(\[].*?[\)\]]\s*$", "", str(raw or ""))
+    text = re.sub(r"\s*[-–—]\s*(?:remote|hybrid|on[\s\-]?site|wfh)\b.*$", "", text, flags=re.I)
+    text = re.sub(r"\s+", " ", text).strip(" ,.;:-").lower()
     if not text:
         return None
     if text in _COUNTRY_ALIASES:
         return _COUNTRY_ALIASES[text]
     if len(text) == 2 and text.isalpha():
+        if text in _UNAMBIGUOUS_US_STATE_CODES:
+            return "US"
         return text.upper()
     try:
         import pycountry
@@ -933,6 +944,29 @@ def _match_sec_tickers(tickers_data, domain, company_name):
         if cand_tokens == target_tokens:
             seen_ciks.add(cik_num)
             exact_matches.append((cik_num, title, str(row.get("ticker") or "").strip()))
+    if not exact_matches and target_tokens:
+        # Relaxed fallback for DBAs/short names when only one SEC title starts with target tokens.
+        prefix_matches = []
+        prefix_seen = set()
+        for row in entries:
+            if not isinstance(row, dict):
+                continue
+            title = str(row.get("title") or "").strip()
+            raw_cik = row.get("cik_str")
+            if not title or raw_cik is None:
+                continue
+            try:
+                cik_num = int(str(raw_cik).strip())
+            except ValueError:
+                continue
+            if cik_num <= 0 or cik_num in prefix_seen:
+                continue
+            cand_tokens = _name_tokens(title, strip_legal=True)
+            if len(target_tokens) >= 2 and cand_tokens[:len(target_tokens)] == target_tokens:
+                prefix_seen.add(cik_num)
+                prefix_matches.append((cik_num, title, str(row.get("ticker") or "").strip()))
+        if len(prefix_matches) == 1:
+            exact_matches = prefix_matches
 
     if not exact_matches:
         return None, "not_found", "no_sec_ticker_match"
@@ -1287,8 +1321,18 @@ def parse_ixbrl_or_accounts_headcount(html_text, *, source="companies_house", so
         val = _normalize_count(raw_val)
         if val is None:
             continue
+        scale_raw = str(tag.get("scale") or "").strip()
+        if scale_raw:
+            try:
+                scale_int = int(scale_raw)
+                if 0 < scale_int <= 6:
+                    scaled = val * (10 ** scale_int)
+                    if scaled <= MAX_EMPLOYEES:
+                        val = scaled
+            except ValueError:
+                pass
         ctx = str(tag.get("contextref") or "")
-        ix_hits.append((ctx, val, f"{name_attr}: {raw_val}"))
+        ix_hits.append((ctx, val, f"{name_attr}: {raw_val}" + (f" (scale={scale_raw})" if scale_raw else "")))
 
     if ix_hits:
         # Prefer latest year implied by contextRef if present.
@@ -1355,6 +1399,7 @@ def _parse_ch_filing_history_xhtml_url(html_text, base_url=CH_WEB_BASE):
 
 def _select_ch_match(items, domain, company_name, countries):
     matches = []
+    brand = _ascii_fold(_brand_label(domain)).lower()
     for item in items or ():
         if not isinstance(item, dict):
             continue
@@ -1367,13 +1412,20 @@ def _select_ch_match(items, domain, company_name, countries):
         title = str(item.get("title") or "").strip()
         addr = item.get("address") if isinstance(item.get("address"), dict) else {}
         cand_country = addr.get("country") or "GB"
+        core_tokens = _name_tokens(title, strip_legal=True)
+        domain_single_ok = (
+            len(core_tokens) == 1
+            and len(core_tokens[0]) >= 4
+            and core_tokens[0] == brand
+            and _host_without_www(domain).endswith(".uk")
+        )
         ok, _ = _entity_matches(
             domain,
             company_name,
             title,
             candidate_country=cand_country,
             target_countries=countries or ("GB",),
-            allow_single_token=False,
+            allow_single_token=domain_single_ok,
         )
         if ok:
             matches.append((num, title))
@@ -1755,7 +1807,7 @@ def _nordic_info_to_claim(info, domain, company_name, countries, *, current_year
     if emp_yr:
         if emp_yr > yr_now:
             return _make_claim("nordic_registry", "not_found", source_url=info.get("source_url"), raw_text=f"future_year:{emp_yr}")
-        if emp_yr < yr_now - 2:
+        if emp_yr < yr_now - 3:
             lower = exact if exact is not None else lo
             if emp_yr >= yr_now - 5 and lower is not None and lower >= 200:
                 return _make_claim(
@@ -2228,6 +2280,10 @@ def lookup_wikipedia(
             use_langs.append("sv")
         if "NO" in norm_c or host.endswith(".no"):
             use_langs.append("no")
+        if "DE" in norm_c or host.endswith(".de"):
+            use_langs.append("de")
+        if "FR" in norm_c or host.endswith(".fr"):
+            use_langs.append("fr")
     else:
         use_langs = [lg for lg in langs if lg in WIKI_ALLOWED_LANGS]
     if not use_langs:
@@ -2264,7 +2320,7 @@ def lookup_wikipedia(
             continue
         search_data = _parse_json_safe(body)
         hits = ((search_data or {}).get("query") or {}).get("search") or [] if isinstance(search_data, dict) else []
-        for hit in hits[:3]:
+        for hit in hits[:(3 if lang == "en" else 2)]:
             title = str(hit.get("title") or "").strip()
             if not title:
                 continue

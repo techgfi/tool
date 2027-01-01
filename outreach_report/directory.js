@@ -161,9 +161,12 @@
       r.restricted ? "The listing contains a contact restriction. Read it before taking any action." :
         r.recipient_restricted && "Another listing restricts outreach to this address.",
       !jobs && r.notes);
-    if (r.is_actionable && isSafeEmail(r.primary_email)) {
-      checks.append(button("Copy address", () => copy(r.primary_email, "Address copied")));
-      checks.append(button("Draft email", () => draft(r), "primary"));
+    const reviewVerified = (r.review_email_verified ? r.review_email_verified : r.primary_email_verified) === "verified";
+    if (isSafeEmail(address) && !r.restricted && !r.recipient_restricted && r.queue !== "research") {
+      checks.append(button("Copy address", () => copy(address, "Address copied")));
+      if (r.is_actionable || (r.queue === "review_role" && reviewVerified) || r.queue === "check_mailbox") {
+        checks.append(button("Draft email", () => draft(r), "primary"));
+      }
     }
     if (r.alt_contacts.length) {
       const other = section("Other company contacts");
@@ -258,16 +261,21 @@
       "&body=" + encodeURIComponent(message);
   }
   function draft(r) {
-    if (!r.is_actionable || !isSafeEmail(r.primary_email)) return;
-    const name = r.primary_name.split(/\s+/)[0];
+    const email = r.primary_email || r.review_email || "";
+    const reviewVerified = (r.review_email_verified ? r.review_email_verified : r.primary_email_verified) === "verified";
+    const allowed = !r.restricted && !r.recipient_restricted && isSafeEmail(email) &&
+      (r.is_actionable || (r.queue === "review_role" && reviewVerified) || r.queue === "check_mailbox");
+    if (!allowed) return;
+    const rawName = String(r.primary_name || r.review_name || "").trim();
+    const name = rawName ? rawName.split(/\s+/)[0] : "";
     const position = r.job_title || "open positions";
-    byId("recipient").textContent = "To " + r.primary_email;
+    byId("recipient").textContent = "To " + email;
     byId("subject").value = position + " at " + r.company_name;
     byId("message").value = (name ? "Hi " + name + "," : "Hello,") + "\n\n" +
       "We’re featuring " + position + " at " + r.company_name + " on Growth For Impact.\n\n" +
       "What would you like candidates to know about the team before they apply?\n\nBest,";
     function sync() {
-      byId("mailto").href = buildMailtoUrl(r.primary_email, byId("subject").value, byId("message").value);
+      byId("mailto").href = buildMailtoUrl(email, byId("subject").value, byId("message").value);
     }
     byId("subject").oninput = byId("message").oninput = sync;
     sync();

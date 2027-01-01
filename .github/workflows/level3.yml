@@ -1,13 +1,6 @@
 name: Running level 3
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "level3/level3.py"
-      - "scraper_utils.py"
-      - "requirements-scraper.txt"
-      - ".github/workflows/level3.yml"
   workflow_dispatch:
 
 permissions: {}

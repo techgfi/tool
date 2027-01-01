@@ -1,15 +1,6 @@
 name: Running Zoho ATS URLs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "level4/zoho_git.py"
-      - "level4/pipeline.py"
-      - "scraper_utils.py"
-      - "zoho_detail.py"
-      - "requirements-scraper.txt"
-      - ".github/workflows/zoho.yml"
   workflow_dispatch:
 
 permissions: {}

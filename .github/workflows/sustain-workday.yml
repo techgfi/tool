@@ -1,13 +1,6 @@
 name: Running sustain-workday URLs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "Sustainability/workday.py"
-      - "scraper_utils.py"
-      - "requirements-scraper.txt"
-      - ".github/workflows/sustain-workday.yml"
   workflow_dispatch:
 
 permissions: {}

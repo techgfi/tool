@@ -185,9 +185,9 @@ def _fetch_detail_cxs(job: dict) -> dict | None:
         return None
     raw_jt = clean_text(info.get("timeType"))
     published_date = (
-        parse_posted_date(info.get("startDate"), prefer_day_first=False)
-        or parse_posted_date(info.get("postedOn"), prefer_day_first=False)
+        parse_posted_date(info.get("postedOn"), prefer_day_first=False)
         or parse_posted_date(job.get("posted_raw"), prefer_day_first=False)
+        or parse_posted_date(info.get("startDate"), prefer_day_first=False)
         or datetime.now(timezone.utc).date().isoformat()
     )
     return {

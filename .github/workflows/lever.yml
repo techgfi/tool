@@ -1,14 +1,6 @@
 name: Running Lever ATS URLs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "level4/lever_git.py"
-      - "level4/pipeline.py"
-      - "scraper_utils.py"
-      - "requirements-scraper.txt"
-      - ".github/workflows/lever.yml"
   workflow_dispatch:
 
 permissions: {}

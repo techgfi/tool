@@ -23,8 +23,10 @@ def parse_detail(soup: BeautifulSoup) -> dict:
     ):
         el = soup.select_one(sel)
         if el:
-            data["title"] = clean_text(el.get_text(" ", strip=True).split("\n")[0])
-            break
+            txt = clean_text(el.get_text(" ", strip=True).split("\n")[0])
+            if txt:
+                data["title"] = txt
+                break
 
     for sel in (
         "div.job-dec-block_new",
@@ -35,8 +37,10 @@ def parse_detail(soup: BeautifulSoup) -> dict:
     ):
         el = soup.select_one(sel)
         if el:
-            data["description"] = clean_text(el.get_text("\n", strip=True))
-            break
+            txt = clean_text(el.get_text("\n", strip=True))
+            if txt:
+                data["description"] = txt
+                break
 
     def apply_kv(label: str, value: str):
         if not label or not value:
@@ -59,11 +63,13 @@ def parse_detail(soup: BeautifulSoup) -> dict:
                 "application end",
             )
         ):
+            if not data.get("expiry_date"):
+                data["expiry_date"] = val
             return
         if (
             any(
                 x in lbl
-                for x in ("date opened", "posted on", "date posted", "published")
+                for x in ("date opened", "posted on", "date posted", "published", "posting date", "open date")
             )
             and not data["posted"]
         ):
@@ -72,7 +78,7 @@ def parse_detail(soup: BeautifulSoup) -> dict:
             data["job_type"] = val
         elif "experience" in lbl and not data["experience"]:
             data["experience"] = val
-        elif ("department" in lbl or "function" in lbl) and not data["department"]:
+        elif any(x in lbl for x in ("department", "function", "business unit", "division", "team")) and not data["department"]:
             data["department"] = val
         elif "industry" in lbl and not data["industry"]:
             data["industry"] = val
@@ -94,12 +100,15 @@ def parse_detail(soup: BeautifulSoup) -> dict:
             and not data["description"]
             and heading.get_text(strip=True).casefold() == "job description"
         ):
-            data["description"] = clean_text(
-                "\n".join(
-                    item.get_text(" ", strip=True)
-                    for item in heading.find_next_siblings("p")
-                )
-            )
+            parts = []
+            for item in heading.find_next_siblings():
+                if item.name == "h2":
+                    break
+                if item.name in ("p", "ul", "ol", "div", "section"):
+                    text = item.get_text("\n", strip=True) if item.name in ("ul", "ol") else item.get_text(" ", strip=True)
+                    if text:
+                        parts.append(text)
+            data["description"] = clean_text("\n".join(parts))
         for li in crawlable.select(":scope > ul > li"):
             label, _, value = li.get_text(" ", strip=True).partition(":")
             apply_kv(label, value)

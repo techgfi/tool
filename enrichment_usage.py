@@ -37,25 +37,28 @@ class Usage:
                 def current(q):
                     return q.eq("provider", provider).eq("month", bucket)
 
-                if key not in self.balances:
-                    rows = current(query().select("credits_used")).execute().data
-                    self.balances[key] = rows[0]["credits_used"] if rows else None
-                old = self.balances[key]
-                total = (old or 0) + cost
-                if total > limit:
-                    return False
-                values = dict(credits_used=total, monthly_limit=limit, updated_at=now.isoformat(),
-                              last_status="reserved")
-                if old is None:
-                    write = query().insert(dict(values, provider=provider, month=bucket))
-                else:
-                    write = current(query().update(values)).eq("credits_used", old)
-                if not write.execute().data:
-                    self.errors.add(provider)
-                    return False
-                self.balances[key] = total
-                self.attempts[provider] += 1
-                return True
+                for attempt in range(2):
+                    if key not in self.balances:
+                        rows = current(query().select("credits_used")).execute().data
+                        self.balances[key] = rows[0]["credits_used"] if rows else None
+                    old = self.balances[key]
+                    total = (old or 0) + cost
+                    if total > limit:
+                        return False
+                    values = dict(credits_used=total, monthly_limit=limit, updated_at=now.isoformat(),
+                                  last_status="reserved")
+                    if old is None:
+                        write = query().insert(dict(values, provider=provider, month=bucket))
+                    else:
+                        write = current(query().update(values)).eq("credits_used", old)
+                    if write.execute().data:
+                        self.balances[key] = total
+                        self.attempts[provider] += 1
+                        return True
+                    self.balances.pop(key, None)
+                    if attempt == 1:
+                        self.errors.add(provider)
+                        return False
             except Exception:
                 self.errors.add(provider)
                 return False

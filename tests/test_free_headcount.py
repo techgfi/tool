@@ -741,6 +741,24 @@ class SafetyAndIntegrationContractTests(unittest.TestCase):
         self.assertEqual(len(sec_calls), 1)
         self.assertIn("error", fail_cache)
 
+    def test_country_normalization_ixbrl_scale_and_single_word_uk_match(self):
+        self.assertEqual(fh._normalize_country("Germany (Hybrid)"), "DE")
+        self.assertEqual(fh._normalize_country("Sweden - Remote"), "SE")
+        self.assertEqual(fh._normalize_country("TX"), "US")
+        self.assertEqual(fh._normalize_country("NY"), "US")
+        self.assertEqual(fh._normalize_country("IN"), "IN")
+
+        scaled_ixbrl = "<ix:nonFraction name='core:AverageNumberEmployeesDuringPeriod' scale='3' contextRef='FY2025'>25</ix:nonFraction>"
+        claim = fh.parse_ixbrl_or_accounts_headcount(scaled_ixbrl, source_url="https://example.uk")
+        self.assertEqual(claim["count"], 25000)
+
+        match, st, _ = fh._select_ch_match(
+            [{"company_number": "12345678", "title": "SUNAMP LIMITED", "company_status": "active", "address": {"country": "United Kingdom"}}],
+            "sunamp.co.uk", "Sunamp", ("GB",),
+        )
+        self.assertEqual(st, "ok")
+        self.assertEqual(match[0], "12345678")
+
 
 if __name__ == "__main__":
     unittest.main()

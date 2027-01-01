@@ -34,7 +34,7 @@ from outreach_priority import (
     build_company_dept_gaps,
     format_priority_zoho_rows,
 )
-from responsibility import best_fits, scope_match
+from responsibility import _canonical_name, _names_compatible, best_fits, scope_match
 from scraper_utils import create_supabase_from_env, retry_call
 
 ZOHO_DC_HOSTS = {
@@ -719,7 +719,7 @@ class ZohoSheetClient:
                 if raw_key is None:
                     raw_key = rec.get(key_lower)
                 key = str(raw_key or "").strip().lower()
-                if key and row_idx is not None:
+                if key and row_idx is not None and key not in index:
                     norm_rec = dict(rec)
                     norm_rec["row_index"] = row_idx
                     index[key] = norm_rec
@@ -1554,7 +1554,7 @@ def _confirmed_jobs(raw):
         confirmed.setdefault(email, []).append(row)
     return {email: sorted(jobs, key=lambda r: r.get("published_at") or "", reverse=True)
             for email, jobs in confirmed.items() if email not in disqualified
-            and len({r["best_contact_name"].strip().casefold() for r in jobs}) == 1}
+            and _names_compatible({_canonical_name(r["best_contact_name"]) for r in jobs})}
 
 
 def _sheet_index(client, sheets, tab, fields):
@@ -1599,7 +1599,9 @@ def _write_view(client, sheets, tab, fields, existing, rows, batch_size, archive
             for key in existing.keys() - rows.keys():
                 old = existing[key]
                 if tab == VERIFIED:
-                    updates.append({**dict.fromkeys(fields, ""), "row_index": old["row_index"]})
+                    # Preserve previously found leads intact; only zero out live Open Jobs count.
+                    if _norm_compare(old.get("Open Jobs"), is_int=True) != "0":
+                        updates.append({"row_index": old["row_index"], "Open Jobs": 0})
                 elif _norm_compare(old.get("Open Jobs"), is_int=True) != "0":
                     updates.append({"row_index": old["row_index"], "Open Jobs": 0, "Reason": "Inactive"})
         for chunk in _chunked(additions, batch_size):
@@ -1608,7 +1610,7 @@ def _write_view(client, sheets, tab, fields, existing, rows, batch_size, archive
             client.update_records(chunk)
         if tab == VERIFIED:
             actual = client.fetch_existing_records("Email")
-            if set(actual) != set(rows) or any(
+            if not set(rows).issubset(actual) or any(
                 _norm_compare(actual[key].get(field)) != _norm_compare(row[field])
                 for key, row in rows.items() for field in ("Contact Name", "Company", "Job URL")
             ):
@@ -1618,15 +1620,24 @@ def _write_view(client, sheets, tab, fields, existing, rows, batch_size, archive
         client.worksheet_name = original
 
 
+_DNC_STATUSES = frozenset({
+    "do not contact", "dnc", "bounced", "bounce", "unsubscribed", "opt out", "opted out",
+    "replied", "meeting booked", "meeting", "not interested", "wrong person", "left company",
+    "bad email", "invalid email", "rejected",
+})
+
+
 def _holds(records, today):
     blocked, companies = set(), set()
     for rec in records.values():
         status = str(rec.get("Status") or "").strip().casefold().replace("-", " ").replace("_", " ")
-        if status in {"do not contact", "dnc", "bounced", "bounce", "unsubscribed", "opt out", "opted out"}:
+        if status in _DNC_STATUSES:
             email = str(rec.get("Email") or "").strip().lower()
             if email:
                 blocked.add(email)
-            blocked.add(str(rec.get("Priority Key") or "").strip().lower())
+            pkey = str(rec.get("Priority Key") or "").strip().lower()
+            if pkey:
+                blocked.add(pkey)
         raw = str(rec.get("Last Contacted") or "").strip()
         if raw:
             dates = _parse_compare_dates(raw)
@@ -1659,7 +1670,7 @@ def _review_evidence(db, raw, email_statuses):
 
 
 def _norm_person_name(value):
-    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+    return _canonical_name(value)
 
 
 def _rank_person(row, confirmed_job, fit):
@@ -1671,10 +1682,15 @@ def _rank_person(row, confirmed_job, fit):
                    else "Hiring responsibility documented for the linked opening.")
     elif (fit and row["Email Status"] == "verified" and row["Restricted"] == "No"
           and row["Domain"].lower() == fit[2]["domain"].lower()
-          and _norm_person_name(row["Contact Name"]) == _norm_person_name(fit[2]["review_name"])):
+          and _names_compatible({_norm_person_name(row["Contact Name"]), _norm_person_name(fit[2]["review_name"])})):
         score, reason, job = fit
         row.update(Tier="B · Inferred decision-maker" if score >= 80 else "C · Inferred influencer",
                    Score=score, Reason=spreadsheet_value(reason))
+    elif (row.get("Email Status") == "mx_valid" and row.get("Match Status") == "matched"
+          and row.get("Restricted") == "No"):
+        row.update(Tier="B · Verify mailbox", Score=50,
+                   Reason="Matched role with MX-valid domain. Verify individual mailbox before sending.")
+        return
     else:
         row.update(Tier="Research", Score=0, Reason="Check role and listing evidence" if
                    row["Email Status"] == "verified" else "Verify work email and role")
@@ -1689,7 +1705,29 @@ def _sync_workspace(client, sheets, raw, priority, records, batch_size, today):
     blocked, held = _holds(records, today)
     keep, tracker, verified = [], {}, {}
     confirmed = _confirmed_jobs(raw)
-    fits = best_fits(raw)
+    # Mark single-office domains from live listings so inferred_fit doesn't penalize local heads.
+    locs_by_domain = {}
+    for item in raw:
+        dom = str(item.get("domain") or "").strip().lower()
+        loc = re.sub(r"\s*(?:[-–—]\s*(?:hybrid|remote|onsite|on[- ]site)|\((?:hybrid|remote|onsite|on[- ]site)\))\s*$", "", str(item.get("location") or ""), flags=re.I).strip().lower()
+        if dom and loc and loc not in {"remote", "hybrid", "onsite", "on site", "global", "worldwide"}:
+            locs_by_domain.setdefault(dom, set()).add(loc)
+    # Only treat a 1-location live footprint as single_office for smaller employers (<= 150 people),
+    # so a megacorp with 1 scraped listing doesn't receive a spurious local-scope bonus.
+    def _small_enough(item):
+        for field in ("employee_count", "employee_max"):
+            val = _positive_int(item.get(field))
+            if val is not None:
+                return val <= 150
+        return False
+
+    fit_rows = [
+        {**item, "single_office": True}
+        if len(locs_by_domain.get(str(item.get("domain") or "").strip().lower(), ())) == 1 and _small_enough(item)
+        else item
+        for item in raw
+    ]
+    fits = best_fits(fit_rows)
     fresh = 0
     for key, row in priority:
         email = str(row.get("Email") or "").lower()
@@ -1737,17 +1775,19 @@ def _sync_workspace(client, sheets, raw, priority, records, batch_size, today):
         row["Rank"] = rank
     stats = {"tiers": dict(Counter(row["Tier"] for _, row in keep)), "first_verified": fresh, "eligible_verified": len(verified), "department_gaps": len(gaps),
              "held_companies": len(held), "suppressed_or_held": len(priority) - len(keep)}
-    for tab, fields, rows in ((TRACKER, TRACK_FIELDS, tracker), (VERIFIED, VERIFIED_FIELDS, verified),
-                              (GAPS, GAP_FIELDS, gaps)):
+    # Write TRACKER and GAPS before VERIFIED so a VERIFIED readback hiccup cannot block them.
+    for tab, fields, rows in ((TRACKER, TRACK_FIELDS, tracker), (GAPS, GAP_FIELDS, gaps),
+                              (VERIFIED, VERIFIED_FIELDS, verified)):
         existing = records if tab == TRACKER else _sheet_index(client, sheets, tab, fields)
         _write_view(client, sheets, tab, fields, existing, rows, batch_size, archive=tab != TRACKER)
     return keep, stats
 
 
-def _sync_priority_tab(client, sheets, priority_tab, priority_mapped, batch_size, allow_stale=True, clear_empty=False):
+def _sync_priority_tab(client, sheets, priority_tab, priority_mapped, batch_size, allow_stale=True, clear_empty=False, held_domains=()):
     """Fail-soft upsert of deduplicated Priority People tab, preserving human columns."""
     orig_tab = client.worksheet_name
     client.worksheet_name = priority_tab
+    held_set = {str(d or "").strip().lower() for d in (held_domains or ()) if str(d or "").strip()}
     try:
         headers = [label for label, _ in PRIORITY_ZOHO_COLUMNS]
         existing_tab = _find_worksheet(sheets, priority_tab)
@@ -1791,7 +1831,8 @@ def _sync_priority_tab(client, sheets, priority_tab, priority_mapped, batch_size
             if existing_rec is None:
                 to_add.append(mapped)
             elif _row_changed(
-                mapped, existing_rec, PRIORITY_ZOHO_COLUMNS, _PRIORITY_ZOHO_INT_FIELDS, _PRIORITY_DATE_COLUMNS
+                mapped, existing_rec, PRIORITY_ZOHO_COLUMNS, _PRIORITY_ZOHO_INT_FIELDS,
+                _PRIORITY_DATE_COLUMNS, volatile_columns=("Rank",),
             ):
                 payload = dict(mapped)
                 payload["row_index"] = existing_rec["row_index"]
@@ -1802,6 +1843,9 @@ def _sync_priority_tab(client, sheets, priority_tab, priority_mapped, batch_size
         if allow_stale and (priority_mapped or clear_empty):
             for key_low, existing_rec in norm_existing.items():
                 if key_low in seen_live:
+                    continue
+                if str(existing_rec.get("Domain") or "").strip().lower() in held_set:
+                    unchanged += 1
                     continue
                 prev_reason = str(existing_rec.get("Reason") or "").strip()
                 prev_jobs = _norm_compare(existing_rec.get("Open Jobs"), is_int=True)
@@ -1831,8 +1875,8 @@ def _sync_priority_tab(client, sheets, priority_tab, priority_mapped, batch_size
             stored = client.fetch_existing_records("Priority Key")
             live = {_norm_compare(r.get("Priority Key") or k).lower(): r for k, r in stored.items()}
             for key, row in priority_mapped:
-                if any(_norm_compare(live.get(key, {}).get(f), is_int=f == "Rank")
-                       != _norm_compare(row[f], is_int=f == "Rank") for f in ("Tier", "Rank", "Sample Job URL")):
+                if any(_norm_compare(live.get(key, {}).get(f))
+                       != _norm_compare(row[f]) for f in ("Tier", "Sample Job URL")):
                     raise ZohoAPIError("Priority readback mismatch")
         return {
             "priority_rows_added": len(to_add),
@@ -1989,11 +2033,20 @@ def sync_jobs_to_zoho(
         for row in raw_rows:
             address = str(row.get("best_email") or row.get("review_email") or "").lower()
             domain = str(row.get("domain") or "").lower()
+            name_low = str(row.get("best_contact_name") or row.get("review_name") or "").strip().lower()
+            li_low = _clean_linkedin(row.get("best_linkedin_url") or row.get("primary_linkedin_url") or "").lower()
             if (email_statuses.get(domain) or {}).get(address) == "invalid":
                 row["email_status"] = "invalid"
-            if address in blocked or domain in held:
+            is_dnc = (
+                (address and address in blocked)
+                or (name_low and f"name:{name_low}|{domain}" in blocked)
+                or (li_low and f"linkedin:{li_low}|{domain}" in blocked)
+            )
+            if is_dnc:
                 row["outreach_restricted"] = True
-                row["match_evidence"] = "Outreach hold from tracker"
+                prev_ev = str(row.get("match_evidence") or "").strip()
+                if "Outreach hold from tracker" not in prev_ev:
+                    row["match_evidence"] = f"[Outreach hold from tracker] {prev_ev}".strip()
         _review_evidence(db, raw_rows, email_statuses)
 
     sync_ts = datetime.now(timezone.utc).isoformat()
@@ -2189,24 +2242,30 @@ def sync_jobs_to_zoho(
         "errors": errors,
     })
     if include_priority:
-        try:
-            if workspace:
+        if workspace:
+            try:
                 priority_mapped, stats = _sync_workspace(
                     client, sheets, priority_input, priority_mapped, records, effective_batch_size, today)
                 base_summary["outreach"] = stats
+            except Exception as exc:
+                base_summary["priority_error"] = type(exc).__name__
+                base_summary["errors"].append("outreach_view_sync_failed")
+        try:
             prio_stats = _sync_priority_tab(
                 client,
                 sheets,
                 priority_tab,
                 priority_mapped,
                 effective_batch_size,
-                allow_stale=(not limit and not csv_in), clear_empty=bool(workspace and raw_rows),
+                allow_stale=(not limit and not csv_in),
+                clear_empty=bool(workspace and raw_rows and "outreach" in base_summary),
+                held_domains=held if workspace else (),
             )
             base_summary.update(prio_stats)
             base_summary["token_refreshes"] = getattr(client, "token_refreshes", 0)
         except Exception as exc:
             base_summary["priority_error"] = type(exc).__name__
-            if workspace:
+            if workspace and "outreach_view_sync_failed" not in base_summary["errors"]:
                 base_summary["errors"].append("outreach_view_sync_failed")
     return base_summary
 

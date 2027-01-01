@@ -47,6 +47,17 @@ class QualityTests(unittest.TestCase):
             parse_detail(BeautifulSoup(classic, "html.parser"))["description"],
             "Existing layout",
         )
+        # Empty placeholder div does not shadow populated description; <ul> bullets & closing date captured.
+        rich = (
+            '<div class="job-dec-block_new">   </div>'
+            '<div class="cw-crawlable-job"><h1>Grid Lead</h1>'
+            '<ul><li>Closing Date: 2027-02-15</li></ul>'
+            '<h2>Job Description</h2><p>Lead grid projects.</p>'
+            '<ul><li>Reports to: Director of Engineering</li></ul></div>'
+        )
+        parsed = parse_detail(BeautifulSoup(rich, "html.parser"))
+        self.assertIn("Reports to: Director of Engineering", parsed["description"])
+        self.assertEqual(parsed["expiry_date"], "2027-02-15")
 
     def test_experience_and_ambiguity(self):
         for text, result in [

@@ -37,7 +37,7 @@ jobs:
       - name: Review synced jobs
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY || secrets.SUPABASE_KEY }}
           APPLY: ${{ inputs.automatic || inputs.apply }}
           REPAIRS: ${{ !inputs.automatic && inputs.repairs }}
         run: |

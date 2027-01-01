@@ -1,13 +1,6 @@
 name: Running sustain-smart URLs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "Sustainability/smart.py"
-      - "scraper_utils.py"
-      - "requirements-scraper.txt"
-      - ".github/workflows/sustain-smart.yml"
   workflow_dispatch:
 
 permissions: {}
