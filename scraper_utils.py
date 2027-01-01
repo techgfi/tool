@@ -181,6 +181,7 @@ _SUSTAINABILITY_TERMS = (
     r"hydrogeolog\w*",
     r"water\s+(?:analyst|consultant|specialist|infrastructure|management|treatment|stewardship|resources?|conservation|quality|engineer\w*|utility|plant)",
     r"\behs\b",
+    r"\bqhse\b",
     r"\bhse\b",
     r"\bhsse\b",
     r"industrial\s+hygien\w*",

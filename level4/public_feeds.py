@@ -1,6 +1,7 @@
 """Read public employer job feeds. Keep source dates, tenant links and full role text."""
 
 from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from html import unescape
 import re
 import time
@@ -288,7 +289,49 @@ def _sap_opening(url, html, host):
                 published_date=posted, deadline=deadline, original_description=body)
 
 
+_SAP_RSS = {
+    "careers.ey.com": ("ESG", "CCaSS", "Sustainability", "Climate"),
+    "careers.bureauveritas.com": ("ESG", "Sustainability", "Environmental", "Safety"),
+    "jobs.grundfos.com": ("Sustainability", "Water", "Energy"),
+    "jobs.nordex-online.com": ("Sustainability", "Wind", "QHSE"),
+}
+
+
+def _sap_rss(host, fetch):
+    for keyword in _SAP_RSS[host]:
+        url = f"https://{host}/services/rss/job/?locale=en_US&keywords=({keyword})%20AND%20locationSearch:(India)"
+        xml = fetch(url, html=True, detail=True)
+        if not xml:
+            continue
+        root = ElementTree.fromstring(xml)
+        if root.find("channel") is None:
+            raise ValueError("Expected an employer RSS channel")
+        for item in root.findall("channel/item"):
+            link = (item.findtext("link") or "").split("?")[0]
+            if not _same_site(link, host) or not re.fullmatch(
+                r"/(?:[A-Za-z0-9_-]+/)?job/[^/]+/[0-9]+/", urlsplit(link).path
+            ):
+                continue
+            match = re.fullmatch(r"(.+) \(([^,()]+), (?:[A-Z]{2}, )?IN(?:, [^()]*)?\)",
+                                 clean_text(item.findtext("title")))
+            if not match:
+                continue
+            title, city = match.groups()
+            # EY uses CCaSS for Climate Change and Sustainability Services.
+            if host == "careers.ey.com" and re.search(r"\bCCaSS\b", title):
+                title = re.sub(r"CCaSS(?: - CCaSS)?(?: Services)?", "Climate Change and Sustainability Services", title)
+            try:
+                posted = parsedate_to_datetime(item.findtext("pubDate") or "").date()
+            except (TypeError, ValueError, OverflowError):
+                continue
+            yield dict(title=title, location=_parts(city, "India"), job_url=link,
+                       published_date=posted.isoformat(), original_description=html_to_text(item.findtext("description") or ""))
+
+
 def _successfactors(parts, fetch, known, board):
+    if parts.netloc in _SAP_RSS:
+        yield from _sap_rss(parts.netloc, fetch)
+        return
     xml = fetch(f"https://{parts.netloc}/sitemap.xml", html=True)
     root = ElementTree.fromstring(xml)
     if root.tag.split("}")[-1] != "urlset":
@@ -313,7 +356,7 @@ def _successfactors(parts, fetch, known, board):
 
 # Only known ATS hosts may be fetched. Never request a URL supplied by an applicant.
 FEEDS = {
-    "successfactors": (r"(?:careers\.(?:renew|vestas|luminousindia)|jobs\.(?:engie|mahindracareers))\.com", _successfactors),
+    "successfactors": (r"(?:careers\.(?:ey|bureauveritas)|jobs\.(?:grundfos|nordex-online)|careers\.(?:renew|vestas|luminousindia)|jobs\.(?:engie|mahindracareers))\.com", _successfactors),
     "workday": (r"[a-z0-9-]+\.wd[0-9]+\.myworkdayjobs\.com", _workday),
     "pinpointhq": (r"[a-z0-9-]+\.pinpointhq\.com", _pinpoint),
     "breezy hr": (r"[a-z0-9-]+\.breezy\.hr", _breezy),

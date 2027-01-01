@@ -181,3 +181,21 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(jobs[0]["title"], "Engineer – Process & Quality")
         site.pages[url] = html.replace(BODY, "We seek applications from interested employees for this role. " + BODY)
         self.assertEqual(read_board(target, site, today=TODAY), [])
+
+
+def test_ey_rss_matches_actual_specialties_and_drops_tracking_and_false_positives():
+    host = "https://careers.ey.com"
+    def feed(url, **kwargs):
+        assert url.startswith(host + "/services/rss/job/")
+        return "<rss><channel>" + "".join(
+            f"""<item><title>{title} (Mumbai, MH, IN, 400028)</title>
+            <pubDate>Wed, 30 Dec 2026 2:01:00 GMT</pubDate>
+            <description>{BODY}</description><link>{domain}/ey/job/opening/{index}/?utm_source=rss</link></item>"""
+            for index, (title, domain) in enumerate([
+                ("Consultant - CCaSS", host), ("Consultant - Tax", host),
+                ("ESG Analyst", "https://other.example")])) + "</channel></rss>"
+    jobs = read_board(board("SuccessFactors", host + "/ey/search/", sustain=True), feed, today=TODAY)
+    assert len(jobs) == 1
+    assert jobs[0]["job_url"] == host + "/ey/job/opening/0/"
+    assert jobs[0]["location"] == "Mumbai, India"
+    assert jobs[0]["published_date"] == "2026-12-30"

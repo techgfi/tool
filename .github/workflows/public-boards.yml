@@ -2,6 +2,10 @@ name: Public employer feeds
 on:
   workflow_dispatch:
     inputs:
+      sustain_only:
+        description: Only check Sustainability employers
+        type: boolean
+        default: false
       preview:
         description: Read only
         type: boolean
@@ -30,8 +34,10 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          SUSTAIN_ONLY: ${{ inputs.sustain_only }}
           PREVIEW: ${{ inputs.preview }}
         run: |
           args=()
           if [[ "$PREVIEW" == true ]]; then args+=(--preview); fi
+          if [[ "$SUSTAIN_ONLY" == true ]]; then args+=(--sustain-only); fi
           python -u -m level4.public_boards "${args[@]}"

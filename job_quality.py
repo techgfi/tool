@@ -64,7 +64,7 @@ def security_role(title, department=None):
 _TITLE_ROLES = [
     (re.compile(r"\b(?:" + pattern + r")\b", re.I), category)
     for category, pattern in (
-        ("EHS / HSE (Environmental Health & Safety)", r"ehs|hse|hsse|occupational health and safety"),
+        ("EHS / HSE (Environmental Health & Safety)", r"qhse|ehs|hse|hsse|occupational health and safety"),
         ("Ecology & Biodiversity", r"ecologists?"),
         ("Operations & Supply Chain", r"production planning|officer [-–] stores|stock keepers?|supply chain planner"),
         ("Quality Assurance & Testing", r"(?:module|supplier|manufacturing|process &|solar) quality|quality assurance"),
@@ -81,7 +81,7 @@ _TITLE_ROLES = [
         ("Green Building & Engineering", r"(?:highway|bridge|structural|geotechnical|civil) (?:design|engineer\w*)|"
          r"design\b.*\b(?:highways?|roadways?|railway bridge|ports? (?:and|&) marine)"),
         ("Engineering & Technical Solutions", r"(?:mechanical|electrical|manufacturing|chemical|process) engine{2,3}r(?:ing)?"),
-        ("Environmental, ESG & Sustainability", r"esg (?:reporting|compliance|manager|consultant)|"
+        ("Environmental, ESG & Sustainability", r"climate change and sustainability services|esg \(environmental|esg (?:reporting|compliance|manager|consultant)|"
          r"(?:sustainability|carbon|ghg) (?:reporting|accounting)|decarboni[sz]ation|climate (?:policy|adaptation|mitigation)"),
         ("Finance & Accounting", r"finance (?:manager|and accounts)|financial (?:analyst|controller)|chartered accountant|fp&a|m&a|project finance"),
         ("Legal, Compliance & Risk", r"regulatory compliance|legal counsel|compliance (?:officer|analyst|counsel)"),

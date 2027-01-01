@@ -75,8 +75,12 @@ def collect(board, known):
             return [], f"http_{code}" if code else type(exc).__name__
 
 
-def run(db, preview=False):
+def run(db, preview=False, sustain_only=False):
     boards = targets(db)
+    if sustain_only:
+        boards = [board for board in boards if board["sustain"]]
+    if not boards:
+        raise RuntimeError("No matching employer feeds configured")
     known = load_existing_urls(db, "jobs") | load_existing_urls(db, "jobs_sustain")
     now = datetime.now(timezone.utc)
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -117,4 +121,6 @@ def run(db, preview=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preview", action="store_true")
-    run(create_supabase_from_env(), parser.parse_args().preview)
+    parser.add_argument("--sustain-only", action="store_true")
+    args = parser.parse_args()
+    run(create_supabase_from_env(), args.preview, args.sustain_only)

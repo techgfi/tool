@@ -31,3 +31,13 @@ FROM (VALUES
 ) AS f(id,old_url,new_url)
 WHERE c.id=f.id AND c.jobs_page_url=f.old_url
 RETURNING company_name;
+
+-- Read the public employer portals instead of the legacy candidate login links.
+UPDATE public.companies_sustain c SET jobs_page_url=f.new_url
+FROM (VALUES
+ ('EY','https://career5.successfactors.eu/careers?company=EYHRISPRD1','https://careers.ey.com/ey/search/'),
+ ('Nordex SE','https://career5.successfactors.com/career?company=nordexse','https://jobs.nordex-online.com/search/'),
+ ('Bureau Veritas','https://career5.successfactors.com/career?company=BVPROD','https://careers.bureauveritas.com/search/')
+) AS f(employer,old_url,new_url)
+WHERE c.company_name=f.employer AND c.jobs_page_url=f.old_url
+RETURNING company_name;
