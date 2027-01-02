@@ -3,6 +3,7 @@
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
+import random
 import re
 import time
 from urllib.parse import unquote, urlsplit
@@ -12,17 +13,50 @@ import requests
 from bs4 import BeautifulSoup
 
 from location_utils import offline_india_check
-from scraper_utils import clean_text, extract_jsonld_jobposting, html_to_text, is_sustainability_title, normalize_job_type, parse_posted_date
+from scraper_utils import (
+    clean_text, extract_jsonld_jobposting, html_to_text, is_sustainability_title,
+    normalize_job_type, parse_posted_date, retry_after_delay,
+)
+
+
+def _retry_after_seconds(response):
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        raw = headers.get("retry-after")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    try:
+        parsed = float(text)
+        return max(0.0, parsed) if parsed == parsed else None
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
 
 
 class BoardReader:
     """Bound each employer independently. Failed details are visible and retried next run."""
 
-    def __init__(self, session, delay=0.4, max_details=80):
+    def __init__(self, session, delay=0.4, max_details=80, *, page_delay=0.0,
+                 rate_limit_retries=2, max_retry_wait=30.0):
         self.session = session
         self.delay = delay
+        self.page_delay = page_delay
         self.max_details = max_details
+        self.rate_limit_retries = rate_limit_retries
+        self.max_retry_wait = max_retry_wait
         self.details = self.failed = self.deferred = 0
+        self.last_retry_after = None
+        self._pages = 0
 
     def __call__(self, url, *, detail=False, html=False, payload=None):
         if detail:
@@ -30,21 +64,46 @@ class BoardReader:
                 self.deferred += 1
                 return "" if html else {}
             self.details += 1
-            time.sleep(self.delay)
+            if self.delay > 0:
+                time.sleep(self.delay + random.uniform(0.0, self.delay * 0.25))
+        elif payload is not None:
+            if self._pages and self.page_delay > 0:
+                time.sleep(self.page_delay + random.uniform(0.0, self.page_delay * 0.25))
+            self._pages += 1
+        method = "GET" if payload is None else "POST"
+        current_url = url
+        current_payload = payload
+        redirected = False
         try:
-            method = "GET" if payload is None else "POST"
-            response = self.session.request(method, url, json=payload, timeout=(5, 18), allow_redirects=False)
-            # Some public SAP job links redirect from numeric IDs to a localized path.
-            if response.status_code in (301, 302, 307, 308) and detail and html:
-                from urllib.parse import urljoin
-                target = urljoin(url, response.headers.get("Location", ""))
-                if _same_site(target, urlsplit(url).netloc) and "/job/" in urlsplit(target).path:
-                    response = self.session.request("GET", target, timeout=(5, 18), allow_redirects=False)
-            if response.status_code != 200:
-                raise requests.HTTPError(f"HTTP {response.status_code}", response=response)
-            if html:
-                return response.content.decode("utf-8", errors="replace")
-            return response.json()
+            for attempt in range(self.rate_limit_retries + 1):
+                response = self.session.request(
+                    method, current_url, json=current_payload, timeout=(5, 18), allow_redirects=False
+                )
+                # Some public SAP job links redirect from numeric IDs to a localized path.
+                if not redirected and response.status_code in (301, 302, 307, 308) and detail and html:
+                    from urllib.parse import urljoin
+                    target = urljoin(current_url, response.headers.get("Location", ""))
+                    if _same_site(target, urlsplit(current_url).netloc) and "/job/" in urlsplit(target).path:
+                        redirected = True
+                        method, current_url, current_payload = "GET", target, None
+                        response = self.session.request(
+                            method, current_url, timeout=(5, 18), allow_redirects=False
+                        )
+                if response.status_code == 429:
+                    wait = _retry_after_seconds(response)
+                    self.last_retry_after = wait
+                    if attempt < self.rate_limit_retries and (wait is None or wait <= self.max_retry_wait):
+                        delay = retry_after_delay(response, attempt, base=2.0, cap=self.max_retry_wait)
+                        if wait is not None:
+                            delay = min(self.max_retry_wait, max(delay, wait))
+                        time.sleep(delay)
+                        continue
+                if response.status_code != 200:
+                    raise requests.HTTPError(f"HTTP {response.status_code}", response=response)
+                self.last_retry_after = None
+                if html:
+                    return response.content.decode("utf-8", errors="replace")
+                return response.json()
         except (requests.RequestException, ValueError) as exc:
             status = getattr(getattr(exc, "response", None), "status_code", None)
             if not detail or status in (401, 403, 429):

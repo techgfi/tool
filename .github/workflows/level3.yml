@@ -18,20 +18,107 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check pending companies for ATS detection
+        id: check
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.parse
+          import urllib.request
+
+          PAGE_SIZE = 1000
+
+          def set_output(has_pending: bool) -> None:
+              val = "true" if has_pending else "false"
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"has_pending={val}\n")
+
+          def is_valid_url(value) -> bool:
+              if not isinstance(value, str):
+                  return False
+              parsed = urllib.parse.urlparse(value.strip())
+              return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+          def fetch_all(base_url: str, key: str, table: str, select: str, order: str) -> list:
+              rows = []
+              offset = 0
+              headers = {
+                  "apikey": key,
+                  "Authorization": f"Bearer {key}",
+              }
+              while True:
+                  req = urllib.request.Request(
+                      f"{base_url}/rest/v1/{table}?select={select}&order={order}&limit={PAGE_SIZE}&offset={offset}",
+                      headers=headers,
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      batch = json.loads(resp.read().decode("utf-8"))
+                  if not isinstance(batch, list):
+                      raise ValueError(f"Unexpected {table} response type: {type(batch).__name__}")
+                  rows.extend(batch)
+                  if len(batch) < PAGE_SIZE:
+                      break
+                  offset += PAGE_SIZE
+              return rows
+
+          url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+          key = (os.getenv("SUPABASE_KEY") or "").strip()
+          if not url or not key:
+              print("::warning::Missing SUPABASE_URL or SUPABASE_KEY; proceeding with full run.")
+              set_output(True)
+              raise SystemExit(0)
+
+          try:
+              companies = fetch_all(url, key, "companies", "id,careers_url,status", "id.asc")
+              if not companies:
+                  print("::warning::No companies found in companies table; proceeding with full run.")
+                  set_output(True)
+                  raise SystemExit(0)
+
+              ats_rows = fetch_all(url, key, "ats_website", "company_id", "company_id.asc,id.asc")
+              existing_ids = {
+                  str(r["company_id"])
+                  for r in ats_rows
+                  if r.get("company_id") is not None
+              }
+              pending = [
+                  c
+                  for c in companies
+                  if is_valid_url(c.get("careers_url"))
+                  and (c.get("status") is None or str(c["status"]).strip() == "")
+                  and str(c["id"]) not in existing_ids
+              ]
+              has_pending = len(pending) > 0
+              if has_pending:
+                  print(f"Pending companies to detect ATS (incl. duplicates to mark): {len(pending)}; proceeding.")
+              else:
+                  print("Pending companies to detect ATS: 0 — skipping setup and Playwright.")
+              set_output(has_pending)
+          except Exception as exc:
+              print(f"::warning::Pending check failed ({type(exc).__name__}: {exc}); proceeding with full run.")
+              set_output(True)
+          PY
+
       - uses: actions/setup-python@v5
         id: setup-python
+        if: steps.check.outputs.has_pending == 'true'
         with:
           python-version: "3.10"
 
       - name: Restore Python venv
         id: cache-venv
+        if: steps.check.outputs.has_pending == 'true'
         uses: actions/cache@v4
         with:
           path: .venv
           key: venv-${{ github.event.repository.name }}-scraper-ubuntu-24.04-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements-scraper.txt') }}
 
       - name: Install dependencies
-        if: steps.cache-venv.outputs.cache-hit != 'true'
+        if: steps.check.outputs.has_pending == 'true' && steps.cache-venv.outputs.cache-hit != 'true'
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
@@ -39,20 +126,22 @@ jobs:
 
       - name: Restore Playwright chromium
         id: cache-playwright
+        if: steps.check.outputs.has_pending == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-ubuntu-24.04-${{ hashFiles('requirements-scraper.txt') }}
 
       - name: Install Playwright chromium
-        if: steps.cache-playwright.outputs.cache-hit != 'true'
+        if: steps.check.outputs.has_pending == 'true' && steps.cache-playwright.outputs.cache-hit != 'true'
         run: .venv/bin/python -m playwright install --with-deps chromium
 
       - name: Install Playwright system deps
-        if: steps.cache-playwright.outputs.cache-hit == 'true'
+        if: steps.check.outputs.has_pending == 'true' && steps.cache-playwright.outputs.cache-hit == 'true'
         run: .venv/bin/python -m playwright install-deps chromium
 
       - name: Run script
+        if: steps.check.outputs.has_pending == 'true'
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}

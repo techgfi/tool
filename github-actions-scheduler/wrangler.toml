@@ -6,7 +6,7 @@ compatibility_date = "2026-09-09"
 # with no daylight saving, so each UTC time below maps to exactly one IST time
 # all year round.
 #
-#   30 6,10 * * *  ->  12:00 and 16:00 IST  ->  main batch (except public-boards and level 5)
+#   30 6,10 * * *  ->  12:00 and 16:00 IST  ->  main batch (level1&2 and level3 run at 06 UTC only)
 #   45 6,10 * * *  ->  12:15 and 16:15 IST  ->  public-boards (staggered after the main batch)
 #   30 7,11 * * *  ->  13:00 and 17:00 IST  ->  the two level 5 workflows
 #   0 12,13 * * *  ->  17:30 and 18:30 IST  ->  publication-quality (12 UTC) then contact-enrichment (13 UTC)

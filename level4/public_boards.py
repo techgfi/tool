@@ -4,7 +4,9 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
+import random
 import re
+import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -65,16 +67,75 @@ def targets(db):
     return boards
 
 
-def collect(board, known):
+WORKDAY_BOARD_DELAY = 2.0
+WORKDAY_DETAIL_DELAY = 0.8
+WORKDAY_PAGE_DELAY = 0.5
+WORKDAY_RETRY_WAIT_CAP = 20.0
+WORKDAY_COOLDOWN_BASE = 20.0
+WORKDAY_COOLDOWN_CAP = 90.0
+WORKDAY_MAX_CONSECUTIVE_429 = 3
+
+
+def _collect_board(board, known):
     with requests.Session() as session:
         session.headers["User-Agent"] = USER_AGENT
-        client = BoardReader(session)
+        if board.get("ats", "").lower() == "workday":
+            client = BoardReader(
+                session,
+                delay=WORKDAY_DETAIL_DELAY,
+                page_delay=WORKDAY_PAGE_DELAY,
+                max_retry_wait=WORKDAY_RETRY_WAIT_CAP,
+            )
+        else:
+            client = BoardReader(session)
         try:
             jobs = read_board(board, client, known)
-            return jobs, ("partial" if client.failed or client.deferred else "ok")
+            return jobs, ("partial" if client.failed or client.deferred else "ok"), None
         except Exception as exc:
             code = getattr(getattr(exc, "response", None), "status_code", None)
-            return [], f"http_{code}" if code else type(exc).__name__
+            retry_after = client.last_retry_after if code == 429 else None
+            return [], (f"http_{code}" if code else type(exc).__name__), retry_after
+
+
+def collect(board, known):
+    return _collect_board(board, known)[:2]
+
+
+def _collect_workday(workday_items, known):
+    """Run Workday CXS boards serially with pacing, cooldown, and a 429 circuit breaker."""
+    out = {}
+    consecutive_429 = 0
+    last_was_429 = False
+    last_retry_after = None
+    for pos, (idx, board) in enumerate(workday_items):
+        if consecutive_429 >= WORKDAY_MAX_CONSECUTIVE_429:
+            remaining = len(workday_items) - pos
+            print(
+                f"::warning::[Public feeds] Workday 429 circuit breaker opened after "
+                f"{consecutive_429} consecutive rate limits; marking {remaining} remaining board(s) failed."
+            )
+            for rem_idx, _ in workday_items[pos:]:
+                out[rem_idx] = ([], "http_429_skipped")
+            break
+        if pos > 0:
+            if last_was_429:
+                base = min(WORKDAY_COOLDOWN_CAP, WORKDAY_COOLDOWN_BASE * (2 ** (consecutive_429 - 1)))
+                cooldown = min(WORKDAY_COOLDOWN_CAP, max(base, last_retry_after or 0.0))
+                time.sleep(min(WORKDAY_COOLDOWN_CAP, cooldown + random.uniform(0.5, 2.0)))
+            else:
+                time.sleep(WORKDAY_BOARD_DELAY + random.uniform(0.2, 1.0))
+        jobs, status, retry_after = _collect_board(board, known)
+        out[idx] = (jobs, status)
+        if status == "http_429":
+            consecutive_429 += 1
+            last_was_429 = True
+            last_retry_after = retry_after
+        else:
+            last_was_429 = False
+            last_retry_after = None
+            if status in ("ok", "partial"):
+                consecutive_429 = 0
+    return out
 
 
 def run(db, preview=False, sustain_only=False):
@@ -86,8 +147,16 @@ def run(db, preview=False, sustain_only=False):
         return
     known = load_existing_urls(db, "jobs") | load_existing_urls(db, "jobs_sustain")
     now = datetime.now(timezone.utc)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(lambda b: collect(b, known), boards))
+    results = [None] * len(boards)
+    other_items = [(i, b) for i, b in enumerate(boards) if b["ats"].lower() != "workday"]
+    workday_items = [(i, b) for i, b in enumerate(boards) if b["ats"].lower() == "workday"]
+    if other_items:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for (idx, _), result in zip(other_items, pool.map(lambda item: collect(item[1], known), other_items)):
+                results[idx] = result
+    if workday_items:
+        for idx, result in _collect_workday(workday_items, known).items():
+            results[idx] = result
     batches = select_openings([r[0] for r in results], now.date())
     failed = errors = 0
     main, sustain, logs = [], [], []

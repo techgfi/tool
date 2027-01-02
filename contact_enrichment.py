@@ -92,6 +92,9 @@ DEFAULT_CRAWL_DEADLINE_SEC = 60.0
 DEFAULT_RUN_BUDGET_SEC = 16 * 60
 LLM_STEP_BUDGET_SEC = 8 * 60
 DEFAULT_APOLLO_MAX_ORG_ENRICH = 10
+DEFAULT_APOLLO_MAX_CREDITS_PER_RUN = 15
+DEFAULT_HUNTER_MAX_429_RETRIES = 3
+DEFAULT_HUNTER_MIN_INTERVAL_SEC = 0.25
 MAX_LLM_CACHE_ENTRIES = 40
 UNKNOWN_CHECK_RETRY_DAYS = 7
 CONFLICT_COOLDOWN_DAYS = 14
@@ -236,6 +239,13 @@ _SENTENCE_TITLE_VERB_RE = re.compile(
     r"shares?|shared|discusses?|discussing|explains?|writes?|wrote|says?|said|"
     r"awarded|recognized|recognised|celebrates?|presents?|presented|received|"
     r"selected|shortlisted)\b",
+    re.I,
+)
+_TITLE_PROSE_CLAUSE_RE = re.compile(
+    r"(?:^(?:a|an)\s+|"
+    r":\s*(?:the\s+role\b|this\s+role\b|you\s+will\b|we\s+are\b|as\s+(?:a|an)\b)|"
+    r"\b(?:will|would|shall|should|must|typically|involve[sd]?|"
+    r"the\s+following|responsible\s+for)\b)",
     re.I,
 )
 _ALLOWED_TITLE_ORG_WORDS = {
@@ -386,7 +396,7 @@ def _clean_title(raw_title):
         return ""
     if t.endswith(".") and not re.search(r"\b(?:inc|ltd|jr|sr)\.$", t, re.I):
         return ""
-    if _SENTENCE_TITLE_VERB_RE.search(t):
+    if _SENTENCE_TITLE_VERB_RE.search(t) or _TITLE_PROSE_CLAUSE_RE.search(t):
         return ""
     return t
 
@@ -2789,7 +2799,7 @@ class ApolloProvider:
     name = "apollo"
     BASE = "https://api.apollo.io/api/v1"
 
-    def __init__(self, api_key, tracker, session=None, max_org_enrich=None):
+    def __init__(self, api_key, tracker, session=None, max_org_enrich=None, max_credits_per_run=None):
         self.api_key = (api_key or "").strip()
         self.tracker = tracker
         self.session = session or requests.Session()
@@ -2807,12 +2817,27 @@ class ApolloProvider:
         if cap < 0:
             raise ValueError("max_org_enrich must be >= 0")
         self.max_org_enrich = cap
+        raw_run_cap = (
+            os.getenv("APOLLO_MAX_CREDITS_PER_RUN", str(DEFAULT_APOLLO_MAX_CREDITS_PER_RUN))
+            if max_credits_per_run is None else max_credits_per_run
+        )
+        run_cap = int(raw_run_cap if raw_run_cap not in ("", None) else DEFAULT_APOLLO_MAX_CREDITS_PER_RUN)
+        if run_cap < 0:
+            raise ValueError("max_credits_per_run must be >= 0")
+        self.max_credits_per_run = run_cap
+        self._credits_spent = 0.0
         self._org_enrich_calls = 0
         self._org_enrich_target = 0
         self.outcomes = Counter()
         self.unbilled_or_failed_calls = 0
         self._consecutive_match_failures = 0
         self.match_circuit_open = False
+
+    def _run_remaining(self):
+        return max(0.0, self.max_credits_per_run - self._credits_spent)
+
+    def _remaining(self):
+        return min(self.tracker.remaining(self.name), self._run_remaining())
 
     def set_org_enrich_reserve(self, count):
         self._org_enrich_target = max(0, min(self.max_org_enrich, int(count or 0)))
@@ -2821,7 +2846,7 @@ class ApolloProvider:
         if self.disabled or self.match_circuit_open:
             return False
         org_left = max(0, self._org_enrich_target - self._org_enrich_calls)
-        return self.tracker.can_spend(self.name, 1.0) and self.tracker.remaining(self.name) >= org_left + 1.0
+        return self.tracker.can_spend(self.name, 1.0) and self._remaining() >= org_left + 1.0
 
     def _headers(self):
         return {"X-Api-Key": self.api_key, "Content-Type": "application/json"}
@@ -2862,13 +2887,21 @@ class ApolloProvider:
             return {}
         if paid and endpoint == "people/match" and not self._can_spend_match():
             if not _is_error_status(self.tracker.last_status.get(self.name)):
-                if self.tracker.can_spend(self.name, 1.0):
+                if self._run_remaining() < 1.0:
+                    self.tracker.record_status(self.name, "run_budget_exhausted")
+                elif self.tracker.can_spend(self.name, 1.0):
                     self.tracker.record_status(self.name, "org_reserve_active")
                 elif self.tracker.available:
                     self.tracker.record_status(self.name, "budget_exhausted")
             return {}
+        if paid and self._run_remaining() < 1.0:
+            if not _is_error_status(self.tracker.last_status.get(self.name)):
+                self.tracker.record_status(self.name, "run_budget_exhausted")
+            return {}
         if paid and not self.tracker.spend(self.name, endpoint=endpoint):
             return {}
+        if paid:
+            self._credits_spent += 1.0
         get = endpoint == "organizations/enrich"
         if get:
             self._org_enrich_calls += 1
@@ -2991,6 +3024,10 @@ class ApolloProvider:
             if not _is_error_status(self.tracker.last_status.get(self.name)):
                 self.tracker.record_status(self.name, "budget_exhausted")
             return None, None, []
+        if self._run_remaining() < 1.0:
+            if not _is_error_status(self.tracker.last_status.get(self.name)):
+                self.tracker.record_status(self.name, "run_budget_exhausted")
+            return None, None, []
         if not self.check_health():
             return None, None, []
         employee_count = company_li = None
@@ -3077,7 +3114,15 @@ class HunterProvider:
     name = "hunter"
     BASE = "https://api.hunter.io/v2"
 
-    def __init__(self, api_key, tracker, session=None):
+    def __init__(
+        self,
+        api_key,
+        tracker,
+        session=None,
+        *,
+        min_interval_sec=DEFAULT_HUNTER_MIN_INTERVAL_SEC,
+        max_429_retries=DEFAULT_HUNTER_MAX_429_RETRIES,
+    ):
         self.api_key = (api_key or "").strip()
         self.tracker = tracker
         self.session = session or requests.Session()
@@ -3090,6 +3135,10 @@ class HunterProvider:
         self.account_info = {}
         self._account_synced = False
         self._split_remaining = None
+        self._min_interval_sec = max(0.0, float(min_interval_sec or 0.0))
+        self._max_429_retries = max(0, int(max_429_retries or 0))
+        self._consecutive_429 = 0
+        self._last_request_at = 0.0
 
     def sync_account(self):
         """Sync real remaining credits and reset_date via free GET /v2/account once per run."""
@@ -3155,24 +3204,35 @@ class HunterProvider:
         if not self.tracker.spend(self.name, cost, endpoint=endpoint):
             return {}
         try:
-            resp = self.session.get(
-                f"{self.BASE}/{endpoint}", params=params, headers={"X-API-KEY": self.api_key},
-                timeout=15, allow_redirects=False,
-            )
-            if resp.status_code == 429:
-                delay = min(_retry_after_seconds(resp, 1.5), 5.0)
-                _close_response(resp)
-                time.sleep(delay)
+            resp = None
+            for retry_idx in range(self._max_429_retries + 1):
+                if self._min_interval_sec > 0 and self._last_request_at > 0:
+                    wait = self._min_interval_sec - (time.monotonic() - self._last_request_at)
+                    if wait > 0:
+                        time.sleep(wait)
                 resp = self.session.get(
                     f"{self.BASE}/{endpoint}", params=params, headers={"X-API-KEY": self.api_key},
                     timeout=15, allow_redirects=False,
                 )
+                self._last_request_at = time.monotonic()
+                if resp.status_code != 429 or retry_idx >= self._max_429_retries:
+                    break
+                delay = _retry_after_seconds(resp, min(1.5 * (2 ** retry_idx), 10.0))
+                _close_response(resp)
+                time.sleep(delay)
             if resp.status_code != 200:
                 self.errors[f"http_{resp.status_code}"] += 1
-                if resp.status_code in {401, 402, 403, 429}:
-                    self.disabled = True
+                if resp.status_code == 429:
+                    self._consecutive_429 += 1
+                    if self._consecutive_429 >= 3:
+                        self.disabled = True
+                else:
+                    self._consecutive_429 = 0
+                    if resp.status_code in {401, 402, 403}:
+                        self.disabled = True
                 self.tracker.record_status(self.name, f"http_{resp.status_code}_{endpoint}")
                 return {}
+            self._consecutive_429 = 0
             data = (resp.json() or {}).get("data") or {}
             self._last_call_ok = True
             if self._split_remaining is not None and endpoint in self._split_remaining:
@@ -3819,7 +3879,7 @@ def _is_domain_headcount_resolved(info, site_info, wikidata_info):
         return max(claims) < 30 or min(claims) >= 30
     if bands:
         lo, hi = max(b[0] for b in bands), min(b[1] for b in bands)
-        return lo <= hi and (hi < 30 or lo >= 30)
+        return lo <= hi and hi < 5_000_000 and (hi < 30 or lo >= 30)
     return False
 
 
@@ -6456,6 +6516,7 @@ def run_pipeline(args, db=None):
         apollo = ApolloProvider(
             os.getenv("APOLLO_API_KEY"), tracker,
             max_org_enrich=getattr(args, "apollo_max_org_enrich", None),
+            max_credits_per_run=getattr(args, "apollo_max_credits_per_run", None),
         )
         hunter = HunterProvider(os.getenv("HUNTER_API_KEY"), tracker)
         if not hunter.disabled:
@@ -6520,6 +6581,10 @@ def parse_args(argv=None):
     p.add_argument(
         "--apollo-max-org-enrich", type=int, default=None,
         help="Per-run cap for Apollo organizations/enrich calls (env APOLLO_MAX_ORG_ENRICH, default 10)",
+    )
+    p.add_argument(
+        "--apollo-max-credits-per-run", type=int, default=None,
+        help="Per-run cap for total Apollo credits (env APOLLO_MAX_CREDITS_PER_RUN, default 15)",
     )
     paid = p.add_mutually_exclusive_group()
     paid.add_argument("--skip-paid", action="store_true", default=True, help="Free signals only (default)")

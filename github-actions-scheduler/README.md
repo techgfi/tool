@@ -16,7 +16,7 @@ with no daylight saving, so each UTC time maps to exactly one IST time all year.
 
 | IST            | UTC            | Cron expression  | Workflows |
 | -------------- | -------------- | ---------------- | --------- |
-| 12:00 and 16:00 | 06:30 and 10:30 | `30 6,10 * * *` | the 14 main-batch workflows (excluding `public-boards.yml` and level 5) |
+| 12:00 and 16:00 | 06:30 and 10:30 | `30 6,10 * * *` | the 14 main-batch workflows at 06:30 UTC; 12 at 10:30 UTC (`level1&2.yml` and `level3.yml` run once daily at 06:30 UTC) |
 | 12:15 and 16:15 | 06:45 and 10:45 | `45 6,10 * * *` | `public-boards.yml` (staggered off `darwinbox.yml`) |
 | 13:00 and 17:00 | 07:30 and 11:30 | `30 7,11 * * *` | `level5.yml`, `level5_sustain.yml` |
 | 17:30 and 18:30 | 12:00 and 13:00 | `0 12,13 * * *` | `publication-quality.yml` (12 UTC, opt-in closure checks), then `contact-enrichment.yml` (13 UTC) |
@@ -28,7 +28,7 @@ run 45 minutes later. Publication quality runs an hour before contact enrichment
 Each batch is one cron entry with an hour list rather than separate entries,
 so this Worker uses 4 Cron Triggers (plus 1 in `gfi-health-monitor` = Cloudflare
 Free's 5-cron account limit). The Worker routes on `event.cron` (and UTC hour
-for `0 12,13 * * *`).
+for `30 6,10 * * *` and `0 12,13 * * *`).
 
 ## One-time setup
 
@@ -112,7 +112,7 @@ failed invocation in the dashboard.
 ## Local testing
 
 ```sh
-npm test                       # 23 tests, no network access, no real dispatches
+npm test                       # 24 tests, no network access, no real dispatches
 npx wrangler dev --test-scheduled
 ```
 

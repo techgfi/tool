@@ -1776,6 +1776,11 @@ def _parse_nordic_search_links(html_text, base_url, href_pattern):
     return results
 
 
+def _historical_floor(lower):
+    """Conservative routing floor for 3-5 yr old large disclosures without risking conflicts."""
+    return 301 if lower >= 1000 else 30
+
+
 def _nordic_info_to_claim(info, domain, company_name, countries, *, current_year=None):
     yr_now = current_year or date.today().year
     if info.get("status") and _NORDIC_INACTIVE_STATUS_RE.search(info["status"]):
@@ -1812,7 +1817,7 @@ def _nordic_info_to_claim(info, domain, company_name, countries, *, current_year
             if emp_yr >= yr_now - 5 and lower is not None and lower >= 200:
                 return _make_claim(
                     "nordic_registry", "ok", source_url=info.get("source_url"),
-                    min_val=30, max_val=MAX_EMPLOYEES, raw_text=f"{prefix}historical ({emp_yr}): {raw_label}",
+                    min_val=_historical_floor(lower), max_val=MAX_EMPLOYEES, raw_text=f"{prefix}historical ({emp_yr}): {raw_label}",
                 )
             return _make_claim("nordic_registry", "not_found", source_url=info.get("source_url"), raw_text=f"stale_year:{emp_yr}")
     if exact is not None:
@@ -2225,7 +2230,7 @@ def parse_wikipedia_infobox_headcount(
                         "wikipedia",
                         "ok",
                         source_url=source_url,
-                        min_val=30,
+                        min_val=_historical_floor(min(lower_bounds)),
                         max_val=MAX_EMPLOYEES,
                         raw_text=f"historical ({latest_yr}): {stale_entries[0][5]}",
                     )
@@ -2483,7 +2488,8 @@ def lookup_free_headcount(
             elif _is_source_blocked(src):
                 claim = _make_claim(src, "skipped", raw_text="circuit_breaker_open")
             elif src == "sec_edgar":
-                if gate_by_country and norm_countries and "US" not in norm_countries:
+                has_cached_tickers = isinstance(sec_tickers_cache, dict) and "data" in sec_tickers_cache
+                if gate_by_country and norm_countries and "US" not in norm_countries and not has_cached_tickers:
                     claim = _make_claim(src, "skipped", raw_text="non_us_country")
                 else:
                     claim = lookup_sec_edgar(

@@ -31,28 +31,31 @@ const DAILY_QUALITY_AND_ENRICHMENT_CRON = "0 12,13 * * *";
  * Which workflow files each Cron Trigger dispatches. Names must match the file
  * names in .github/workflows exactly; the API addresses a workflow by file name.
  */
+const MAIN_BATCH_SHARED_WORKFLOWS = [
+  "darwinbox.yml",
+  "keka.yml",
+  "lever.yml",
+  "smart.yml",
+  "workable.yml",
+  "zoho.yml",
+  "sustain-eightfold.yml",
+  "sustain-smart.yml",
+  "sustain-workday.yml",
+  "sustain-zoho.yml",
+  "sustain_oracle_cloude.yml",
+  "sustain_oracle_hcm.yml",
+];
+
 const WORKFLOWS = {
-  [MAIN_BATCH_CRON]: [
-    "level1&2.yml",
-    "level3.yml",
-    "darwinbox.yml",
-    "keka.yml",
-    "lever.yml",
-    "smart.yml",
-    "workable.yml",
-    "zoho.yml",
-    "sustain-eightfold.yml",
-    "sustain-smart.yml",
-    "sustain-workday.yml",
-    "sustain-zoho.yml",
-    "sustain_oracle_cloude.yml",
-    "sustain_oracle_hcm.yml",
-  ],
   [PUBLIC_BOARDS_CRON]: ["public-boards.yml"],
   [LEVEL5_BATCH_CRON]: ["level5.yml", "level5_sustain.yml"],
 };
 
 const HOURLY_WORKFLOWS = {
+  [MAIN_BATCH_CRON]: {
+    6: ["level1&2.yml", "level3.yml", ...MAIN_BATCH_SHARED_WORKFLOWS],
+    10: MAIN_BATCH_SHARED_WORKFLOWS,
+  },
   [DAILY_QUALITY_AND_ENRICHMENT_CRON]: {
     12: ["publication-quality.yml"],
     13: ["contact-enrichment.yml"],
@@ -148,7 +151,7 @@ export default {
       schedule: {
         [MAIN_BATCH_CRON]: {
           ist: ["12:00", "16:00"],
-          workflows: WORKFLOWS[MAIN_BATCH_CRON],
+          byUtcHour: HOURLY_WORKFLOWS[MAIN_BATCH_CRON],
         },
         [PUBLIC_BOARDS_CRON]: {
           ist: ["12:15", "16:15"],

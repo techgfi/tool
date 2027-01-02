@@ -231,3 +231,104 @@ def test_sustainability_requires_evidence_for_ambiguous_remediation_or_conflicti
     site = Site({"https://api.ashbyhq.com/posting-api/job-board/research": {"jobs": records}})
     selected = read_board(board("Ashby", base, sustain=True), site, today=TODAY)
     assert [j["job_url"] for j in selected] == [base + "/1", base + "/3"]
+
+
+def test_board_reader_retries_429_with_retry_after_and_caps_long_wait():
+    from email.utils import format_datetime
+    from unittest.mock import Mock, patch
+    import requests
+    from datetime import datetime, timedelta, timezone
+    from level4.public_feeds import BoardReader
+
+    # 1. Numeric Retry-After within cap retries and succeeds.
+    client = Mock()
+    client.request.side_effect = [
+        Mock(status_code=429, headers={"Retry-After": "4"}),
+        Mock(status_code=200, headers={}, json=lambda: {"ok": True}),
+    ]
+    api = BoardReader(client, delay=0, rate_limit_retries=2, max_retry_wait=20.0)
+    with patch("level4.public_feeds.time.sleep") as sleep, patch("scraper_utils.random.uniform", return_value=0.25):
+        assert api("https://a.example/jobs") == {"ok": True}
+    assert client.request.call_count == 2
+    sleep.assert_called_once_with(4.25)
+    assert api.last_retry_after is None
+
+    # 2. HTTP-date Retry-After within cap is honored.
+    target_dt = datetime.now(timezone.utc) + timedelta(seconds=6)
+    http_date = format_datetime(target_dt, usegmt=True)
+    client.request.reset_mock()
+    client.request.side_effect = [
+        Mock(status_code=429, headers={"retry-after": http_date}),
+        Mock(status_code=200, headers={}, json=lambda: {"ok": True}),
+    ]
+    with patch("level4.public_feeds.time.sleep") as sleep, patch("scraper_utils.random.uniform", return_value=0.2):
+        assert api("https://a.example/jobs") == {"ok": True}
+    assert 4.0 <= sleep.call_args.args[0] <= 20.0
+
+    # 3. Retry-After above max_retry_wait fails fast without sleeping and records wait hint.
+    client.request.reset_mock()
+    client.request.side_effect = [Mock(status_code=429, headers={"Retry-After": "75"})]
+    with patch("level4.public_feeds.time.sleep") as sleep:
+        try:
+            api("https://a.example/jobs")
+        except requests.HTTPError:
+            pass
+        else:
+            raise AssertionError("Expected HTTPError on long Retry-After")
+    assert client.request.call_count == 1
+    sleep.assert_not_called()
+    assert api.last_retry_after == 75.0
+
+    # 4. Exhausted retries raise HTTPError; non-429 status (500) is not retried.
+    client.request.reset_mock()
+    client.request.side_effect = [Mock(status_code=429, headers={})] * 3
+    with patch("level4.public_feeds.time.sleep") as sleep, patch("scraper_utils.random.uniform", return_value=0.1):
+        try:
+            api("https://a.example/jobs")
+        except requests.HTTPError:
+            pass
+        else:
+            raise AssertionError("Expected HTTPError after exhausting 429 retries")
+    assert client.request.call_count == 3
+    assert [c.args[0] for c in sleep.call_args_list] == [2.1, 4.1]
+
+    client.request.reset_mock()
+    client.request.side_effect = [Mock(status_code=500, headers={})]
+    with patch("level4.public_feeds.time.sleep") as sleep:
+        try:
+            api("https://a.example/jobs")
+        except requests.HTTPError:
+            pass
+        else:
+            raise AssertionError("Expected HTTPError on 500")
+    assert client.request.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_board_reader_pages_and_same_site_redirect_429():
+    from unittest.mock import Mock, patch
+    from level4.public_feeds import BoardReader
+
+    client = Mock()
+    client.request.side_effect = [
+        Mock(status_code=200, headers={}, json=lambda: {"page": 1}),
+        Mock(status_code=200, headers={}, json=lambda: {"page": 2}),
+    ]
+    api = BoardReader(client, delay=0, page_delay=0.5)
+    with patch("level4.public_feeds.time.sleep") as sleep, patch("level4.public_feeds.random.uniform", return_value=0.1):
+        assert api("https://w.wd1.myworkdayjobs.com/wday/cxs/w/s/jobs", payload={"offset": 0}) == {"page": 1}
+        assert api("https://w.wd1.myworkdayjobs.com/wday/cxs/w/s/jobs", payload={"offset": 20}) == {"page": 2}
+    sleep.assert_called_once_with(0.6)
+
+    client.request.reset_mock()
+    client.request.side_effect = [
+        Mock(status_code=302, headers={"Location": "/job/Delhi/123/"}),
+        Mock(status_code=429, headers={"Retry-After": "2"}),
+        Mock(status_code=200, headers={}, content=b"<html>ok</html>"),
+    ]
+    api = BoardReader(client, delay=0)
+    with patch("level4.public_feeds.time.sleep") as sleep, patch("scraper_utils.random.uniform", return_value=0.1):
+        assert api("https://careers.renew.com/123", detail=True, html=True) == "<html>ok</html>"
+    assert client.request.call_args_list[2].args == ("GET", "https://careers.renew.com/job/Delhi/123/")
+    assert client.request.call_args_list[2].kwargs["allow_redirects"] is False
+    sleep.assert_called_once_with(2.1)

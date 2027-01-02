@@ -4236,6 +4236,112 @@ class TestReliabilityFixes(unittest.TestCase):
         parsed_line = json.loads(line.split("=", 1)[1])
         self.assertEqual(parsed_line["new_jobs_24h"], 2)
 
+    def test_rejects_job_description_heading_and_prose_title_from_site_crawl(self):
+        self.assertFalse(ce._looks_like_person_name("Job Description"))
+        self.assertFalse(ce._looks_like_person_name("Role Description"))
+        self.assertFalse(ce._looks_like_person_name("Position Description"))
+        self.assertFalse(ce._looks_like_person_name("Job Overview"))
+        self.assertTrue(ce._looks_like_person_name("Job Cohen"))
+        self.assertEqual(
+            ce._clean_title("An Engineering Manager :The role will typically involve the following"),
+            "",
+        )
+        self.assertEqual(ce._clean_title("Head of Engineering: Europe"), "Head of Engineering: Europe")
+        html = (
+            "<div><h2>Job Description</h2>"
+            "<p>An Engineering Manager :The role will typically involve the following</p></div>"
+            "<div><h2>Priya Nair</h2><p>VP of Engineering</p></div>"
+        )
+        people = ce.extract_site_people(html, domain="assystem.com", company_name="Assystem")
+        self.assertEqual([p["name"] for p in people], ["Priya Nair"])
+
+    def test_size_bucket_300_500_boundary_and_open_floor_does_not_suppress_free_hc(self):
+        self.assertEqual(
+            ce.company_size({"headcount_source": "site_range", "employee_min": 300, "employee_max": 500}),
+            ("enterprise_gt300", "hiring_manager", False),
+        )
+        self.assertEqual(
+            ce.company_size({"headcount_source": "site_range", "employee_min": 300, "employee_max": 300}),
+            ("mid_30_300", "hiring_manager", False),
+        )
+        self.assertEqual(
+            ce.company_size({"headcount_source": "site_range", "employee_min": 200, "employee_max": 500}),
+            ("unknown", "hiring_manager", False),
+        )
+        self.assertEqual(
+            ce.company_size({"headcount_source": "reported_range", "employee_min": 301, "employee_max": 5_000_000}),
+            ("enterprise_gt300", "hiring_manager", False),
+        )
+        # Open-ended stale floor from Wikidata must NOT suppress Wikipedia/SEC/registry lookups.
+        self.assertFalse(ce._is_domain_headcount_resolved(
+            {"existing": {}},
+            {},
+            {"employee_count": None, "size_bands": [(30, 5_000_000)]},
+        ))
+        # Closed authoritative band still counts as resolved.
+        self.assertTrue(ce._is_domain_headcount_resolved(
+            {"existing": {}},
+            {"structured_size_bands": [(50, 100)]},
+            {},
+        ))
+
+    def test_hunter_429_retries_with_backoff_and_does_not_disable_on_first_exhaustion(self):
+        tr = ce.CreditTracker(dry_run=True, limits={"hunter": 20.0})
+        sess = MagicMock()
+        sess.get.side_effect = [
+            _fake_resp(429, {}, headers={"Retry-After": "1"}),
+            _fake_resp(429, {}, headers={"Retry-After": "2"}),
+            _fake_resp(200, {"data": {"emails": [{"value": "ava@acme.io", "first_name": "Ava", "last_name": "Rao", "position": "Founder", "verification": {"status": "valid"}}]}}),
+            _fake_resp(429, {}),
+            _fake_resp(429, {}),
+            _fake_resp(429, {}),
+            _fake_resp(429, {}),
+        ]
+        hu = ce.HunterProvider("hk", tr, session=sess, min_interval_sec=0.0, max_429_retries=3)
+        with patch.object(ce.time, "sleep") as m_sleep:
+            cands = hu.enrich("acme.io", "founder")
+            self.assertEqual(len(cands), 1)
+            self.assertEqual(cands[0]["email"], "ava@acme.io")
+            self.assertFalse(hu.disabled)
+            self.assertEqual([c.args[0] for c in m_sleep.call_args_list], [1.0, 2.0])
+            # Exhausting all retries on one domain does NOT disable Hunter for the rest of the run.
+            self.assertEqual(hu.enrich("beta.io", "founder"), [])
+            self.assertFalse(hu.disabled)
+            self.assertEqual(tr.last_status["hunter"], "http_429_domain-search")
+            self.assertEqual(hu.errors["http_429"], 1)
+
+        # Three consecutive exhausted 429 requests DO disable Hunter.
+        tr2 = ce.CreditTracker(dry_run=True, limits={"hunter": 20.0})
+        sess2 = MagicMock()
+        sess2.get.return_value = _fake_resp(429, {})
+        hu2 = ce.HunterProvider("hk", tr2, session=sess2, min_interval_sec=0.0, max_429_retries=1)
+        with patch.object(ce.time, "sleep"):
+            hu2.enrich("d1.io", "founder")
+            self.assertFalse(hu2.disabled)
+            hu2.enrich("d2.io", "founder")
+            self.assertFalse(hu2.disabled)
+            hu2.enrich("d3.io", "founder")
+            self.assertTrue(hu2.disabled)
+
+    def test_apollo_max_credits_per_run_paces_monthly_budget(self):
+        tracker = ce.CreditTracker(dry_run=True, limits={"apollo": 75.0})
+        sess = MagicMock()
+        sess.get.side_effect = [
+            _fake_resp(200, {"is_logged_in": True}),
+            _fake_resp(200, {"organization": {"estimated_num_employees": 500, "primary_domain": "u1.io"}}),
+            _fake_resp(200, {"organization": {"estimated_num_employees": 500, "primary_domain": "u2.io"}}),
+        ]
+        ap = ce.ApolloProvider("ak", tracker, session=sess, max_org_enrich=10, max_credits_per_run=2)
+        self.assertEqual(ap.enrich("u1.io", "unknown")[0], 500)
+        self.assertEqual(ap.enrich("u2.io", "unknown")[0], 500)
+        # 3rd call hits per-run cap while monthly budget still has 73 credits left.
+        self.assertEqual(ap.enrich("u3.io", "unknown"), (None, None, []))
+        self.assertEqual(tracker.run_spend["apollo"], 2.0)
+        self.assertEqual(tracker.remaining("apollo"), 73.0)
+        self.assertEqual(tracker.last_status["apollo"], "run_budget_exhausted")
+        with self.assertRaises(ValueError):
+            ce.ApolloProvider("ak", tracker, max_credits_per_run=-1)
+
 
 if __name__ == "__main__":
     unittest.main()

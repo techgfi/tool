@@ -74,6 +74,10 @@ _NON_NAME_PHRASES = frozenset({
     "read more", "learn more", "view more", "find out", "home page", "read our",
     "meet our", "green energy", "green power", "power grid", "smart grid",
     "our story", "success story", "contact page", "more info", "meet team",
+    "job description", "role description", "position description", "job overview",
+    "role overview", "job summary", "role summary", "job details", "role details",
+    "job title", "role title", "job posting", "about role", "about job",
+    "open position", "open positions",
 })
 _NON_NAME_WORDS = {
     "our", "the", "and", "for", "with", "about", "team",
@@ -107,6 +111,8 @@ _NON_NAME_WORDS = {
     "enterprise", "commercial", "industrial", "consumer", "retail", "products", "systems",
     "platform", "analytics", "research", "insights", "stories", "events", "projects",
     "reports", "opportunities", "overview", "summary", "environment",
+    "description", "vacancy", "vacancies", "responsibilities", "requirements",
+    "qualifications", "eligibility", "disclaimer", "posting",
     "battery", "storage", "hydrogen", "nuclear", "thermal", "biomass", "recycling",
     "circular", "rewards", "total", "compensation", "benefits",
 }
@@ -908,7 +914,9 @@ def company_size(company):
     if lo > hi or lo < 30 <= hi:
         return classify_size(None)
     bucket, role, _ = classify_size(lo)
-    return (bucket if classify_size(hi)[0] == bucket else "unknown", role, lo <= 45 and hi >= 20)
+    if classify_size(hi)[0] != bucket:
+        bucket = "enterprise_gt300" if lo >= 300 and hi > 300 else "unknown"
+    return (bucket, role, lo <= 45 and hi >= 20)
 
 
 def role_category(title):

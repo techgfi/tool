@@ -3,7 +3,9 @@ import os
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+import random
 import re
 import socket
 import sys
@@ -53,8 +55,38 @@ CXS_LIMIT = 20
 CXS_TIMEOUT = 20
 CXS_RETRIES = 4
 CXS_PAGE_DELAY = 0.25
+CXS_BOARD_DELAY = 1.0
+CXS_RETRY_AFTER_CAP = 30.0
+CXS_COOLDOWN_BASE = 20.0
+CXS_COOLDOWN_CAP = 60.0
+CXS_MAX_TOTAL_COOLDOWN = 480.0
+CXS_DETAIL_CONCURRENCY = 1
 _LOCALE_PREFIX_RE = re.compile(r"^/[a-z]{2}(?:-[A-Za-z]{2})?(?=/|$)")
 _THREAD_LOCAL = threading.local()
+
+
+def _parse_retry_after(response) -> float | None:
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        raw = headers.get("retry-after")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    try:
+        parsed = float(text)
+        return max(0.0, parsed) if parsed == parsed else None
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
 
 
 def _canonical_workday_key(url: str) -> tuple[str, str] | None:
@@ -110,9 +142,11 @@ def _cxs_request(method: str, url: str, payload: dict | None = None) -> dict | N
     session = _cxs_session()
     _THREAD_LOCAL.last_status = None
     _THREAD_LOCAL.last_error = None
+    _THREAD_LOCAL.last_retry_after = None
     last_reason = None
     for attempt in range(CXS_RETRIES):
         resp = None
+        retry_after = None
         try:
             if method == "POST":
                 resp = session.post(url, json=payload, timeout=CXS_TIMEOUT)
@@ -123,7 +157,13 @@ def _cxs_request(method: str, url: str, payload: dict | None = None) -> dict | N
                 return data if isinstance(data, dict) else None
             _THREAD_LOCAL.last_status = resp.status_code
             last_reason = f"HTTP {resp.status_code}"
-            if resp.status_code == 404:
+            if resp.status_code == 429:
+                retry_after = _parse_retry_after(resp)
+                _THREAD_LOCAL.last_retry_after = retry_after
+                if retry_after is not None and retry_after > CXS_RETRY_AFTER_CAP:
+                    last_reason = f"HTTP 429 (Retry-After={retry_after:.0f}s)"
+                    break
+            elif resp.status_code == 404:
                 try:
                     err_code = (resp.json() or {}).get("errorCode")
                 except Exception:
@@ -140,9 +180,13 @@ def _cxs_request(method: str, url: str, payload: dict | None = None) -> dict | N
                 last_reason = f"DNS {last_reason}"
                 break
         if attempt < CXS_RETRIES - 1:
-            base = 2.0 if _THREAD_LOCAL.last_status == 429 else 1.0
-            cap = 30.0 if _THREAD_LOCAL.last_status == 429 else 15.0
-            time.sleep(retry_after_delay(resp, attempt, base=base, cap=cap))
+            is_429 = _THREAD_LOCAL.last_status == 429
+            base = 2.0 if is_429 else 1.0
+            cap = CXS_RETRY_AFTER_CAP if is_429 else 15.0
+            delay = retry_after_delay(resp, attempt, base=base, cap=cap)
+            if is_429 and retry_after is not None:
+                delay = min(cap, max(delay, retry_after))
+            time.sleep(delay)
     if last_reason:
         print(f"::warning::[Workday CXS] Request failed for {sanitize_log_url(url)} ({last_reason})")
     return None
@@ -166,7 +210,7 @@ def _discover_via_cxs(
     truncated = False
     for page_idx in range(MAX_PAGES):
         if page_idx > 0:
-            time.sleep(CXS_PAGE_DELAY)
+            time.sleep(CXS_PAGE_DELAY + random.uniform(0.05, 0.35))
         _THREAD_LOCAL.last_status = None
         _THREAD_LOCAL.last_error = None
         data = _cxs_request("POST", list_url, {"limit": CXS_LIMIT, "offset": offset, "searchText": SEARCH_KEYWORD})
@@ -470,9 +514,60 @@ def run():
     counts = Counter()
     observations = {}
 
-    for target in targets:
+    consecutive_429 = 0
+    last_was_429 = False
+    last_retry_after = None
+    total_cooldown = 0.0
+    for idx, target in enumerate(targets):
+        if last_was_429 and total_cooldown >= CXS_MAX_TOTAL_COOLDOWN:
+            remaining = len(targets) - idx
+            print(
+                f"::warning::[Workday] Exhausted {CXS_MAX_TOTAL_COOLDOWN:.0f}s 429 cooldown budget; "
+                f"marking {remaining} remaining board(s) failed."
+            )
+            finished_at = datetime.now(timezone.utc).isoformat()
+            for rem in targets[idx:]:
+                counts["failed"] += 1
+                counts["cxs"] += 1
+                observations[rem["company_sustain_id"]] = {
+                    "url": rem["url"],
+                    "company": rem["company"],
+                    "company_sustain_id": rem["company_sustain_id"],
+                    "status": "failed",
+                    "reason": "http_429_skipped",
+                    "started_at": finished_at,
+                    "finished_at": finished_at,
+                }
+            break
+        if idx > 0:
+            if last_was_429:
+                base_cooldown = min(CXS_COOLDOWN_CAP, CXS_COOLDOWN_BASE * (2 ** (consecutive_429 - 1)))
+                cooldown = min(CXS_COOLDOWN_CAP, max(base_cooldown, last_retry_after or 0.0))
+                pause = min(CXS_COOLDOWN_CAP, cooldown + random.uniform(0.5, 2.0))
+                total_cooldown += pause
+                print(
+                    f"[Workday] Cooling down {pause:.1f}s before {target['company']} "
+                    f"(consecutive_429={consecutive_429})"
+                )
+                time.sleep(pause)
+            else:
+                time.sleep(CXS_BOARD_DELAY + random.uniform(0.15, 0.75))
+        _THREAD_LOCAL.last_status = None
+        _THREAD_LOCAL.last_retry_after = None
         started_at = datetime.now(timezone.utc).isoformat()
         status, jobs = _discover_via_cxs(target, seen_keys, existing_urls, existing_keys)
+        hit_429 = status == "rate_limited" or (
+            status == "partial" and getattr(_THREAD_LOCAL, "last_status", None) == 429
+        )
+        if hit_429:
+            consecutive_429 += 1
+            last_was_429 = True
+            last_retry_after = getattr(_THREAD_LOCAL, "last_retry_after", None)
+        else:
+            last_was_429 = False
+            last_retry_after = None
+            if status in ("ok", "empty"):
+                consecutive_429 = 0
         if status == "unavailable":
             pw_targets.append((target, started_at))
         elif status in ("rate_limited", "not_found", "dns_error"):
@@ -558,7 +653,7 @@ def run():
     cxs_failed = Counter()
     if cxs_discovered:
         records = []
-        with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
+        with ThreadPoolExecutor(max_workers=CXS_DETAIL_CONCURRENCY) as pool:
             fmap = {pool.submit(_fetch_detail_cxs, j): j for j in cxs_discovered}
             for fut in as_completed(fmap):
                 job = fmap[fut]

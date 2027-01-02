@@ -295,7 +295,7 @@ select source_table,job_id,published_at,company_name,domain,title,department,loc
     case when role='founder' then 'startup_lt30' when employee_count between 30 and 300 then 'mid_30_300'
          when employee_count between 301 and 5000000 then 'enterprise_gt300'
          when role='hiring_manager' and employee_max <= 300 then 'mid_30_300'
-         when role='hiring_manager' and employee_min > 300 then 'enterprise_gt300'
+         when role='hiring_manager' and employee_min >= 300 and employee_max > 300 then 'enterprise_gt300'
          else 'unknown' end as size_bucket,
     role as target_role,
     case when matched then result->>'primary_email' end as best_email,

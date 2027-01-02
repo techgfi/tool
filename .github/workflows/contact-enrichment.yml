@@ -125,6 +125,7 @@ jobs:
           SNOV_CLIENT_SECRET: ${{ (inputs.smoke_test || (inputs.skip_paid == false && !inputs.dry_run)) && secrets.SNOV_CLIENT_SECRET || '' }}
           APOLLO_MONTHLY_LIMIT: ${{ vars.APOLLO_MONTHLY_LIMIT || '75' }}
           APOLLO_MAX_ORG_ENRICH: '10'
+          APOLLO_MAX_CREDITS_PER_RUN: ${{ vars.APOLLO_MAX_CREDITS_PER_RUN || '15' }}
           HUNTER_MONTHLY_LIMIT: ${{ vars.HUNTER_MONTHLY_LIMIT || '50' }}
           SNOV_MONTHLY_LIMIT: ${{ vars.SNOV_MONTHLY_LIMIT || '50' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}

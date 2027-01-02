@@ -445,12 +445,23 @@ class WikipediaTests(unittest.TestCase):
         wt_small_stale = "{{Infobox company | name = Small Old | website = https://smallold.io | num_employees = 60 (2022) }}"
         self.assertEqual(fh.parse_wikipedia_infobox_headcount(wt_small_stale, "smallold.io", "Small Old", current_year=2026)["status"], "not_found")
 
+        wt_mid_stale = "{{Infobox company | name = Mid Old | website = https://midold.io | num_employees = 450 (2022) }}"
+        c_mid_floor = fh.parse_wikipedia_infobox_headcount(wt_mid_stale, "midold.io", "Mid Old", current_year=2026)
+        self.assertEqual(c_mid_floor["status"], "ok")
+        self.assertEqual((c_mid_floor["min"], c_mid_floor["max"]), (30, fh.MAX_EMPLOYEES))
+        self.assertIn("historical (2022)", c_mid_floor["raw_text"])
+
         wt_large_stale = "{{Infobox company | name = Big Old | website = https://bigold.io | num_employees = 29,000 (2022) }}"
         c_floor = fh.parse_wikipedia_infobox_headcount(wt_large_stale, "bigold.io", "Big Old", current_year=2026)
         self.assertEqual(c_floor["status"], "ok")
         self.assertIsNone(c_floor["count"])
-        self.assertEqual((c_floor["min"], c_floor["max"]), (30, fh.MAX_EMPLOYEES))
+        self.assertEqual((c_floor["min"], c_floor["max"]), (301, fh.MAX_EMPLOYEES))
         self.assertIn("historical (2022)", c_floor["raw_text"])
+
+        wt_engie = "{{Infobox company | name = Engie | website = https://engie.com | num_employees = 96,454 (2022) }}"
+        c_engie = fh.parse_wikipedia_infobox_headcount(wt_engie, "engie.com", "Engie", current_year=2026)
+        self.assertEqual(c_engie["status"], "ok")
+        self.assertEqual((c_engie["min"], c_engie["max"]), (301, fh.MAX_EMPLOYEES))
 
         wt_reg = "{{Infobox company | name = Global Co | website = https://global.io | num_employees = 120 (US) }}"
         self.assertEqual(fh.parse_wikipedia_infobox_headcount(wt_reg, "global.io", "Global Co", current_year=2026)["status"], "not_found")
@@ -740,6 +751,66 @@ class SafetyAndIntegrationContractTests(unittest.TestCase):
         self.assertEqual(statuses, ["blocked"] * 5)
         self.assertEqual(len(sec_calls), 1)
         self.assertIn("error", fail_cache)
+
+        # Once sec_tickers_cache["data"] is already loaded, non-US domains (e.g. 20-F foreign
+        # issuers or US public companies hiring in India) check it in memory with 0 ticker HTTP calls.
+        cached_sec_calls = []
+
+        def _sec_cached_fetch(url, *, headers=None, timeout=None, max_bytes=None):
+            cached_sec_calls.append(url)
+            if "submissions/CIK0001850000" in url:
+                return (
+                    200,
+                    json.dumps({
+                        "cik": "0001850000",
+                        "name": "Nextracker Inc.",
+                        "website": "https://www.nextracker.com",
+                        "addresses": {"business": {"stateOrCountry": "CA"}},
+                        "filings": {"recent": {
+                            "form": ["10-K"],
+                            "accessionNumber": ["0001850000-26-000010"],
+                            "filingDate": ["2026-05-01"],
+                            "primaryDocument": ["nxt-2026.htm"],
+                        }},
+                    }),
+                    {"Content-Type": "application/json"},
+                    url,
+                )
+            if "nxt-2026.htm" in url:
+                return (200, "Human Capital. We had 1,450 full-time employees as of March 31, 2026.", {}, url)
+            return (404, "", {}, url)
+
+        warm_cache = {"data": {"0": {"cik_str": 1850000, "ticker": "NXT", "title": "Nextracker Inc."}}}
+        nxt_res = fh.lookup_free_headcount(
+            "nextracker.com",
+            "Nextracker",
+            countries=("IN",),
+            fetch_fn=_sec_cached_fetch,
+            is_safe_url=lambda u: True,
+            sources=("sec_edgar",),
+            respect_country_filters=True,
+            sec_tickers_cache=warm_cache,
+            current_year=2026,
+        )
+        self.assertEqual(nxt_res["source_statuses"]["sec_edgar"], "ok")
+        self.assertEqual(nxt_res["headcount_claims"], [1450])
+        self.assertFalse(any("company_tickers.json" in u for u in cached_sec_calls))
+
+        # Non-matching foreign private company incurs 0 HTTP calls when tickers are cached.
+        cached_sec_calls.clear()
+        miss_res = fh.lookup_free_headcount(
+            "private-solar.in",
+            "Private Solar",
+            countries=("IN",),
+            fetch_fn=_sec_cached_fetch,
+            is_safe_url=lambda u: True,
+            sources=("sec_edgar",),
+            respect_country_filters=True,
+            sec_tickers_cache=warm_cache,
+            current_year=2026,
+        )
+        self.assertEqual(miss_res["source_statuses"]["sec_edgar"], "not_found")
+        self.assertEqual(cached_sec_calls, [])
 
     def test_country_normalization_ixbrl_scale_and_single_word_uk_match(self):
         self.assertEqual(fh._normalize_country("Germany (Hybrid)"), "DE")

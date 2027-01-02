@@ -933,3 +933,103 @@ class SustainSilentFailureTests(unittest.IsolatedAsyncioTestCase):
             pw.assert_not_called()
             self.assertEqual(telemetry.call_args.args[1][0]["reason"], expected_reason)
             self.assertIn("Skipping Playwright fallback", buf.getvalue())
+
+    def test_workday_429_retry_after_cap_and_adaptive_cooldown(self):
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+
+        _, _, workday, *_ = _load_sustain_modules()
+
+        # 1. Long Retry-After (> CXS_RETRY_AFTER_CAP) fails fast and stores hint on thread-local.
+        session = MagicMock()
+        session.post.return_value = MagicMock(status_code=429, headers={"Retry-After": "120"})
+        with (
+            patch.object(workday, "_cxs_session", return_value=session),
+            patch.object(workday.time, "sleep") as sleep,
+            redirect_stdout(io.StringIO()),
+        ):
+            res = workday._cxs_request("POST", "https://wd.wd1.myworkdayjobs.com/wday/cxs/wd/s/jobs", {"limit": 20})
+        self.assertIsNone(res)
+        self.assertEqual(session.post.call_count, 1)
+        sleep.assert_not_called()
+        self.assertEqual(workday._THREAD_LOCAL.last_status, 429)
+        self.assertEqual(workday._THREAD_LOCAL.last_retry_after, 120.0)
+
+        # 2. HTTP-date Retry-After within cap is honored.
+        http_date = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=7), usegmt=True)
+        session.post.reset_mock()
+        session.post.side_effect = [
+            MagicMock(status_code=429, headers={"retry-after": http_date}),
+            MagicMock(status_code=200, json=lambda: {"jobPostings": []}),
+        ]
+        with (
+            patch.object(workday, "_cxs_session", return_value=session),
+            patch.object(workday.time, "sleep") as sleep,
+            patch("scraper_utils.random.uniform", return_value=0.1),
+        ):
+            res = workday._cxs_request("POST", "https://wd.wd1.myworkdayjobs.com/wday/cxs/wd/s/jobs", {"limit": 20})
+        self.assertEqual(res, {"jobPostings": []})
+        self.assertTrue(5.0 <= sleep.call_args.args[0] <= workday.CXS_RETRY_AFTER_CAP)
+
+        # 3. run() applies adaptive cooldown honoring Retry-After, resets on ok, skips cooldown on 404 S21,
+        #    and cools down after mid-pagination 429 (partial + last_status == 429).
+        rows = [
+            {"id": i, "company_name": f"W{i}", "jobs_page_url": f"https://w{i}.wd1.myworkdayjobs.com/Careers", "ats_detected": "Workday"}
+            for i in range(6)
+        ]
+        outcomes = [
+            ("rate_limited", [], 429, 45.0),
+            ("not_found", [], 404, None),
+            ("rate_limited", [], 429, None),
+            ("ok", [], 200, None),
+            ("partial", [], 429, 25.0),
+            ("empty", [], 200, None),
+        ]
+        idx = 0
+
+        def fake_discover(*_args):
+            nonlocal idx
+            st, jobs, last_status, retry_after = outcomes[idx]
+            idx += 1
+            workday._THREAD_LOCAL.last_status = last_status
+            workday._THREAD_LOCAL.last_retry_after = retry_after
+            return st, jobs
+
+        with (
+            patch.object(workday, "create_supabase_from_env"),
+            patch.object(workday, "fetch_all_rows", return_value=rows),
+            patch.object(workday, "load_existing_urls", return_value=set()),
+            patch.object(workday, "_discover_via_cxs", side_effect=fake_discover),
+            patch.object(workday, "record_sustain_scrapes"),
+            patch.object(workday.time, "sleep") as sleep,
+            patch.object(workday.random, "uniform", side_effect=[1.0, 0.5, 1.0, 0.5, 1.0]),
+            redirect_stdout(io.StringIO()),
+        ):
+            workday.run()
+
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [46.0, 1.5, 41.0, 1.5, 26.0])
+
+        # 4. Exhausting CXS_MAX_TOTAL_COOLDOWN marks remaining boards failed (http_429_skipped).
+        with (
+            patch.object(workday, "CXS_MAX_TOTAL_COOLDOWN", 60.0),
+            patch.object(workday, "create_supabase_from_env"),
+            patch.object(workday, "fetch_all_rows", return_value=rows[:4]),
+            patch.object(workday, "load_existing_urls", return_value=set()),
+            patch.object(
+                workday,
+                "_discover_via_cxs",
+                side_effect=lambda *_a: (setattr(workday._THREAD_LOCAL, "last_status", 429) or ("rate_limited", [])),
+            ) as discover_mock,
+            patch.object(workday, "record_sustain_scrapes") as telemetry,
+            patch.object(workday.time, "sleep") as sleep,
+            patch.object(workday.random, "uniform", return_value=0.0),
+            redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "All 4 Workday boards failed"):
+                workday.run()
+
+        # W0: 429 -> sleep 20 (total 20); W1: 429 -> sleep 40 (total 60); W2: 429 -> budget exhausted -> W3 skipped.
+        self.assertEqual(discover_mock.call_count, 3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [20.0, 40.0])
+        reasons = [obs["reason"] for obs in telemetry.call_args.args[1]]
+        self.assertEqual(reasons, ["http_429", "http_429", "http_429", "http_429_skipped"])

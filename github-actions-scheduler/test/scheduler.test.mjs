@@ -54,19 +54,56 @@ async function runScheduled({ cron, scheduledTime = Date.UTC(2026, 8, 9, 6, 30),
 
 const eventsIn = (logs) => logs.map((line) => JSON.parse(line));
 
-test("main batch dispatches the 14 non-level-5, non-staggered workflows", async () => {
-  const { calls, thrown } = await runScheduled({ cron: MAIN_CRON });
+test("main batch dispatches 14 workflows at 06:30 UTC and excludes level1&2/level3 at 10:30 UTC", async () => {
+  const { calls: morningCalls, thrown: morningErr } = await runScheduled({
+    cron: MAIN_CRON,
+    scheduledTime: Date.UTC(2026, 8, 9, 6, 30),
+  });
 
-  assert.equal(thrown, null);
-  assert.equal(calls.length, 14);
+  assert.equal(morningErr, null);
+  assert.equal(morningCalls.length, 14);
 
-  const dispatched = calls.map((call) =>
+  const morningDispatched = morningCalls.map((call) =>
     decodeURIComponent(call.url.split("/actions/workflows/")[1].replace("/dispatches", "")),
   );
-  assert.ok(!dispatched.includes("level5.yml"));
-  assert.ok(!dispatched.includes("level5_sustain.yml"));
-  assert.ok(!dispatched.includes("public-boards.yml"));
-  assert.equal(new Set(dispatched).size, 14, "no workflow dispatched twice");
+  assert.ok(morningDispatched.includes("level1&2.yml"));
+  assert.ok(morningDispatched.includes("level3.yml"));
+  assert.ok(!morningDispatched.includes("level5.yml"));
+  assert.ok(!morningDispatched.includes("level5_sustain.yml"));
+  assert.ok(!morningDispatched.includes("public-boards.yml"));
+  assert.equal(new Set(morningDispatched).size, 14, "no workflow dispatched twice");
+
+  const { calls: afternoonCalls, thrown: afternoonErr } = await runScheduled({
+    cron: MAIN_CRON,
+    scheduledTime: Date.UTC(2026, 8, 9, 10, 30),
+  });
+
+  assert.equal(afternoonErr, null);
+  assert.equal(afternoonCalls.length, 12);
+
+  const afternoonDispatched = afternoonCalls.map((call) =>
+    decodeURIComponent(call.url.split("/actions/workflows/")[1].replace("/dispatches", "")),
+  );
+  assert.ok(!afternoonDispatched.includes("level1&2.yml"));
+  assert.ok(!afternoonDispatched.includes("level3.yml"));
+  assert.ok(!afternoonDispatched.includes("level5.yml"));
+  assert.ok(!afternoonDispatched.includes("level5_sustain.yml"));
+  assert.ok(!afternoonDispatched.includes("public-boards.yml"));
+  assert.equal(new Set(afternoonDispatched).size, 12, "no workflow dispatched twice");
+  assert.deepEqual(
+    afternoonDispatched.sort(),
+    morningDispatched.filter((w) => w !== "level1&2.yml" && w !== "level3.yml").sort(),
+  );
+});
+
+test("main batch rejects unexpected UTC hours without dispatching", async () => {
+  const { calls, thrown } = await runScheduled({
+    cron: MAIN_CRON,
+    scheduledTime: Date.UTC(2026, 8, 9, 8, 30),
+  });
+
+  assert.equal(calls.length, 0);
+  assert.match(thrown.message, /Unrecognised cron expression/);
 });
 
 test("public-boards is staggered after the main batch", async () => {
@@ -231,6 +268,13 @@ test("the status endpoint reports config without revealing the token", async () 
 
   assert.equal(body.repo, "techgfi/tool");
   assert.equal(body.tokenConfigured, true);
+  assert.deepEqual(body.schedule[MAIN_CRON].ist, ["12:00", "16:00"]);
+  assert.equal(body.schedule[MAIN_CRON].byUtcHour[6].length, 14);
+  assert.equal(body.schedule[MAIN_CRON].byUtcHour[10].length, 12);
+  assert.ok(body.schedule[MAIN_CRON].byUtcHour[6].includes("level1&2.yml"));
+  assert.ok(body.schedule[MAIN_CRON].byUtcHour[6].includes("level3.yml"));
+  assert.ok(!body.schedule[MAIN_CRON].byUtcHour[10].includes("level1&2.yml"));
+  assert.ok(!body.schedule[MAIN_CRON].byUtcHour[10].includes("level3.yml"));
   assert.deepEqual(body.schedule[PUBLIC_BOARDS_CRON], {
     ist: ["12:15", "16:15"],
     workflows: ["public-boards.yml"],

@@ -18,26 +18,77 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check pending input_list rows
+        id: check
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.parse
+          import urllib.request
+
+          def set_output(has_pending: bool) -> None:
+              val = "true" if has_pending else "false"
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"has_pending={val}\n")
+
+          url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+          key = (os.getenv("SUPABASE_KEY") or "").strip()
+          if not url or not key:
+              print("::warning::Missing SUPABASE_URL or SUPABASE_KEY; proceeding with full run.")
+              set_output(True)
+              raise SystemExit(0)
+
+          query = urllib.parse.urlencode({"select": "id", "status": "is.null", "limit": "1"})
+          req = urllib.request.Request(
+              f"{url}/rest/v1/input_list?{query}",
+              headers={
+                  "apikey": key,
+                  "Authorization": f"Bearer {key}",
+              },
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  rows = json.loads(resp.read().decode("utf-8"))
+              if not isinstance(rows, list):
+                  raise ValueError(f"Unexpected response type: {type(rows).__name__}")
+              has_pending = len(rows) > 0
+              if has_pending:
+                  print("Pending companies found in input_list; proceeding.")
+              else:
+                  print("No pending companies found in input_list — skipping setup and script.")
+              set_output(has_pending)
+          except Exception as exc:
+              print(f"::warning::Pending check failed ({type(exc).__name__}: {exc}); proceeding with full run.")
+              set_output(True)
+          PY
+
       - uses: actions/setup-python@v5
         id: setup-python
+        if: steps.check.outputs.has_pending == 'true'
         with:
           python-version: "3.10"
 
       - name: Restore Python venv
         id: cache-venv
+        if: steps.check.outputs.has_pending == 'true'
         uses: actions/cache@v4
         with:
           path: .venv
           key: venv-${{ github.event.repository.name }}-level12-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements-level12.txt') }}
 
       - name: Install dependencies
-        if: steps.cache-venv.outputs.cache-hit != 'true'
+        if: steps.check.outputs.has_pending == 'true' && steps.cache-venv.outputs.cache-hit != 'true'
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/pip install -r requirements-level12.txt
 
       - name: Run script
+        if: steps.check.outputs.has_pending == 'true'
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
